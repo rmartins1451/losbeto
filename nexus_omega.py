@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.122.1-LEANCORE.
+Current release: 48.123.0-CLEARPATH.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -40751,7 +40751,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.122.1-LEANCORE"
+VERSION = "48.123.0-CLEARPATH"
 
 
 import ipaddress as _ipaddr_w
@@ -46473,6 +46473,179 @@ def _v4122_pay_desc(text, limit=220):
     return _esc(t, quote=True)
 
 
+_V4123_PATH_JUNK = _PATH_TRAIL_JUNK + "/"
+
+
+def _v4123_path_norm(path):
+    """Caminho como o operador o lê: sem caractere invisível (espaço, tab, zero-width),
+    com letras/sublinhados de largura cheia normalizados (NFKC) e sem lixo no fim."""
+    s = _v4122_ud.normalize("NFKC", str(path or ""))
+    s = "".join(ch for ch in s if _v4122_ud.category(ch) not in ("Cc", "Cf"))
+    s = s.strip()
+    t = s.rstrip(_V4123_PATH_JUNK)
+    return t if t else s
+
+
+_V4123_SCAN_PREV = _is_scan_noise
+
+
+def _v4123_is_scan_noise(path):
+    p = str(path or "")
+    if _V4123_SCAN_PREV(p):
+        return True
+    n = _v4123_path_norm(p)
+    return bool(n and n != p and _V4123_SCAN_PREV(n))
+
+
+_is_scan_noise = _v4123_is_scan_noise
+_V4123_DEMAND_PREV = _demand_classify
+
+
+def _v4123_demand_classify(path):
+    p = str(path or "")
+    n = _v4123_path_norm(p)
+    return _V4123_DEMAND_PREV(n if (n and n != p) else p)
+
+
+_demand_classify = _v4123_demand_classify
+
+_V4123_GEO_PREV = _geo_country
+_V4123_GEO_FAIL_TTL = 6 * 3600
+_V4123_GEO_OK_TTL = 30 * 86400
+_V4123_GEO_INFLIGHT = set()
+_V4123_GEO_LOCK = threading.Lock()
+
+
+def _v4123_accept_lang():
+    """Idioma preferido do navegador (Accept-Language), ou "" fora de requisição/sem cabeçalho."""
+    try:
+        from flask import has_request_context
+        if not has_request_context():
+            return ""
+        raw = request.headers.get("Accept-Language", "") or ""
+    except Exception:
+        return ""
+    best, best_q = "", -1.0
+    for part in raw.split(",")[:12]:
+        bits = [b.strip() for b in part.split(";")]
+        tag = bits[0].lower()
+        if not tag or tag == "*":
+            continue
+        q = 1.0
+        for b in bits[1:]:
+            if b.startswith("q="):
+                try:
+                    q = float(b[2:])
+                except ValueError:
+                    q = 0.0
+        if q > best_q:
+            best, best_q = tag, q
+    return best
+
+
+def _v4123_geo_cached(ip):
+    try:
+        c = _chat_db()
+        try:
+            c.execute("CREATE TABLE IF NOT EXISTS geo(ip TEXT PRIMARY KEY, cc TEXT, ts INTEGER)")
+            row = c.execute("SELECT cc, ts FROM geo WHERE ip=?", (ip,)).fetchone()
+        finally:
+            c.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    cc, ts = (row[0] or ""), int(row[1] or 0)
+    ttl = _V4123_GEO_OK_TTL if cc else _V4123_GEO_FAIL_TTL
+    return cc if time.time() - ts < ttl else None
+
+
+def _v4123_geo_fetch(ip):
+    cc = ""
+    try:
+        r = requests.get(f"https://ipapi.co/{ip}/country_code/", timeout=(2, 3))
+        if r.ok and re.fullmatch(r"[A-Z]{2}", r.text.strip()):
+            cc = r.text.strip()
+    except Exception:
+        pass
+    try:
+        c = _chat_db()
+        try:
+            c.execute("CREATE TABLE IF NOT EXISTS geo(ip TEXT PRIMARY KEY, cc TEXT, ts INTEGER)")
+            c.execute("INSERT OR REPLACE INTO geo(ip,cc,ts) VALUES(?,?,?)", (ip, cc, int(time.time())))
+            c.commit()
+        finally:
+            c.close()
+    except Exception:
+        pass
+    finally:
+        with _V4123_GEO_LOCK:
+            _V4123_GEO_INFLIGHT.discard(ip)
+    return cc
+
+
+def _v4123_geo_country(ip: str) -> str:
+    """País/idioma do visitante para a saudação do chat, sem travar a página: o idioma do
+    navegador decide primeiro ("pt…" → "BR"; outro idioma → ""); sem cabeçalho, vale o país
+    em cache (falha só fica 6 h no cache); sem cache, responde já e consulta o país em segundo
+    plano para a próxima visita."""
+    lang = _v4123_accept_lang()
+    if lang:
+        return "BR" if lang.startswith("pt") else ""
+    if not ip or ip.startswith(("10.", "192.168.", "127.", "172.")):
+        return ""
+    cc = _v4123_geo_cached(ip)
+    if cc is not None:
+        return cc
+    with _V4123_GEO_LOCK:
+        start = ip not in _V4123_GEO_INFLIGHT and len(_V4123_GEO_INFLIGHT) < 4
+        if start:
+            _V4123_GEO_INFLIGHT.add(ip)
+    if start:
+        try:
+            threading.Thread(target=_v4123_geo_fetch, args=(ip,), daemon=True).start()
+        except Exception:
+            with _V4123_GEO_LOCK:
+                _V4123_GEO_INFLIGHT.discard(ip)
+    return ""
+
+
+_geo_country = _v4123_geo_country
+
+
+def _v4123_ip_index() -> str:
+    """Índice requests(ip, kind): a saudação do chat procura o último endpoint avaliado pelo
+    IP do visitante; sem ele a consulta varre a tabela inteira a cada abertura da página."""
+    if os.environ.get("LEDGER_IP_INDEX", "1") == "0":
+        return "off"
+    try:
+        with LEDGER._conn() as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                         "AND name='idx_req_ip_kind'").fetchone():
+                return "exists"
+            cols = {r[1] for r in c.execute("PRAGMA table_info(requests)").fetchall()}
+            if not {"ip", "kind"} <= cols:
+                return "sem-colunas"
+            n = int(c.execute("SELECT MAX(rowid) FROM requests").fetchone()[0] or 0)
+        need = n * 48 + 50_000_000
+        free = shutil.disk_usage(str(DB_PATH.parent)).free
+        if free < need:
+            log.warning(f"🗂 índice requests(ip, kind) adiado: {free / 1e6:.0f} MB livres, "
+                        f"precisa de ~{need / 1e6:.0f} MB")
+            return "disco-baixo"
+        t0 = time.time()
+        with LEDGER.lock, LEDGER._conn() as c:
+            c.execute("CREATE INDEX IF NOT EXISTS idx_req_ip_kind ON requests(ip, kind)")
+        log.info(f"🗂 índice requests(ip, kind) criado em {time.time() - t0:.1f}s (rowid máx {n})")
+        return "created"
+    except Exception as e:
+        log.warning(f"🗂 índice requests(ip, kind) não criado: {e}")
+        return "erro"
+
+
+_V4123_IP_INDEX = _v4123_ip_index()
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -46495,4 +46668,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.122.1-LEANCORE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.123.0-CLEARPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
