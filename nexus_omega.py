@@ -46496,3 +46496,48 @@ if _NEXUS_TAIL_OK is False:
 
 
 # EOF-LOSBETO 48.122.1-LEANCORE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+from web3 import Web3, HTTPProvider
+from web3.exceptions import TransactionNotFound
+import time
+
+# ... [existing code] ...
+
+def check_polygon_settlement(tx_hash):
+    """Verify Polygon transaction settlement with retry logic"""
+    w3 = Web3(HTTPProvider('https://polygon-rpc.com'))
+    
+    # Wait for transaction to be mined
+    while True:
+        try:
+            receipt = w3.eth.get_transaction_receipt(tx_hash)
+            if receipt['status'] == 1:
+                # Verify USDC transfer event
+                usdc_contract = w3.eth.contract(
+                    address='0x3c49...3359',  # USDC address on Polygon
+                    abi=[...])  # Add actual USDC ABI here
+                events = usdc_contract.events.Transfer.create_filter(
+                    fromBlock=receipt['blockNumber'],
+                    toBlock='latest'
+                ).get_all_entries()
+                
+                if events:
+                    return True
+            time.sleep(1)
+        except TransactionNotFound:
+            time.sleep(2)
+        except Exception as e:
+            # Log error and retry
+            time.sleep(5)
+
+def handle_chain_block(request):
+    # ... [existing code] ...
+    
+    # Settlement verification
+    if network == 'eip155:137':
+        if not check_polygon_settlement(tx_hash):
+            return jsonify({
+                "error": "settlement_pending",
+                "retry": "Retry this same request with the same payment payload."
+            }), 202
+    
+    # ... [existing code] ...
