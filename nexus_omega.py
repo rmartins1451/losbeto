@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.125.0-DUALFEED.
+Current release: 48.126.0-OWNERGATE.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -445,6 +445,20 @@ class _SecretRedactingFormatter(logging.Formatter):
 for _log_handler in set(logging.getLogger().handlers + log.handlers):
     _log_handler.setFormatter(
         _SecretRedactingFormatter("%(asctime)s [%(levelname)s] %(message)s"))
+
+
+# Logs repetidos: no máximo uma linha por chave a cada N segundos neste worker.
+_V4126_QUIET = {}
+_V4126_QUIET_LOCK = threading.Lock()
+
+
+def _v4126_quiet_ok(key, every_s) -> bool:
+    now = time.time()
+    with _V4126_QUIET_LOCK:
+        if now - _V4126_QUIET.get(key, 0.0) < float(every_s):
+            return False
+        _V4126_QUIET[key] = now
+        return True
 
 
 def _price_env_key(endpoint: str) -> str:
@@ -2554,8 +2568,10 @@ class Market:
                     k == "network" or (k.startswith("http:") and k[5:].isdigit()
                                        and int(k[5:]) in (408, 425, 429, 500, 502, 503, 504))
                     for k in failure_kinds)
-                (log.info if _transitorio else log.warning)(
-                    f"top_coins indisponível: {'; '.join(errors)[:240]}")
+                if not _transitorio or _v4126_quiet_ok("top_coins:cg", 300):
+                    (log.info if _transitorio else log.warning)(
+                        f"top_coins indisponível na CoinGecko ({'; '.join(errors)[:240]}) — a "
+                        "fonte alternativa e a última lista validada decidem a seguir")
             _failure_store = globals().get("_v4115_top_failure_store")
             if _failure_store:
                 _failure_store(n, failure_kinds or ["exception"])
@@ -2784,6 +2800,7 @@ def _is_billing_error(detail: str) -> bool:
 
 
 def _llm_mark(provider: str, ok: bool, detail: str = "") -> None:
+    detail = _redact_log_secrets(detail or "")
     cobranca = (not ok) and _is_billing_error(detail)
     diaria = (not ok) and (not cobranca) and _is_daily_quota(detail)
     with _LLM_STATE_LOCK:
@@ -2889,6 +2906,32 @@ def llm_health_report() -> dict:
         }
 
 
+# Gemini: o alias gemini-flash-latest aponta para a geração 3.x. Para Gemini 3 o Google recomenda
+# manter temperature no padrão (1.0; abaixo disso o modelo pode entrar em loop) e controlar o
+# raciocínio com thinkingLevel ('minimal' no Flash e no Flash-Lite, 'low' no Pro, que não aceita
+# 'minimal'); a geração 2.x segue com temperature e thinkingBudget 0 no Flash. A chave vai no
+# cabeçalho x-goog-api-key e nunca na URL: mensagens de erro de conexão repetem a URL inteira.
+def _v4126_gemini_gen3(model) -> bool:
+    m = str(model or "").lower().split("/")[-1]
+    if m.endswith("-latest"):
+        return True
+    mm = re.match(r"gemini-(\d+)(?:\.\d+)*-", m)
+    return bool(mm) and int(mm.group(1)) >= 3
+
+
+def _v4126_gemini_config(model, max_tokens, temperature) -> dict:
+    cfg = {"maxOutputTokens": max(int(max_tokens), 512)}
+    m = str(model or "").lower()
+    if _v4126_gemini_gen3(m):
+        nivel = "low" if ("pro" in m and "flash" not in m) else "minimal"
+        cfg["thinkingConfig"] = {"thinkingLevel": nivel}
+        return cfg
+    cfg["temperature"] = temperature
+    if "flash" in m:
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    return cfg
+
+
 _GEMINI_RESOLVED: Optional[str] = None
 _GEMINI_RESOLVED_AT = 0.0
 _GEMINI_LOCK = threading.Lock()
@@ -2948,7 +2991,7 @@ def gemini_model() -> str:
     try:
         r = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
-            params={"key": GEMINI_KEY, "pageSize": 200}, timeout=12)
+            headers={"x-goog-api-key": GEMINI_KEY}, params={"pageSize": 200}, timeout=12)
         if r.ok:
             todos = [m.get("name", "") for m in (r.json().get("models") or [])
                      if "generateContent" in (m.get("supportedGenerationMethods") or [])]
@@ -3334,20 +3377,22 @@ class LLM:
         def _try_gemini():
             _gm = gemini_model()
             for _rot in range(3):
-                _cfg = {"maxOutputTokens": max(int(max_tokens), 512),
-                        "temperature": temperature}
-                if "flash" in _gm:
-                    _cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                _cfg = _v4126_gemini_config(_gm, max_tokens, temperature)
                 def _gem_post():
                     return requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/"
-                        f"models/{_gm}:generateContent?key={GEMINI_KEY}",
+                        f"models/{_gm}:generateContent",
+                        headers={"x-goog-api-key": GEMINI_KEY},
                         json={"contents": [{"parts": [{"text": prompt}]}],
                               "generationConfig": _cfg},
                         timeout=25)
                 r = _gem_post()
                 if r.status_code in (500, 503):
                     time.sleep(0.7 + random.random() * 0.8)
+                    r = _gem_post()
+                if (r.status_code == 400 and "thinkingConfig" in _cfg
+                        and "thinking" in (r.text or "").lower()):
+                    _cfg.pop("thinkingConfig", None)    # modelo sem esse controle: tenta sem ele
                     r = _gem_post()
                 if r.ok:
                     j = r.json()
@@ -15694,6 +15739,7 @@ function mode(m){
         seen[m.id]=1;
         if(m.who==='operator')add('operator',m.text);
         else if(m.who==='ai')add('ai','🤖 '+m.text);
+        else if(m.who==='system')add('system',m.text);
         else if(m.who==='visitor'&&rp)add('visitor',m.text);
       });
     }catch(e){}
@@ -15741,6 +15787,7 @@ function mode(m){
     fetch('/chat/greet',{cache:'no-store'}).then(function(r){return r.json()})
     .then(function(j){
       if(!j||!j.message||j.kind!=='human') return;
+      if(S&&msgs.children.length) return;   // a conversa anterior já está no painel
       var desktopProactive=window.matchMedia('(min-width: 769px)').matches;
       if(!desktopProactive&&!opened) return;
       try{sessionStorage.setItem('losbeto_greeted','1')}catch(e){}
@@ -23030,13 +23077,15 @@ def _chat_ai_worker(sid: str, texto: str, curto: str, hist_n: int, ua: str):
             tag = "👤 *você já estava na thread* — IA em silêncio"
             _tg_send_capture(f"💬 `[{curto}]` {texto[:600]}\n\n{tag}")
             return
-        resposta, escalou = _chat_ai_reply(texto, hist[1:] if hist else [])
+        resposta, escalou = _chat_ai_reply(texto, _v4126_chat_context(hist, texto))
     except Exception:
         resposta, escalou = None, True
     if resposta and not escalou:
         _chat_add(sid, "ai", resposta)
         tag = "🤖 *IA respondeu*"
         extra = f"\n\n🤖 {resposta[:600]}"
+    else:
+        _v4126_chat_handoff(sid, texto)
     _tg_id = _tg_send_capture(
         f"💬 *Visitante no site* `[{curto}]` — {tag}\n\n"
         f"{texto[:700]}{extra}\n\n"
@@ -36823,6 +36872,7 @@ def _tg_handle_proof(self, msg):
         text = (msg.get("text") or "").strip()
     except Exception:
         text = ""
+    _decidiu = False
     try:
         chat_id = msg.get("chat", {}).get("id")
         reply_to = (msg.get("reply_to_message") or {}).get("message_id")
@@ -36843,18 +36893,23 @@ def _tg_handle_proof(self, msg):
         _tg_inbox_record({"ts": int(time.time()), "chat": str(chat_id),
                           "text": text[:80], "reply_to": reply_to,
                           "via": via})
-        if chat_id is not None and text and not text.startswith("/"):
+        if chat_id is not None and text and not text.startswith("/") and via != "visitor":
             mY = _TG_YESNUM_RE.match(text)
             mN = _TG_NONUM_RE.match(text) if not mY else None
             mm = mY or mN
             if mm:
-                pid = int(mm.group(2))
-                if pid in _ops_pending():
-                    _ok, out = _ops_decide(pid, mY is not None)
-                    self.send(chat_id, "🤖 *OPS*\n\n" + TelegramBot.esc(out))
-                    return
+                # decide exatamente a proposta citada (ou diz por que não dá: inexistente, já
+                # decidida, expirada) e nunca segue para a decisão em lote das pendentes; reply a
+                # uma mensagem de visitante continua indo para o visitante
+                _decidiu = True
+                pid = int(mm.group(1))
+                _ok, out = _ops_decide(pid, mY is not None)
+                self.send(chat_id, "🤖 *OPS*\n\n" + TelegramBot.esc(out))
+                return
     except Exception as e:
         log.warning(f"tg proof: {e}")
+        if _decidiu:
+            return None
     return _TG_HANDLE_4830(self, msg)
 
 
@@ -39216,7 +39271,7 @@ def _chat_ai_worker(sid, texto, curto, hist_n, ua):  # noqa: F811
                              (sid,)).fetchone()
         finally:
             c.close()
-        if last and last[0] == "ai" and (cc["asked"] or 0) < 3:
+        if last and last[0] == "ai" and (cc["asked"] or 0) < _V4126_CONTACT_ASK_MAX:
             _chat_add(sid, "system", _contact_ask_text(texto))
             _contact_mark_asked(sid)
     except Exception:
@@ -40790,7 +40845,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.125.0-DUALFEED"
+VERSION = "48.126.0-OWNERGATE"
 
 
 import ipaddress as _ipaddr_w
@@ -47525,6 +47580,229 @@ def _v4125_dash_sellable(resp):
     return resp
 
 
+# Bot do Telegram: só o chat do operador (TELEGRAM_CHAT_ID) comanda. Mensagem ou botão de outro chat
+# não executa nada (/hoje, /chats, /r, /ops e as decisões de proposta ficam com o operador). Em
+# conversa privada a pessoa recebe no máximo uma resposta neutra a cada 24 h com o contato público;
+# o operador recebe um aviso curto, sem links, uma vez por chat a cada 24 h (até 10 por dia).
+_V4126_TG_HANDLE_PREV = TelegramBot._handle
+_V4126_TG_BUTTON_PREV = TelegramBot._handle_button
+_V4126_TG_FOREIGN = {"reply": {}, "notice": {}, "log": {}, "day": "", "day_notices": 0,
+                     "warned_unset": False}
+_V4126_TG_FOREIGN_LOCK = threading.Lock()
+_V4126_TG_FOREIGN_WINDOW_S = 86400
+_V4126_TG_NOTICE_MAX_DAY = 10
+_V4126_LINK_RE = re.compile(r"(?i)(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}/\S*")
+
+
+def _v4126_tg_owner(chat) -> bool:
+    """True só para o chat configurado em TELEGRAM_CHAT_ID."""
+    want = str(TG_CHAT or "").strip()
+    if not want or not isinstance(chat, dict):
+        return False
+    cid = chat.get("id")
+    return cid is not None and str(cid).strip() == want
+
+
+def _v4126_tg_preview(text, limit=60):
+    t = _V4126_LINK_RE.sub("[link]", str(text or ""))
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:limit] + ("…" if len(t) > limit else "")
+
+
+def _v4126_tg_foreign(bot, chat, sender, text, button=False):
+    """Registro, resposta neutra e aviso ao operador, cada um com seu limite de frequência."""
+    chat = chat if isinstance(chat, dict) else {}
+    cid = chat.get("id")
+    ctype = str(chat.get("type") or "")
+    key = str(cid)
+    now = time.time()
+    preview = _v4126_tg_preview(text)
+    try:
+        user = str((sender or {}).get("username") or "")[:40]
+    except Exception:
+        user = ""
+    with _V4126_TG_FOREIGN_LOCK:
+        st = _V4126_TG_FOREIGN
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if st["day"] != day:
+            st["day"], st["day_notices"] = day, 0
+        do_log = now - st["log"].get(key, 0) >= 3600
+        if do_log:
+            st["log"][key] = now
+        do_reply = (not button and cid is not None and ctype in ("", "private")
+                    and now - st["reply"].get(key, 0) >= _V4126_TG_FOREIGN_WINDOW_S)
+        if do_reply:
+            st["reply"][key] = now
+        do_notice = (bool(TG_CHAT) and cid is not None
+                     and now - st["notice"].get(key, 0) >= _V4126_TG_FOREIGN_WINDOW_S
+                     and st["day_notices"] < _V4126_TG_NOTICE_MAX_DAY)
+        if do_notice:
+            st["notice"][key] = now
+            st["day_notices"] += 1
+        warn_unset = not TG_CHAT and not st["warned_unset"]
+        if warn_unset:
+            st["warned_unset"] = True
+        for d in (st["reply"], st["notice"], st["log"]):
+            if len(d) > 500:
+                for k in sorted(d, key=d.get)[:250]:
+                    d.pop(k, None)
+    if warn_unset:
+        log.warning("🔒 TELEGRAM_CHAT_ID vazio: o bot não obedece a nenhum chat. Defina no Railway o id do "
+                    f"seu chat com o bot (o último chat que escreveu ao bot tem id {cid}).")
+    if do_log:
+        log.info(f"🔒 TG: chat {cid} ({ctype or '?'}) ignorado — o bot só obedece ao TELEGRAM_CHAT_ID do "
+                 f"operador · {'botão' if button else 'mensagem'}: \"{preview}\"")
+    if do_reply:
+        try:
+            bot.send(cid, ("🔒 This bot is private to the Losbeto operator. To reach Roberto, use the chat at "
+                           f"{_public_base()}/ or open an issue at {FEEDBACK_GITHUB}\n\n"
+                           "Este bot é privado. Para falar com o Roberto, use o chat do site."),
+                     parse_mode=None)
+        except Exception as e:
+            log.debug(f"tg foreign reply: {e}")
+    if do_notice:
+        try:
+            quem = f"`{cid}`" + (f" (@{TelegramBot.esc(user)})" if user else "")
+            bot.send(TG_CHAT, (f"🔒 *Bot protegido* — o chat {quem} tentou usar o bot "
+                               f"({'botão' if button else 'mensagem'}: «{TelegramBot.esc(preview)}») e foi "
+                               "ignorado: só o seu chat (TELEGRAM\\_CHAT\\_ID) comanda o bot. Próximo aviso "
+                               "sobre este chat só daqui a 24 h."))
+        except Exception as e:
+            log.debug(f"tg foreign notice: {e}")
+
+
+def _v4126_tg_handle(self, msg):
+    chat = msg.get("chat") if isinstance(msg, dict) else None
+    if not _v4126_tg_owner(chat):
+        try:
+            _v4126_tg_foreign(self, chat, msg.get("from") if isinstance(msg, dict) else None,
+                              msg.get("text") if isinstance(msg, dict) else "")
+        except Exception as e:
+            log.debug(f"tg gate: {e}")
+        return None
+    return _V4126_TG_HANDLE_PREV(self, msg)
+
+
+def _v4126_tg_handle_button(self, cq):
+    cq = cq if isinstance(cq, dict) else {}
+    m_ = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+    chat = m_.get("chat")
+    if not _v4126_tg_owner(chat):
+        try:
+            requests.post(f"https://api.telegram.org/bot{self.token}/answerCallbackQuery",
+                          json={"callback_query_id": cq.get("id"), "text": "🔒"}, timeout=8)
+        except Exception:
+            pass
+        try:
+            _v4126_tg_foreign(self, chat, cq.get("from"), "[botão] " + str(cq.get("data") or ""),
+                              button=True)
+        except Exception as e:
+            log.debug(f"tg gate button: {e}")
+        return None
+    return _V4126_TG_BUTTON_PREV(self, cq)
+
+
+TelegramBot._handle = _v4126_tg_handle
+TelegramBot._handle_button = _v4126_tg_handle_button
+if TG_TOKEN:
+    if TG_CHAT:
+        log.info(f"🔒 Telegram: o bot só aceita comandos do chat …{str(TG_CHAT).strip()[-4:]} "
+                 "(TELEGRAM_CHAT_ID); outros chats são ignorados")
+    else:
+        log.warning("🔒 Telegram: TELEGRAM_CHAT_ID vazio — o bot não aceita comandos de nenhum chat")
+
+
+# Chat do site: quando a IA não responde (escalou para humano ou nenhum provedor respondeu) o
+# visitante vê uma nota de repasse, uma por sequência, no idioma da mensagem, pedindo email ou
+# WhatsApp quando ainda não há contato. O histórico enviado à IA leva as falas anteriores (inclusive
+# a primeira) e deixa a mensagem atual só para a linha 'Visitor:' do prompt. O pedido de contato é
+# texto puro (o widget não interpreta markdown), não promete email automático (que depende de SMTP)
+# e sai no máximo CHAT_CONTACT_ASK_MAX vezes por conversa.
+try:
+    _V4126_CONTACT_ASK_MAX = max(0, int(os.environ.get("CHAT_CONTACT_ASK_MAX", "1").strip() or "1"))
+except ValueError:
+    _V4126_CONTACT_ASK_MAX = 1
+_V4126_PT_RE = re.compile(
+    r"\b(você|voce|vc|obrigad[oa]|preço|preco|quanto|quero|queria|como|pagar|pagamento|olá|ola|oi|"
+    r"bom dia|boa tarde|boa noite|tudo bem|não|nao|sim|reembolso|estorno|operador|humano|parceria|"
+    r"contrato|ajuda|dúvida|duvida|pix)\b")
+
+
+def _v4126_chat_is_pt(texto) -> bool:
+    t = str(texto or "").lower()
+    return bool(re.search(r"[ãõçáéíóúâêôà]", t) or _V4126_PT_RE.search(t))
+
+
+def _v4126_chat_context(hist, texto):
+    """Histórico para a IA: só falas (visitante, IA, operador), sem a mensagem atual no fim —
+    ela entra uma vez, na linha 'Visitor:' do prompt."""
+    rows = []
+    for row in (hist or []):
+        try:
+            who, text = row[0], row[1]
+        except Exception:
+            continue
+        if who in ("visitor", "ai", "operator"):
+            rows.append((who, str(text or "")))
+    if rows and rows[-1][0] == "visitor" and rows[-1][1].strip() == str(texto or "").strip():
+        rows = rows[:-1]
+    return rows
+
+
+def _v4126_chat_handoff(sid, texto):
+    """Nota visível quando a IA não respondeu. Não repete enquanto a última fala do nosso lado
+    já for esta nota."""
+    try:
+        c = _chat_db()
+        try:
+            last = c.execute("SELECT who, text FROM chat WHERE sid=? AND who!='visitor' "
+                             "ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+        finally:
+            c.close()
+        if last and last[0] == "system" and str(last[1] or "").startswith("🙋"):
+            return False
+        pt = _v4126_chat_is_pt(texto)
+        msg = ("🙋 Passei sua mensagem para o Roberto, o operador; a resposta dele aparece aqui neste chat."
+               if pt else
+               "🙋 I've passed your message to Roberto, the operator; his reply will appear here in this chat.")
+        pedir = False
+        if globals().get("CHAT_CONTACT"):
+            try:
+                cc = _contact_get(sid)
+                pedir = not (cc.get("email") or cc.get("phone"))
+            except Exception:
+                pedir = False
+        if pedir:
+            msg += (" Se for sair da página, deixe seu email (ou WhatsApp/Telegram) para ele conseguir te "
+                    "responder." if pt else
+                    " If you may leave this page, leave your email (or WhatsApp/Telegram) so he can get back "
+                    "to you.")
+        _chat_add(sid, "system", msg)
+        if pedir:
+            try:
+                _contact_mark_asked(sid)
+            except Exception:
+                pass
+        return True
+    except Exception as e:
+        log.debug(f"chat handoff: {e}")
+        return False
+
+
+_V4126_CONTACT_ASK_PREV = _contact_ask_text
+
+
+def _contact_ask_text(texto):  # noqa: F811
+    dias = int(globals().get("CONTACT_RETENTION_DAYS") or 30)
+    if _v4126_chat_is_pt(texto):
+        return ("📇 Se quiser que o Roberto (operador) te responda mesmo depois que você sair desta "
+                "página, deixe aqui seu nome e email (ou WhatsApp/Telegram). Sem spam; guardo por até "
+                f"{dias} dias e apago se você pedir.")
+    return ("📇 If you'd like Roberto (the operator) to reply even after you leave this page, leave your "
+            f"name and email (or WhatsApp/Telegram) here. No spam; kept up to {dias} days, deleted on "
+            "request.")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -47547,4 +47825,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.125.0-DUALFEED — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.126.0-OWNERGATE — fim do arquivo (se esta linha faltar, a copia foi cortada)
