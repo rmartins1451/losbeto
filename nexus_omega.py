@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.124.0-STEADYFEED.
+Current release: 48.125.0-DUALFEED.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -2156,7 +2156,7 @@ class FacilitatorClient:
             data["_clean_tx"] = tx
             if self.is_cdp:
                 _ext = r.headers.get("EXTENSION-RESPONSES") or r.headers.get("extension-responses")
-                log.info(f"🏪 settle CDP ok | EXTENSION-RESPONSES: {_ext or 'AUSENTE'}")
+                _v4125_ext_log(_ext)
                 _bazaar_ext_note(_ext, bool(pp.get("resource")))
             return True, data
         except Exception as e:
@@ -3312,7 +3312,8 @@ class LLM:
                 if r.ok:
                     _txt = r.json()["choices"][0]["message"].get("content") or ""
                     if not _txt.strip() and max_tokens < 1024:
-                        log.warning(f"Groq '{_gm}': resposta vazia com max_tokens={max_tokens}; retentando com folga")
+                        log.info(f"Groq '{_gm}': resposta vazia (o raciocínio do modelo consumiu o limite de "
+                                 f"{max(int(max_tokens), 512)} tokens) — nova tentativa com 1024")
                         r = requests.post("https://api.groq.com/openai/v1/chat/completions",
                             headers={"Authorization": f"Bearer {GROQ_KEY}",
                                      "Content-Type": "application/json"},
@@ -15653,6 +15654,9 @@ function mode(m){
 (function(){
   var K='losbeto_chat_sid', S=null, since=0, timer=null, opened=false;
   try{S=localStorage.getItem(K)}catch(e){}
+  // ao recarregar, a 1a leitura do histórico mostra as falas do visitante e as respostas, na ordem;
+  // ids já exibidos não repetem e duas leituras não correm ao mesmo tempo.
+  var replay=!!S, busy=false, seen={};
   var pane=document.getElementById('cwp'), btn=document.getElementById('cwb'),
       msgs=document.getElementById('cwm'), inp=document.getElementById('cwi'),
       snd=document.getElementById('cws'), cls=document.getElementById('cwx');
@@ -15677,17 +15681,23 @@ function mode(m){
   btn.onclick=open; cls.onclick=close;
 
   async function poll(){
-    if(!S)return;
+    if(!S||busy)return;
+    busy=true;
+    var rp=replay; replay=false;
     try{
       var r=await fetch('/chat/poll?sid='+encodeURIComponent(S)+'&since='+since,
                         {cache:'no-store'});
       var j=await r.json();
       (j.messages||[]).forEach(function(m){
         if(m.id>since)since=m.id;
+        if(seen[m.id])return;
+        seen[m.id]=1;
         if(m.who==='operator')add('operator',m.text);
         else if(m.who==='ai')add('ai','🤖 '+m.text);
+        else if(m.who==='visitor'&&rp)add('visitor',m.text);
       });
     }catch(e){}
+    busy=false;
   }
 
   async function send(){
@@ -26094,7 +26104,7 @@ async function reload(){
        "24h · bruto c/ operador: $"+avgTicket.toFixed(4)+"/settlement",""],
     ["⛓️ Chains",(j.chains||["solana"]).map(c=>({"eip155:8453":"Base","eip155:137":"Polygon","eip155:42161":"Arbitrum"}[c])||c.split(":")[0].replace(/^./,x=>x.toUpperCase())).join(" · "),"ativas",""],
     ["📈 Trust Score",trustActive ? "ATIVO" : "BOOTSTRAP", j.stats.paid_24h+" tx (24h)",trustActive?"green":"amber"],
-    ["🌐 Endpoints",j.endpoints,"monetizados",""],
+    ["🌐 Endpoints",j.endpoints,(j.endpoints_sellable!=null?("monetizados · "+j.endpoints_sellable+" à venda agora"):"monetizados"),""],
     ["🧯 Falhas (24h)",(j.failures_24h?(j.failures_24h.delivery_failed+j.failures_24h.refunded+j.failures_24h.checkout_error+(j.failures_24h.pending_open||0)):"—"),
        (j.failures_24h?("sem estorno "+j.failures_24h.delivery_failed+" · estornadas "+j.failures_24h.refunded+
         " · checkout no navegador "+j.failures_24h.checkout_error+
@@ -29293,8 +29303,10 @@ def _v45_start_loops():
         threading.Thread(target=pit_loop, daemon=True).start()
         if ALGO_ANCHOR_MNEMONIC:
             threading.Thread(target=pit_anchor_loop, daemon=True).start()
+    if not _own_loops:
+        return          # banner só no worker dono dos loops
     log.info("=" * 62)
-    log.info(f"🧭 LOSBETO {V45_LAYER_VERSION} — camada da verdade ativa")
+    log.info("🧭 Camada da verdade ativa (módulo v45)")
     log.info(f"   Receita honesta:  {_public_base()}/.well-known/honest-revenue.json")
     log.info(f"   Prova PIT grátis: {_public_base()}/br-pit-proof")
     log.info(f"   Por que comprar:  {_public_base()}/why-buy")
@@ -30164,7 +30176,7 @@ def _v46_boot():
     _v46_started = True
     base = _public_base()
     log.info("=" * 62)
-    log.info(f"📊 LOSBETO {V46_LAYER_VERSION} — camada do avaliador ativa")
+    log.info("📊 Camada do avaliador ativa (módulo v46)")
     log.info(f"   Scorecard:        {base}/scorecard.json")
     log.info(f"   Receita de sonda: {base}/.well-known/fidelity.json")
     log.info(f"   Entrada Algorand: {base}/.well-known/challenge-entry.json")
@@ -31404,7 +31416,7 @@ def what_agents_buy():
 def _v47_boot():
     base = _public_base()
     log.info("=" * 62)
-    log.info(f"🇧🇷 LOSBETO {V47_LAYER_VERSION} — primitivos ativos")
+    log.info("🇧🇷 Primitivos BR ativos (módulo v47)")
     for _p in sorted(_V47_PRODUCTS):
         log.info(f"   {_p:<16} ${(BASE_PRICES.get(_p) or 0):.3f}  (0 upstream)")
     log.info(f"   Garantia latência: {base}/zero-upstream.json")
@@ -32342,6 +32354,21 @@ function preBeacon(code, pre, from){
     payBeacon('precheck', {code: code, message: msg, from: from || ''});
   }catch(_){}
 }
+// Conta EIP-7702 (no Phantom, delegada ao contrato da Alchemy usado nos swaps sem gás): o USDC
+// valida a assinatura pelo contrato (ERC-1271) e os facilitadores a recusam. Sem a delegação
+// (Phantom: Settings > Security & Privacy > Remove account delegation) a conta volta a ser EOA e
+// paga só com assinatura: o facilitador paga a taxa de rede.
+function undelegateHint(){
+  let w = null;
+  try{ w = (XFER && XFER.w) || (typeof evmProvider === 'function' ? evmProvider() : null); }catch(_){ w = null; }
+  if (w && w.isPhantom)
+    return ' In Phantom: Settings → Security & Privacy → Remove account delegation turns this address ' +
+           'back into a regular account; then tap Pay again and it asks only for a signature — the ' +
+           'facilitator pays the network fee (no ETH needed).';
+  return ' To pay by signature instead, remove this account’s smart-account (EIP-7702) delegation in ' +
+         'your wallet settings, or switch to a regular account; then the facilitator pays the network fee ' +
+         '(no ETH needed).';
+}
 function hex32(){ const b=new Uint8Array(32); crypto.getRandomValues(b);
   return '0x'+Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(''); }
 
@@ -32387,7 +32414,8 @@ async function preflightWallet(from){
         (IS_CREDIT
           ? ' \u2014 credit plans need that signature: pay from a regular MetaMask/Rabby account (EOA) with USDC on Base.'
           : ' \u2014 so this checkout pays with a plain USDC transfer from your wallet instead: one approval in ' +
-            'your wallet, data delivered automatically after 2 Base confirmations.'));
+            'your wallet, data delivered automatically after 2 Base confirmations.') +
+        (delegated ? undelegateHint() : ''));
     }
   }catch(e){}
   try{
@@ -32807,8 +32835,11 @@ async function payByTransfer(w, from, pre){
         ' From this account the transfer would fail, so the wallet was not asked to send it.' +
         ' No transaction was sent and no delivery was claimed. Top up or switch wallet, then retry.' +
         ((!check.insufficient && (check.contract || check.delegated))
-          ? ' Fastest fix without ETH: switch to a regular account (not a smart account) that holds USDC on' +
-            ' Base — it pays by signature and the facilitator pays the network fee.'
+          ? (check.delegated
+             ? ' Fastest fix without ETH:' + undelegateHint() +
+               ' Or switch to a regular account (not a smart account) that holds USDC on Base.'
+             : ' Fastest fix without ETH: switch to a regular account (not a smart account) that holds USDC on' +
+               ' Base — it pays by signature and the facilitator pays the network fee.')
           : ''), 'err');
       btn.disabled = false;
       if(b) b.disabled = false;
@@ -32885,7 +32916,8 @@ async function payAndFetch(retried){
       setStatus('Payment stopped before the wallet opened (no signature requested): credit plans require an ' +
                 'EIP-3009 x402 authorization from a regular EOA. ' +
                 'Switch to a regular MetaMask/Rabby account with USDC on Base and tap Pay again. ' +
-                'No signature was requested, no payment was sent, and plain USDC transfers cannot buy credit plans.', 'err');
+                'No signature was requested, no payment was sent, and plain USDC transfers cannot buy credit plans.' +
+                (pre.delegated ? undelegateHint() : ''), 'err');
       btn.disabled = false;
       return;
     }
@@ -33138,11 +33170,15 @@ def _pay_bridge_handler(raw_endpoint):
     smart_account_help = (
         'Credit plans require the signed x402 authorization from a regular EOA. '
         'Smart-account wallets (contract or EIP-7702) must switch to a regular EOA; '
-        'plain USDC transfers cannot buy credit plans.'
+        'plain USDC transfers cannot buy credit plans. An EIP-7702 account becomes a regular EOA '
+        'again when its wallet removes the delegation (Phantom: Settings → Security & Privacy → '
+        'Remove account delegation).'
         if ep in CREDIT_PLANS else
         'Smart-account wallets (contract or EIP-7702) cannot produce that authorization, so they pay '
         'with a plain USDC transfer of the same amount to the address shown, confirmed in your wallet '
-        'and verified on-chain before delivery.')
+        'and verified on-chain before delivery. An EIP-7702 account can instead remove the delegation '
+        'in its wallet (Phantom: Settings → Security & Privacy → Remove account delegation) and pay by '
+        'signature, with no ETH.')
     html = (_PAY_BRIDGE_HTML
             .replace("__RAILS_BANNER__", rails_banner)
             .replace("__PIX_CARD__", pix_card)
@@ -35112,7 +35148,10 @@ def _ops_llm_planner():
         "exists — the apply step probe-tests it and the product dies if the "
         "probe fails; notes must be strictly entailed by the telemetry and "
         "must never call an endpoint unpriced when price_usdc is present; "
-        "else.\n" + _ops_planner_memory_text() + "\nTelemetry: "
+        "notes must not recommend raising or lowering any price (only adjust_price, "
+        "under the thresholds above, may change a price) and must never claim that "
+        "something is risk-free, guaranteed or harmless to demand; if the telemetry "
+        "supports no action, return {\"actions\":[]}.\n" + _ops_planner_memory_text() + "\nTelemetry: "
         + json.dumps(state, ensure_ascii=False)[:3500])
     txt = LLM.ask(prompt, max_tokens=700, temperature=0.2, cache=False)
     if not txt:
@@ -39718,7 +39757,7 @@ def _v4842_fac_settle(self, payment_payload: dict, requirements: dict,
         data["_clean_tx"] = tx
         if self.is_cdp:
             ext = r.headers.get("EXTENSION-RESPONSES") or r.headers.get("extension-responses")
-            log.info(f"🏪 settle CDP ok | EXTENSION-RESPONSES: {ext or 'AUSENTE'}")
+            _v4125_ext_log(ext)
             _bazaar_ext_note(ext, bool(pp.get("resource")))
         return True, data
     except Exception as e:
@@ -40524,7 +40563,7 @@ def _v4843_pyth_latest(feed_ids):
     permanent = {fid for fid in ids if fid in _FC_SKIP}
     eligible = [fid for fid in ids if fid not in blocked and fid not in permanent]
     if not eligible:
-        if now - _PYTH_QUIET.get("ts", 0.0) >= 900:
+        if now - _PYTH_QUIET.get("ts", 0.0) >= globals().get("_V4125_PYTH_QUIET_S", 900):
             _PYTH_QUIET["ts"] = now
             log.info(f"🧠 Pyth: nenhum feed elegível; nenhuma chamada HTTP — "
                      f"fallback CoinGecko (backoff={len(blocked)}, invalid={len(permanent)})")
@@ -40751,7 +40790,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.124.0-STEADYFEED"
+VERSION = "48.125.0-DUALFEED"
 
 
 import ipaddress as _ipaddr_w
@@ -43473,7 +43512,7 @@ def _v4111_rl_send(self, req, **kw):
         _V4111_RL_UNTIL[host] = time.time() + wait
         _V4111_RL_STATS["cooldowns"] += 1
         log.info(f"⏳ {host} respondeu 429 — novas chamadas a esse host aguardam {wait}s "
-                 f"(429 reproduzido localmente, sem rede)")
+                 f"(nesse intervalo elas recebem 429 local, sem ir à rede)")
     return r
 
 
@@ -47001,7 +47040,7 @@ def _v4124_rl_send(self, req, **kw):
         _V4111_RL_STATS["cooldowns"] += 1
         if bucket == host:
             log.info(f"⏳ {host} respondeu 429 — novas chamadas a esse host aguardam {wait}s "
-                     f"(429 reproduzido localmente, sem rede)")
+                     f"(nesse intervalo elas recebem 429 local, sem ir à rede)")
         else:
             log.info(f"⏳ {host} respondeu 429 à chave COINGECKO_API_KEY — novas chamadas com a chave "
                      f"aguardam {wait}s (as sem chave seguem a própria cota)")
@@ -47009,6 +47048,481 @@ def _v4124_rl_send(self, req, **kw):
 
 
 _V4104_ORIG_SEND = _v4124_rl_send
+
+
+# Lista de mercado com segunda fonte: quando a CoinGecko falha de forma passageira (429/5xx/rede;
+# o pool sem chave é dividido por IP com outros clientes do Railway), a lista vem ao vivo da
+# CoinLore (sem chave), com a mesma validação item a item e a fonte declarada em input_sources.
+# Falha não passageira (dado inválido) não tem fallback; sem CoinLore, vale a última lista
+# validada dentro do limite do produto ou 503 sem cobrança.
+_V4125_ALT_SOURCE = os.environ.get("TOP_COINS_ALT_SOURCE", "coinlore").strip().lower()
+_V4125_ALT_ON = _V4125_ALT_SOURCE not in ("", "0", "off", "false", "no", "none")
+_V4125_ALT_URL = "https://api.coinlore.net/api/tickers/"
+_V4125_ALT_DOCS = "https://www.coinlore.com/cryptocurrency-data-api"
+_V4125_ALT_TTL = 60
+_V4125_ALT_FAIL_S = 60
+_V4125_ALT_STATS = {"served": 0, "fetched": 0, "failed": 0, "fail_closed": 0}
+_V4125_TOP_BASE_PREV = _TOP_COINS_4111
+_V4125_TL = threading.local()
+
+
+def _v4125_num(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _v4125_coinlore_rows(payload):
+    """/api/tickers/ da CoinLore (números em texto) -> esquema de /coins/markets da CoinGecko."""
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out = []
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        nameid = str(it.get("nameid") or "").strip().lower()
+        raw_id = str(it.get("id") or "").strip()
+        try:
+            rank = int(it.get("rank"))
+        except (TypeError, ValueError):
+            rank = None
+        out.append({
+            "id": nameid or (f"coinlore-{raw_id}" if raw_id else ""),
+            "symbol": str(it.get("symbol") or "").strip().lower(),
+            "name": str(it.get("name") or "").strip()[:80],
+            "current_price": _v4125_num(it.get("price_usd")),
+            "market_cap": _v4125_num(it.get("market_cap_usd")),
+            "market_cap_rank": rank,
+            "total_volume": _v4125_num(it.get("volume24")),
+            "price_change_percentage_24h": _v4125_num(it.get("percent_change_24h")),
+            "price_change_percentage_1h_in_currency": _v4125_num(it.get("percent_change_1h")),
+            "price_change_percentage_7d_in_currency": _v4125_num(it.get("percent_change_7d")),
+            "data_source": "coinlore",
+        })
+    return out
+
+
+def _v4125_alt_fetch(n):
+    """Lista validada da CoinLore (cache de 60 s comum aos workers) e o instante da coleta."""
+    key = f"top_alt_{int(n)}"
+    try:
+        cached = LEDGER.cache_get(key, _V4125_ALT_TTL)
+    except Exception:
+        cached = None
+    if isinstance(cached, dict) and isinstance(cached.get("coins"), list) and cached["coins"]:
+        ev = getattr(_V4104_UPL, "events", None)
+        if ev is not None:      # fonte que respondeu nesta chamada (cópia de até 60 s)
+            _v4111_ev_add(ev, "cache:" + key, True)
+        return [dict(c) for c in cached["coins"]], float(cached.get("ts") or 0)
+    try:
+        if LEDGER.cache_get("top_alt:fail", _V4125_ALT_FAIL_S) is not None:
+            return [], 0.0      # falhou há menos de 60 s: não espera de novo dentro da compra
+    except Exception:
+        pass
+    why = ""
+    try:
+        r = requests.get(_V4125_ALT_URL,
+                         params={"start": 0, "limit": min(100, int(n) + max(2, int(n) // 5))},
+                         headers={"Accept": "application/json",
+                                  "User-Agent": f"Losbeto/{VERSION} (+https://api.losbeto.xyz)"},
+                         timeout=6)
+        if r.status_code != 200:
+            why = f"HTTP {r.status_code}"
+        else:
+            rows = _v4125_coinlore_rows(r.json())
+            if rows is None:
+                why = "resposta sem a lista 'data'"
+            else:
+                coins = _v4112_validated_top_coins(rows, n)
+                if coins:
+                    ts = time.time()
+                    LEDGER.cache_set(key, {"ts": ts, "coins": coins})
+                    _V4125_ALT_STATS["fetched"] += 1
+                    return [dict(c) for c in coins], ts
+                why = f"lista inválida ({len(rows)} itens recebidos)"
+    except Exception as e:
+        why = type(e).__name__
+    _V4125_ALT_STATS["failed"] += 1
+    try:
+        LEDGER.cache_set("top_alt:fail", {"ts": time.time(), "why": why[:80]})
+        if LEDGER.cache_claim("top_alt:fail:log", 1800):
+            log.info(f"🪙 fonte alternativa CoinLore também falhou ({why[:80]}) — segue a política "
+                     f"anterior: última lista validada dentro do limite do produto ou 503 sem cobrança")
+    except Exception:
+        pass
+    return [], 0.0
+
+
+def _v4125_failure_kinds(n):
+    try:
+        rec = LEDGER.cache_get(f"top_{int(n)}:live_failure", 60)
+        kinds = rec.get("kinds") if isinstance(rec, dict) else None
+        return [str(k) for k in kinds] if isinstance(kinds, list) else []
+    except Exception:
+        return []
+
+
+def _v4125_top_coins_base(n=20):
+    out = _V4125_TOP_BASE_PREV(n)
+    if out or not _V4125_ALT_ON:
+        return out
+    try:
+        k = int(n)
+    except Exception:
+        return out
+    if not 1 <= k <= 100:
+        return out
+    if not _v4115_top_failure_allows(k):
+        _V4125_ALT_STATS["fail_closed"] += 1      # dado inválido/erro não passageiro: sem fallback
+        return out
+    coins, ts = _v4125_alt_fetch(k)
+    if not coins:
+        return out
+    _V4125_ALT_STATS["served"] += 1
+    kinds = _v4125_failure_kinds(k)
+    http = [x.split(":", 1)[1] for x in kinds if x.startswith("http:")]
+    reason = (f"CoinGecko answered HTTP {', '.join(http)} on this call" if http
+              else "CoinGecko was unreachable on this call")
+    label = {"provider": "CoinLore", "live": True, "primary": "CoinGecko", "reason": reason,
+             "age_s": max(0, int(time.time() - ts)) if ts else None, "docs": _V4125_ALT_DOCS}
+    _V4125_TL.n = int(getattr(_V4125_TL, "n", 0) or 0) + 1      # rótulo do produto em cálculo
+    _V4125_TL.label = dict(label)
+    try:
+        from flask import g as _g, has_request_context as _hrc
+        if _hrc():       # pré-gate: a lista congelada antes do settlement leva o rótulo junto
+            src = dict(getattr(_g, "_v4125_sources", None) or {})
+            src["top_coins"] = dict(label)
+            _g._v4125_sources = src
+    except Exception:
+        pass
+    try:
+        if LEDGER.cache_claim("top_alt:served:log", 600):
+            log.info(f"🪙 top_coins({k}): CoinGecko indisponível ({', '.join(kinds) or 'rede'}) — "
+                     f"lista AO VIVO da CoinLore ({len(coins)} moedas), fonte declarada em "
+                     f"input_sources da resposta")
+    except Exception:
+        pass
+    return coins
+
+
+_TOP_COINS_4111 = _v4125_top_coins_base
+_V4125_CALL_PREV = _v4104_call
+
+
+def _v4125_decorate(res, label=None, fresh=None):
+    """Cópia do corpo 2xx com input_sources.top_coins (fonte alternativa) e/ou input_freshness
+    (entrada servida de cópia validada). O objeto original não é tocado: handler que devolve dict de
+    cache em memória não herda o rótulo numa chamada seguinte."""
+    try:
+        if isinstance(res, tuple):
+            if not res:
+                return res
+            body, rest = res[0], tuple(res[1:])
+            status = rest[0] if rest and isinstance(rest[0], int) else 200
+        else:
+            body, rest, status = res, None, 200
+        if not isinstance(body, dict) or not 200 <= int(status) < 300 or _is_error_result(body):
+            return res
+        new_body = dict(body)
+        if label:
+            cur = new_body.get("input_sources")
+            if cur is None or isinstance(cur, dict):
+                merged = dict(cur or {})
+                merged["top_coins"] = dict(label)
+                new_body["input_sources"] = merged
+        if fresh:
+            cur = new_body.get("input_freshness")
+            if cur is None or isinstance(cur, dict):
+                merged = dict(cur or {})
+                for key, value in fresh.items():
+                    merged[key] = dict(value) if isinstance(value, dict) else value
+                new_body["input_freshness"] = merged
+                new_body["stale_inputs"] = True
+        return (new_body,) + rest if rest is not None else new_body
+    except Exception:
+        return res
+
+
+def _v4125_stale_snapshot():
+    try:
+        from flask import g as _g, has_request_context as _hrc
+        if not _hrc():
+            return None
+        si = getattr(_g, "_v4115_stale_inputs", None)
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in si.items()} if isinstance(si, dict) else {}
+    except Exception:
+        return None
+
+
+def _v4104_call(fn, path: str = "", quiet: bool = False):  # noqa: F811
+    """A mesma camada da verdade, com o rótulo de fonte (CoinLore) e o de idade (cópia validada) dentro
+    do corpo do produto: HTTP, replay, MCP, /batch e jobs recebem o mesmo aviso, e o envelope JSON-RPC
+    do MCP fica só com os membros do padrão."""
+    outermost = getattr(_V4104_UPL, "events", None) is None
+    n0 = int(getattr(_V4125_TL, "n", 0) or 0)
+    si0 = _v4125_stale_snapshot()
+    res = _V4125_CALL_PREV(fn, path, quiet)
+    label, fresh = None, None
+    try:
+        if int(getattr(_V4125_TL, "n", 0) or 0) > n0:
+            label = getattr(_V4125_TL, "label", None)
+        elif outermost:
+            from flask import g as _g, has_request_context as _hrc
+            if _hrc():
+                label = (getattr(_g, "_v4125_sources", None) or {}).get("top_coins")
+        if si0 is not None:
+            si1 = _v4125_stale_snapshot() or {}
+            fresh = {k: v for k, v in si1.items() if si0.get(k) != v} or None
+    except Exception:
+        label, fresh = None, None
+    return _v4125_decorate(res, label, fresh) if (label or fresh) else res
+
+
+_V4125_FRESH_PREV = _v4115_freshness_label
+
+
+def _v4125_freshness_label(resp):
+    """Resposta JSON-RPC (MCP) não ganha membros fora do padrão no envelope; o rótulo já está no
+    resultado da ferramenta."""
+    try:
+        from flask import g as _g
+        if (getattr(_g, "_v4115_stale_inputs", None) and resp.mimetype == "application/json"
+                and not resp.direct_passthrough):
+            b = resp.get_json(silent=True)
+            if isinstance(b, dict) and "jsonrpc" in b:
+                return resp
+    except Exception:
+        pass
+    return _V4125_FRESH_PREV(resp)
+
+
+try:
+    _v4125_funcs = app.after_request_funcs.setdefault(None, [])
+    for _v4125_i, _v4125_f in enumerate(list(_v4125_funcs)):
+        if _v4125_f is _V4125_FRESH_PREV:
+            _v4125_funcs[_v4125_i] = _v4125_freshness_label
+except Exception as _v4125_e:
+    log.warning(f"freshness label (JSON-RPC): {_v4125_e}")
+
+
+# Planner: nota que recomenda aumentar preço exige a mesma prova do adjust_price de aumento
+# (conversão orgânica >= 25%, >= 5 vendas, >= 3 previews); afirmação absoluta ("sem risco",
+# "sem afetar a demanda", "garantido") não vai ao Telegram, porque a telemetria nunca sustenta isso.
+_V4125_NOTE_RAISE_RE = re.compile(
+    r"\b(?:price|pricing)\s+(?:increases?|hikes?|raises?|rises?|bumps?)\b"
+    r"|\b(?:rais(?:e|ed|es|ing)|increas(?:e|ed|es|ing)|hik(?:e|ed|es|ing)|bump(?:s|ed|ing)?|"
+    r"lift(?:s|ed|ing)?)\s+(?:the\s+|their\s+|its\s+|our\s+)?(?:prices?|pricing)\b"
+    r"|\bhigher\s+(?:prices?|pricing)\b"
+    r"|\baumentos?\s+(?:de|do|dos)\s+pre[çc]os?\b"
+    r"|\b(?:aumentar|subir|elevar)\s+(?:o\s+|os\s+)?pre[çc]os?\b"
+    r"|\bpre[çc]os?\s+mais\s+altos?\b", re.I)
+_V4125_NOTE_ABSOLUTE_RE = re.compile(
+    r"\bwithout\s+(?:any\s+)?(?:risk(?:ing)?|harm(?:ing)?|hurting|affecting|losing|impacting)\b"
+    r"|\brisk[-\s]free\b|\b(?:no|zero)\s+risk\b|\bguarantee(?:d|s)?\b"
+    r"|\bsem\s+(?:nenhum\s+)?risco\b|\bgarantid[oa]s?\b|\bsem\s+(?:afetar|prejudicar|perder)\b",
+    re.I)
+_V4125_OPS_VALIDATE_PREV = _ops_validate
+
+
+def _v4125_price_raise_evidence(info: dict) -> bool:
+    try:
+        sales = int((info or {}).get("sales") or 0)
+        previews = int((info or {}).get("previews") or 0)
+    except (TypeError, ValueError):
+        return False
+    return sales >= 5 and previews >= 3 and sales / max(1, previews) >= 0.25
+
+
+def _v4125_ops_validate(action, candidates):
+    ok, mode = _V4125_OPS_VALIDATE_PREV(action, candidates)
+    if not ok or action.get("action") != "note":
+        return ok, mode
+    txt = str(action.get("text") or "")
+    if _V4125_NOTE_ABSOLUTE_RE.search(txt):
+        return False, "nota faz afirmação absoluta (sem risco/garantido) que a telemetria não sustenta"
+    if _V4125_NOTE_RAISE_RE.search(txt):
+        mentioned = re.findall(r"/[A-Za-z0-9][A-Za-z0-9._~/-]{0,59}", txt)
+        if not mentioned:
+            return False, "nota recomenda aumentar preço sem evidência estruturada"
+        for ep in mentioned:
+            info = ((candidates or {}).get("endpoints") or {}).get(ep.rstrip(".,;:)")) or {}
+            if not _v4125_price_raise_evidence(info):
+                return False, f"nota recomenda aumentar preço sem conversão orgânica suficiente em {ep}"
+    return ok, mode
+
+
+_ops_validate = _v4125_ops_validate
+
+
+# CDP/Bazaar: o EXTENSION-RESPONSES (base64) vira status legível, uma linha por status a cada 6 h
+# (todos os workers); 'rejected' sai em WARNING com o motivo; /bazaar-status mostra o status
+# decodificado e o contador.
+_V4125_EXT = {"counts": {}, "lock": threading.Lock()}
+_V4125_EXT_MEANING = {
+    "processing": "metadata aceito; a catalogação é assíncrona (até ~15 min após o settle)",
+    "success": "metadata validado e catalogado",
+    "ausente": "o facilitador não devolveu EXTENSION-RESPONSES neste settle",
+    "sem bazaar": "resposta sem o bloco bazaar (discovery não enviado)",
+    "ilegível": "cabeçalho em formato inesperado",
+}
+
+
+def _v4125_ext_decode(value):
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(base64.b64decode(s + "=" * (-len(s) % 4)).decode("utf-8"))
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _v4125_ext_status(value):
+    if not value:
+        return "ausente", ""
+    dec = _v4125_ext_decode(value)
+    baz = dec.get("bazaar") if isinstance(dec, dict) else None
+    if not isinstance(baz, dict):
+        return ("sem bazaar" if isinstance(dec, dict) else "ilegível"), ""
+    status = str(baz.get("status") or "?").strip().lower()[:24] or "?"
+    reason = str(baz.get("rejectedReason") or baz.get("reason") or baz.get("error") or "")[:200]
+    return status, reason
+
+
+def _v4125_ext_log(value):
+    """Chamado dentro do settle: nunca levanta exceção (um settle bom não pode virar incerto)."""
+    try:
+        status, reason = _v4125_ext_status(value)
+        with _V4125_EXT["lock"]:
+            _V4125_EXT["counts"][status] = int(_V4125_EXT["counts"].get(status) or 0) + 1
+        if status == "rejected":
+            key = "bazaar:rejected:" + hashlib.sha1(reason.encode("utf-8", "replace")).hexdigest()[:12]
+            if LEDGER.cache_claim(key, 21600):
+                log.warning(f"🏪 Bazaar RECUSOU o metadata deste settle: {reason or 'sem motivo'} — "
+                            f"o schema declarado precisa de ajuste (detalhe em /bazaar-status)")
+            else:
+                log.info(f"🏪 settle CDP ok · Bazaar: rejected ({reason[:80]})")
+        elif LEDGER.cache_claim(f"bazaar:status:{status}", 21600):
+            log.info(f"🏪 settle CDP ok · Bazaar: {status} — "
+                     f"{_V4125_EXT_MEANING.get(status, 'ver /bazaar-status')} "
+                     f"(os próximos settles com o mesmo status só entram no contador de /bazaar-status)")
+        else:
+            log.debug(f"🏪 settle CDP ok · Bazaar: {status}")
+    except Exception:
+        pass
+
+
+_V4125_BAZ_LAST_PREV = _bazaar_ext_last
+
+
+def _bazaar_ext_last() -> dict:  # noqa: F811
+    d = _V4125_BAZ_LAST_PREV()
+    try:
+        if isinstance(d, dict):
+            raw = d.get("extension_responses")
+            if raw:
+                status, reason = _v4125_ext_status(raw)
+                d["decoded"] = _v4125_ext_decode(raw)
+                d["bazaar_status"] = status
+                d["bazaar_status_meaning"] = _V4125_EXT_MEANING.get(status, "")
+                if reason:
+                    d["rejected_reason"] = reason
+            with _V4125_EXT["lock"]:
+                d["status_counts_this_worker"] = dict(_V4125_EXT["counts"])
+    except Exception:
+        pass
+    return d
+
+
+# Pyth: o aviso de entitlement diz o que fazer; "nenhum feed elegível" sai no máximo a cada 6 h
+# por worker.
+_V4125_PYTH_QUIET_S = max(900, int(os.environ.get("PYTH_QUIET_LOG_S", "21600")))
+_V4125_PYTH_ENT_PREV = _v4118_pyth_ent_log
+
+
+def _v4118_pyth_ent_log(msg):  # noqa: F811
+    text = str(msg)
+    low = text.lower()
+    if "no grant accepts" in low and "crypto" in low:
+        text += (" · o plano da PYTH_API_KEY não cobre cripto spot (desde o Pyth Core upgrade o Hermes "
+                 "exige plano pago); /pyth-price segue rotulado com CoinGecko → Coinbase/Kraken. Sem "
+                 "plano Pyth, remover PYTH_API_KEY no Railway encerra estas tentativas")
+    return _V4125_PYTH_ENT_PREV(text)
+
+
+# Fábrica: api.nasa.gov com DEMO_KEY dá 30 req/h e 50/dia por IP (no Railway o IP é dividido).
+# Com NASA_API_KEY (grátis em api.nasa.gov, 1.000 req/h) a chave entra só na hora do GET: a
+# especificação salva e os logs ficam sem a chave (erros passam por _v4119_redact).
+NASA_API_KEY = os.environ.get("NASA_API_KEY", "").strip()
+_V4125_FACTORY_GET_PREV = _factory_http_get
+
+
+def _v4125_nasa_url(url):
+    key = str(globals().get("NASA_API_KEY") or "").strip()
+    if not key or key.upper() == "DEMO_KEY":
+        return url
+    try:
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(str(url))
+        if (parts.hostname or "").lower() != "api.nasa.gov":
+            return url
+        pairs, found = [], False
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if k == "api_key":
+                found = True
+                pairs.append((k, key if (not v or v.upper() == "DEMO_KEY") else v))
+            else:
+                pairs.append((k, v))
+        if not found:
+            pairs.append(("api_key", key))
+        return urlunsplit(parts._replace(query=urlencode(pairs)))
+    except Exception:
+        return url
+
+
+def _factory_http_get(url):  # noqa: F811
+    keyed = _v4125_nasa_url(url)
+    r = _V4125_FACTORY_GET_PREV(keyed)
+    if keyed != url:
+        # algumas APIs da NASA (ex.: NeoWs) ecoam a api_key nos links do JSON: ela não chega ao comprador
+        try:
+            kb = str(globals().get("NASA_API_KEY") or "").strip().encode()
+            body = r.content
+            if kb and body and kb in body:
+                r._content = body.replace(kb, b"REDACTED")
+        except Exception:
+            pass
+    return r
+
+
+# Painel: total de endpoints com preço ao lado de quantos estão à venda agora (a home mostra só
+# os vendáveis); a diferença são os produtos fora da vitrine.
+@app.after_request
+def _v4125_dash_sellable(resp):
+    try:
+        if (request.path != "/dash/api/stats" or resp.status_code != 200
+                or resp.mimetype != "application/json"):
+            return resp
+        b = resp.get_json(silent=True)
+        if not isinstance(b, dict) or "endpoints" not in b:
+            return resp
+        off = sorted(p for p in list(BASE_PRICES) if not _sellable_now(p))
+        b["endpoints_sellable"] = len(BASE_PRICES) - len(off)
+        b["endpoints_off_shelf"] = off[:40]
+        resp.set_data(json.dumps(b, default=str))
+    except Exception as e:
+        log.debug(f"dash sellable: {e}")
+    return resp
 
 
 def _v4885_tail_check(path=None):
@@ -47033,4 +47547,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.124.0-STEADYFEED — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.125.0-DUALFEED — fim do arquivo (se esta linha faltar, a copia foi cortada)
