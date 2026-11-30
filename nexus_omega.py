@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.123.0-CLEARPATH.
+Current release: 48.124.0-STEADYFEED.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -11037,8 +11037,8 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path == "/alpha-signal" and sig and sig != "mpp-tempo":
-                _alpha_gate = _v4117_alpha_preflight()
+            if path in _V4124_TOPLIST_GATED and sig and sig != "mpp-tempo":
+                _alpha_gate = _v4124_toplist_preflight(path)
                 if _alpha_gate is not None:
                     _body, _code = _alpha_gate
                     _r = jsonify(_body)
@@ -40751,7 +40751,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.123.0-CLEARPATH"
+VERSION = "48.124.0-STEADYFEED"
 
 
 import ipaddress as _ipaddr_w
@@ -46646,6 +46646,371 @@ def _v4123_ip_index() -> str:
 _V4123_IP_INDEX = _v4123_ip_index()
 
 
+_V4124_SIGNAL_PATHS = frozenset(p.strip() for p in os.environ.get(
+    "TOP_COINS_LAST_GOOD_SIGNAL_PATHS", "/alpha-signal,/sinais,/agent-composable").split(",")
+    if p.strip())
+_V4124_SIGNAL_LG_S = max(60, min(_V4115_LG_S, int(os.environ.get("TOP_COINS_LAST_GOOD_SIGNAL_S", "300"))))
+_V4115_LG_PATHS = frozenset(_V4115_LG_PATHS | _V4124_SIGNAL_PATHS)
+_V4124_STATS = {"signal_lg_too_old": 0, "signals_not_recorded": 0, "warm_skipped": 0}
+
+
+def _v4124_innermost_path() -> str:
+    """O produto que está sendo calculado agora: topo da pilha da camada da verdade (item de
+    /batch, componente de job) ou, fora dela, o caminho da requisição."""
+    st = getattr(_V4104_UPL, "paths", None)
+    if isinstance(st, list) and st:
+        return str(st[-1])
+    try:
+        return str(request.path)
+    except RuntimeError:
+        return ""
+
+
+_V4124_LG_GET_PREV = _v4115_lg_get
+
+
+def _v4124_lg_get(k):
+    """Produto de sinal (momentum 1h/24h/7d) aceita a última lista validada só até
+    TOP_COINS_LAST_GOOD_SIGNAL_S; os demais seguem com TOP_COINS_LAST_GOOD_S."""
+    coins, age, source_ts = _V4124_LG_GET_PREV(k)
+    if coins and age is not None and _v4124_innermost_path() in _V4124_SIGNAL_PATHS \
+            and int(age) > _V4124_SIGNAL_LG_S:
+        _V4124_STATS["signal_lg_too_old"] += 1
+        return None, None, None
+    return coins, age, source_ts
+
+
+_v4115_lg_get = _v4124_lg_get
+
+
+def _v4124_top_is_stale() -> bool:
+    try:
+        from flask import g as _g, has_request_context as _hrc
+        if not _hrc():
+            return False
+        si = getattr(_g, "_v4115_stale_inputs", None)
+        top = si.get("top_coins") if isinstance(si, dict) else None
+        return isinstance(top, dict) and top.get("live") is False
+    except Exception:
+        return False
+
+
+_V4124_ADD_SIGNAL_PREV = LEDGER.add_signal
+
+
+def _v4124_add_signal(symbol, action, confidence, price):
+    """O histórico que alimenta o win rate só recebe sinal calculado sobre a lista AO VIVO: um
+    preço de minutos atrás gravado como preço de entrada distorceria o resultado."""
+    if _v4124_top_is_stale():
+        _V4124_STATS["signals_not_recorded"] += 1
+        return None
+    return _V4124_ADD_SIGNAL_PREV(symbol, action, confidence, price)
+
+
+LEDGER.add_signal = _v4124_add_signal
+
+_V4124_TOP_PIN = threading.local()
+_V4124_TOP_PREV = Market.top_coins
+
+
+def _v4124_top_coins(n=20):
+    """Dentro de um cálculo com a lista já validada (pré-gate do mesmo pedido), todos os
+    componentes leem a MESMA lista: regime, sinais e alpha não se contradizem."""
+    pinned = getattr(_V4124_TOP_PIN, "coins", None)
+    if pinned:
+        try:
+            k = int(n)
+        except Exception:
+            k = 0
+        if 1 <= k <= len(pinned):
+            return [dict(c) for c in pinned[:k]]
+    return _V4124_TOP_PREV(n)
+
+
+Market.top_coins = staticmethod(_v4124_top_coins)
+
+
+def _v4124_payment_seen(path):
+    """Replay/pendente vai para o reconciliador; nunca vira charged:false."""
+    sig = (request.headers.get("PAYMENT-SIGNATURE")
+           or request.headers.get("X-PAYMENT") or "").strip()
+    if not sig:
+        return False
+    try:
+        if LEDGER.replay_seen(hashlib.sha256(sig.encode()).hexdigest()):
+            return True
+    except Exception as e:
+        log.warning(f"pré-gate {path}: estado local do pagamento indisponível: {e}")
+        return None
+    try:
+        pdata = json.loads(base64.b64decode(sig).decode())
+        fp = _payment_fingerprint(pdata) if isinstance(pdata, dict) else ""
+    except Exception:
+        return False
+    if not fp:
+        return False
+    try:
+        return bool(LEDGER.payment_fingerprint_lookup(fp) or LEDGER.pending_get(fp))
+    except Exception as e:
+        log.warning(f"pré-gate {path}: estado local do pagamento indisponível: {e}")
+        return None
+
+
+def _v4124_composable_preflight():
+    """A lista de mercado (ao vivo ou a última validada dentro do limite do produto) é validada
+    e congelada ANTES de verify/settlement; sem ela o bundle não é cobrado."""
+    path = "/agent-composable"
+    seen = _v4124_payment_seen(path)
+    if seen is None:
+        return ({"status": "unavailable", "error": "payment_state_unavailable",
+                 "new_payment_required": False, "retry_after_seconds": 30,
+                 "note": ("The local payment state could not be checked safely. Retry "
+                          "this same request and payment payload; do not create a new payment."),
+                 "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+    if seen:
+        return None
+    top = Market.top_coins(20)
+    if isinstance(top, list) and len(top) >= 18:
+        from flask import g as _g
+        _g.losbeto_toplist_preflight = {"path": path, "top": [dict(c) for c in top[:20]]}
+        return None
+    log.info(f"pré-gate {path}: dataset indisponível (top_20_valid_coins)")
+    return ({"status": "upstream_unavailable", "error": "required_market_data_unavailable",
+             "charged": False, "settlement_attempted": False,
+             "missing": ["top_20_valid_coins"],
+             "note": ("No settlement was attempted; the attached payment was not "
+                      "verified or captured. Retry with the same payment after the "
+                      "upstream recovers."),
+             "retry_after_seconds": 60, "provider": f"Losbeto/{VERSION}",
+             "ts": int(time.time())}, 503)
+
+
+_v4124_composable_preflight = _v4111_watch_pregate("/agent-composable", _v4124_composable_preflight)
+_V4124_TOPLIST_GATED = frozenset({"/alpha-signal", "/agent-composable"})
+
+
+def _v4124_toplist_preflight(path):
+    if path == "/alpha-signal":
+        return _v4117_alpha_preflight()
+    if path == "/agent-composable":
+        return _v4124_composable_preflight()
+    return None
+
+
+def _v4124_compose_summary(fg, regime, sinais, whales):
+    if isinstance(fg, dict) and fg.get("value") is not None:
+        return _compose_ai_summary(fg, regime, sinais, whales)
+    parts = ["F&G indisponível nesta chamada (fonte fora) — não estimado.",
+             f"Regime: {regime.get('regime', 'range')}."]
+    if sinais:
+        buy_ct = sum(1 for s in sinais if s.get("action") == "buy")
+        parts.append(f"{buy_ct}/{len(sinais)} sinais em COMPRA.")
+    if whales:
+        parts.append(f"{len(whales)} whales ativas — fluxo institucional presente.")
+    return " ".join(parts)
+
+
+def _v4124_composable_bundle():
+    """Regime, sinais e alpha saem da MESMA lista validada (a do pré-gate, ou uma leitura própria
+    quando chamado por /batch ou crédito). Sem a lista o bundle não é vendido (503 → estorno pelo
+    caminho normal); o Fear & Greed fora aparece como ausente, nunca como um 50 inventado."""
+    from flask import g as _g, has_request_context as _hrc
+    pre = _g.get("losbeto_toplist_preflight") if _hrc() else None
+    top = (pre.get("top") if isinstance(pre, dict) and pre.get("path") == "/agent-composable"
+           else None)
+    if top:
+        # a lista foi validada no pré-gate deste pedido: conta como fonte que respondeu
+        _v4112_source_answered("pregate:top_20")
+    else:
+        top = Market.top_coins(20)
+    if not isinstance(top, list) or len(top) < 18:
+        _v4112_core_failed("api.coingecko.com top_coins")
+        return ({"status": "unavailable", "error": "upstream_unavailable",
+                 "detail": ("The CoinGecko top-market-cap list that this bundle's regime, signals and "
+                            "alpha are computed from did not answer on this call, and no validated copy "
+                            f"from the last {_V4124_SIGNAL_LG_S // 60} min exists. It is not sold as data."),
+                 "upstreams_failed": ["api.coingecko.com top_coins"], "retry_after_seconds": 60,
+                 "endpoint": "/agent-composable", "provider": f"Losbeto/{VERSION}",
+                 "ts": int(time.time())}, 503)
+    _V4124_TOP_PIN.coins = [dict(c) for c in top[:20]]
+    try:
+        regime = Brain.regime()
+        signals = Brain.sinais(_V4124_TOP_PIN.coins).get("signals", [])
+    finally:
+        _V4124_TOP_PIN.coins = None
+    fg = Market.fear_greed(strict=True)
+    binance_rows = Market.binance_24h() or []
+    whales = Market.whale_alert()[:3]
+    anom = Brain.anomalias()
+    alpha = {"alpha_signals": [s for s in signals if s.get("confidence", 0) >= 0.7][:3],
+             "win_rate": LEDGER.win_rate(), "poi_multiplier": LEDGER.get_poi_multiplier(),
+             "method": ("1h/24h/7d momentum over the validated top-20 market-cap "
+                        "list; confidence >= 0.70 only; at most three signals."),
+             "version": VERSION}
+    top_signals = signals[:3]
+    unavailable = []
+    if not isinstance(fg, dict):
+        unavailable.append("fear_greed")
+    if not binance_rows:
+        unavailable += ["whales_24h", "anomalies"]
+    body = {
+        "service": "Losbeto — Agent Composable Bundle",
+        "version": VERSION,
+        "ts": int(time.time()),
+        "savings": "~40% vs chamar 5 endpoints separadamente",
+        "bundle": {
+            "regime": regime,
+            "fear_greed": fg if isinstance(fg, dict) else None,
+            "top_signals": top_signals,
+            "whales_24h": whales,
+            "anomalies": anom,
+            "alpha": alpha,
+        },
+        "actionable_summary": _v4124_compose_summary(fg, regime, top_signals, whales),
+        "_agent_metadata": {
+            "provider": "Losbeto",
+            "unique_value": "Bundle otimizado para agentes que precisam de contexto agregado",
+            "endpoints_included": 5,
+        },
+    }
+    if unavailable:
+        body["unavailable_components"] = unavailable
+        body["note"] = ("Components listed in unavailable_components had no live source on this "
+                        "call; they are shown empty or null, never estimated.")
+    return body
+
+
+def _v4124_composable_safe():
+    """Erro inesperado depois do settlement sai como falha declarada (caminho normal de estorno),
+    não como um 500 cru com a cobrança mantida."""
+    try:
+        return _v4124_composable_bundle()
+    except LLMUnavailable:
+        raise
+    except Exception as e:
+        _V4124_TOP_PIN.coins = None
+        log.warning(f"/agent-composable: falha interna ao montar o bundle ({type(e).__name__}: "
+                    f"{str(e)[:120]}) — não vendido")
+        return ({"status": "unavailable", "error": "endpoint_failure",
+                 "detail": "The bundle could not be assembled on this call. It is not sold as data.",
+                 "retry_after_seconds": 60, "endpoint": "/agent-composable",
+                 "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+
+
+_V4124_COMPOSABLE_PREV = _composable_bundle
+_composable_bundle = _v4124_composable_safe
+
+
+_V4124_WARM_YIELD = os.environ.get("WARMER_YIELD_TO_PAID", "1") != "0"
+_V4124_WARM_WINDOW_S = max(30, int(os.environ.get("WARMER_PAID_WINDOW_S", "180")))
+_V4124_WARM_PAID_MIN = max(1, int(os.environ.get("WARMER_PAID_MIN", "2")))
+_V4124_WARM_SKIP_MAX = max(0, int(os.environ.get("WARMER_SKIP_MAX", "2")))
+_V4124_WARM_SKIPS = {"n": 0}
+
+
+def _v4124_recent_paid(window_s) -> int:
+    try:
+        with LEDGER._conn() as c:
+            row = c.execute("SELECT COUNT(*) FROM revenue WHERE ts > ?",
+                            (int(time.time()) - int(window_s),)).fetchone()
+        return int((row or [0])[0] or 0)
+    except Exception:
+        return 0
+
+
+_V4124_WARM_PREV = _warm_once
+
+
+def _warm_once(paths, label):  # noqa: F811
+    """Preview grátis cede a vez a quem paga: com entregas pagas em curso (uma rodada de compras,
+    um agente comprando em sequência) o ciclo é pulado — as chamadas pagas já renovam os mesmos
+    dados, e a rajada do warmer não disputa a cota das fontes (ex.: CoinGecko em 429). No máximo
+    WARMER_SKIP_MAX ciclos seguidos; o seguinte roda de qualquer jeito."""
+    if label == "dados" and _V4124_WARM_YIELD and _V4124_WARM_SKIPS["n"] < _V4124_WARM_SKIP_MAX:
+        n = _v4124_recent_paid(_V4124_WARM_WINDOW_S)
+        if n >= _V4124_WARM_PAID_MIN:
+            _V4124_WARM_SKIPS["n"] += 1
+            _V4124_STATS["warm_skipped"] += 1
+            log.info(f"🔥 warmer[dados]: ciclo pulado — {n} entrega(s) paga(s) nos últimos "
+                     f"{_V4124_WARM_WINDOW_S}s; as compras já renovam esses dados e a cota das "
+                     f"fontes fica para quem paga")
+            return 0
+    if label == "dados":
+        _V4124_WARM_SKIPS["n"] = 0
+    return _V4124_WARM_PREV(paths, label)
+
+
+_V4124_NOTE_CUT_RE = re.compile(
+    r"\b(?:price|pricing)\s+(?:reductions?|cuts?|decreases?|drops?)\b"
+    r"|\b(?:reduc(?:e|ed|ing)|lower(?:ed|ing)?|cut(?:ting)?|decreas(?:e|ed|ing)|drop(?:ped|ping)?)\s+"
+    r"(?:the\s+|their\s+|its\s+)?(?:prices?|pricing)\b"
+    r"|\bredu[çc][ãa]o\s+(?:de|do|dos)\s+pre[çc]os?\b"
+    r"|\b(?:reduzir|baixar|cortar|diminuir)\s+(?:o\s+|os\s+)?pre[çc]os?\b", re.I)
+_V4124_OPS_VALIDATE_PREV = _ops_validate
+
+
+def _v4124_ops_validate(action, candidates):
+    """Nota do planner que recomenda cortar preço obedece à mesma prova estruturada exigida de um
+    adjust_price de redução: sem endpoint nomeado com o sinal e os limiares, a nota não vai ao
+    Telegram (sondagens sem venda nunca provam que o preço é a barreira)."""
+    ok, mode = _V4124_OPS_VALIDATE_PREV(action, candidates)
+    if not ok or action.get("action") != "note":
+        return ok, mode
+    txt = str(action.get("text") or "")
+    if _V4124_NOTE_CUT_RE.search(txt):
+        mentioned = re.findall(r"/[A-Za-z0-9][A-Za-z0-9._~/-]{0,59}", txt)
+        if not mentioned:
+            return False, "nota recomenda reduzir preço sem evidência estruturada"
+        for ep in mentioned:
+            info = ((candidates or {}).get("endpoints") or {}).get(ep.rstrip(".,;:)")) or {}
+            if not _ops_price_cut_evidence(info):
+                return False, f"nota recomenda reduzir preço sem evidência suficiente para {ep}"
+    return ok, mode
+
+
+_ops_validate = _v4124_ops_validate
+
+
+def _v4124_rl_bucket(req, host):
+    """Cota da CoinGecko: o pool sem chave é por IP (no Railway, dividido com outros clientes) e a
+    chave Demo/Pro tem cota própria — o 429 de um balde não bloqueia o outro."""
+    try:
+        hdrs = getattr(req, "headers", None) or {}
+        keyed = bool(hdrs.get("x-cg-demo-api-key") or hdrs.get("x-cg-pro-api-key"))
+    except Exception:
+        keyed = False
+    return f"{host}#key" if keyed else host
+
+
+def _v4124_rl_send(self, req, **kw):
+    try:
+        host = (_v4104_urlparse(str(getattr(req, "url", "") or "")).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host not in _V4111_RL_HOSTS:
+        return _V4111_SEND_BELOW(self, req, **kw)
+    bucket = _v4124_rl_bucket(req, host)
+    left = _V4111_RL_UNTIL.get(bucket, 0.0) - time.time()
+    if left > 0:
+        _V4111_RL_STATS["short_circuited"] += 1
+        return _v4111_local_429(req, left)
+    r = _V4111_SEND_BELOW(self, req, **kw)
+    if getattr(r, "status_code", 0) == 429:
+        wait = max(5, min(300, _v4111_retry_after(r.headers.get("Retry-After"))))
+        _V4111_RL_UNTIL[bucket] = time.time() + wait
+        _V4111_RL_STATS["cooldowns"] += 1
+        if bucket == host:
+            log.info(f"⏳ {host} respondeu 429 — novas chamadas a esse host aguardam {wait}s "
+                     f"(429 reproduzido localmente, sem rede)")
+        else:
+            log.info(f"⏳ {host} respondeu 429 à chave COINGECKO_API_KEY — novas chamadas com a chave "
+                     f"aguardam {wait}s (as sem chave seguem a própria cota)")
+    return r
+
+
+_V4104_ORIG_SEND = _v4124_rl_send
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -46668,4 +47033,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.123.0-CLEARPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.124.0-STEADYFEED — fim do arquivo (se esta linha faltar, a copia foi cortada)
