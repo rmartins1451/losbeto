@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.128.0-PRICEFLOOR.
+Current release: 48.129.0-ONEPRICE.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -5106,7 +5106,7 @@ class Brain:
             "catalog_map": {
                 "featured": [e for e in FEATURED_ENDPOINTS if _sellable_now(e)][:8],
                 "cheapest": [{"endpoint": e, "price_usdc": p}
-                             for e, p in sorted(((e, p) for e, p in BASE_PRICES.items()
+                             for e, p in sorted(((e, _charged_price(e, 0.0)) for e in BASE_PRICES
                                                  if e not in CREDIT_PLANS and _sellable_now(e)),
                                                 key=lambda x: x[1])[:5]],
                 "free": ["/ip", "/sample", "/losbeto-alpha-score",
@@ -6097,19 +6097,43 @@ except ValueError:
     X402_MIN_PRICE_USD = 0.001
 
 
+def _poi_multiplier_now() -> float:
+    """Multiplicador da taxa de acerto lido uma vez por requisição: os preços de uma mesma resposta
+    (catálogo, página, desafio 402) saem do mesmo valor, com uma consulta só ao banco."""
+    if has_request_context():
+        from flask import g as _g
+        v = getattr(_g, "_poi_mult", None)
+        if v is None:
+            v = float(LEDGER.get_poi_multiplier())
+            _g._poi_mult = v
+        return v
+    return float(LEDGER.get_poi_multiplier())
+
+
 def get_dynamic_price(endpoint: str) -> float:
     base = PRICE_OVERRIDES.get(endpoint, BASE_PRICES.get(endpoint, 0.05))
     if endpoint == "/starter-pack" or endpoint in CREDIT_PLANS:
         return round(base, 4)  # âncoras/planos: preço estável, sem multiplicador PoI
     if not DYNAMIC_PRICING:
         return base
-    poi = LEDGER.get_poi_multiplier()
+    poi = _poi_multiplier_now()
     if endpoint in ("/alpha-signal", "/insider-track", "/mev-flow",
                     "/smart-money", "/copytrade", "/market-brief",
                     "/portfolio-copilot", "/launch-sniper", "/whale-dossier",
                     "/thesis-engine"):
         poi = 1.0 + (poi - 1.0) * 2
     return round(max(base * max(0.5, min(3.0, poi)), min(base, X402_MIN_PRICE_USD)), 4)
+
+
+def _charged_price(ep, default=None):
+    """Preço que o desafio 402 cobra agora: o valor que catálogos, páginas e respostas mostram.
+    Com DYNAMIC_PRICING desligado é o preço de lista; ligado, já vem com o multiplicador."""
+    if ep not in BASE_PRICES:
+        return default
+    try:
+        return float(get_dynamic_price(ep))
+    except Exception:
+        return BASE_PRICES.get(ep, default)
 
 
 def _call_price_bounds():
@@ -8741,7 +8765,7 @@ def _build_402(endpoint: str, price_override: float = None):
         _cp = CREDIT_PLANS[endpoint]
         _bundles = [
             {"endpoint":   _p,
-             "price_usdc": BASE_PRICES.get(_p),
+             "price_usdc": _charged_price(_p),
              "credit_usd": _cfg.get("balance_usd"),
              "ttl_days":   _cfg.get("ttl_days"),
              "bonus":      _cfg.get("bonus")}
@@ -12811,7 +12835,7 @@ def plans_json():
     `/plans?endpoint=/fetch` dá a decisão para esse produto. Sem o parâmetro,
     usa VWAP orgânico de 30d quando disponível; nunca auto compras."""
     base = _public_base()
-    paid = sorted(p for e, p in BASE_PRICES.items() if e not in CREDIT_PLANS and p > 0)
+    paid = sorted(p for p in (_charged_price(e, 0.0) for e in BASE_PRICES if e not in CREDIT_PLANS) if p > 0)
     avg = (sum(paid) / len(paid)) if paid else 0.02
     median = paid[len(paid) // 2] if paid else 0.02
     selected = (request.args.get("endpoint") or "").strip()
@@ -14388,10 +14412,10 @@ def get_pricing():
             "free":  {"endpoints": ["/ip", "/sample", "/losbeto-alpha-score", "/launch-risk-preview",
                                     "/receipts", "/credits-status"],
                       "price": "grátis", "limit": "rate-limited"},
-            "discovery": {"endpoints": [e for e, p in BASE_PRICES.items() if p <= 0.03 and _sellable_now(e)], "price_range": "$0.01-0.03"},
-            "core":      {"endpoints": [e for e, p in BASE_PRICES.items() if 0.03 < p <= 0.12 and _sellable_now(e)], "price_range": "$0.04-0.12"},
-            "pro":       {"endpoints": [e for e, p in BASE_PRICES.items() if 0.12 < p <= 0.35 and _sellable_now(e)], "price_range": "$0.15-0.35"},
-            "flagship":  {"endpoints": [e for e, p in BASE_PRICES.items() if 0.35 < p <= 1.00 and e not in CREDIT_PLANS and _sellable_now(e)],
+            "discovery": {"endpoints": [e for e, p in ((e_, _charged_price(e_, 0.0)) for e_ in BASE_PRICES) if p <= 0.03 and _sellable_now(e)], "price_range": "$0.01-0.03"},
+            "core":      {"endpoints": [e for e, p in ((e_, _charged_price(e_, 0.0)) for e_ in BASE_PRICES) if 0.03 < p <= 0.12 and _sellable_now(e)], "price_range": "$0.04-0.12"},
+            "pro":       {"endpoints": [e for e, p in ((e_, _charged_price(e_, 0.0)) for e_ in BASE_PRICES) if 0.12 < p <= 0.35 and _sellable_now(e)], "price_range": "$0.15-0.35"},
+            "flagship":  {"endpoints": [e for e, p in ((e_, _charged_price(e_, 0.0)) for e_ in BASE_PRICES) if 0.35 < p <= 1.00 and e not in CREDIT_PLANS and _sellable_now(e)],
                           "price_range": "$0.49-1.00"},
             "credits":   {"endpoints": list(CREDIT_PLANS), "price_range": f"{_cheapest_plan_label()}-99.99",
                           "note": "One on-chain transaction, then N calls via the X-API-Key header — no per-request settlement"},
@@ -14653,7 +14677,7 @@ def agents_txt():
         "",
     ]
     for p in sorted(BASE_PRICES):
-        linhas.append(f"{p} ${BASE_PRICES[p]:.3f}")
+        linhas.append(f"{p} ${_usd3(_charged_price(p, 0.0))}")
     resp = app.response_class("\n".join(linhas) + "\n", mimetype="text/plain")
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "public, max-age=3600"
@@ -14665,7 +14689,7 @@ def agents_txt():
 def mpp_discovery():
     base = _public_base()
     endpoints = [{"path": p, "method": "GET",
-                  "price": {"amount": f"{BASE_PRICES[p]:.6f}", "currency": "USD"},
+                  "price": {"amount": f"{_charged_price(p, 0.0):.6f}", "currency": "USD"},
                   "response_type": "sync"}
                  for p in sorted(BASE_PRICES)]
     resp = jsonify({
@@ -16011,7 +16035,7 @@ def root():
             if ep in eps: return f'<span class="tag {t}">{t.upper()}</span>'
         return ""
     rows = []
-    sorted_eps = sorted(((e, p) for e, p in BASE_PRICES.items() if e not in CREDIT_PLANS),
+    sorted_eps = sorted(((e, _charged_price(e, 0.0)) for e in BASE_PRICES if e not in CREDIT_PLANS),
                       key=lambda x: x[1])
     for ep, price in sorted_eps:
         _d = ENDPOINT_DESC.get(ep, ep)
@@ -16019,7 +16043,7 @@ def root():
         tags = " ".join(f'<span class="tag">{t}</span>' for t in ENDPOINT_TAGS.get(ep, [])[:2])
         rows.append(f'<tr><td><code>{ep}</code> {_tag(ep)}</td><td>${price:.4f}</td><td>{tags}</td><td style="color:var(--muted)">{desc}</td></tr>')
     rows_html = "".join(rows)
-    min_price = min(BASE_PRICES.values())
+    min_price = min(_charged_price(p_, 0.0) for p_ in BASE_PRICES)
     receipt_rows = []
     try:
         with LEDGER.lock, LEDGER._conn() as _c:
@@ -19864,7 +19888,7 @@ def discover():
     out = []
     for path, sim in hits:
         item = {"endpoint": path,
-                "price_usd": round(BASE_PRICES.get(path, 0.0), 4),
+                "price_usd": round(_charged_price(path, 0.0), 4),
                 "description": _cap500(ENDPOINT_DESC.get(path, ""), 220),
                 "tags": ENDPOINT_TAGS.get(path, []),
                 "pay_with": f"{_public_base()}{path}"}
@@ -20893,7 +20917,7 @@ def _also_bought(path):
     recs = []
     for score, ep in (_ALSO["map"].get(path) or []):
         recs.append({"endpoint": ep,
-                     "price_usd": round(BASE_PRICES.get(ep, 0.0), 4),
+                     "price_usd": round(_charged_price(ep, 0.0), 4),
                      "description": _cap500(ENDPOINT_DESC.get(ep, ""), 140),
                      "co_purchase_score": score})
     return recs
@@ -21351,7 +21375,7 @@ def lead_watch_loop():
                 _notify_telegram(
                     f"🔥 *LEAD QUENTE — quase-venda*\n\n"
                     f"IP `{ip}` bateu *{n}×* em `{ep}` (24h) sem liquidar.\n"
-                    f"Preço: ${BASE_PRICES.get(ep, 0):.4f}\n\n"
+                    f"Preço: ${_charged_price(ep, 0.0):.4f}\n\n"
                     f"A máquina já decidiu QUE quer — o caminho está no próprio 402 "
                     f"(amostra grátis + POST /register $0.99 → key). Nada a fazer; "
                     f"é consciência situacional do funil.")
@@ -22669,11 +22693,11 @@ _PARAM_RULES["/br-archive"] = {
 def skill_md():
     base = _public_base()
     jobs = "\n".join(
-        f"| `{p}` | ${BASE_PRICES[p]:.2f} | {ENDPOINT_DESC[p].split('.')[0]}. |"
+        f"| `{p}` | ${_usd3(_charged_price(p, 0.0), 2)} | {ENDPOINT_DESC[p].split('.')[0]}. |"
         for p in JOB_SUITE)
     top = "\n".join(
-        f"| `{p}` | ${BASE_PRICES[p]:.3f} | {ENDPOINT_DESC.get(p, p).split('.')[0]}. |"
-        for p in sorted(BASE_PRICES, key=lambda x: BASE_PRICES[x])
+        f"| `{p}` | ${_usd3(_charged_price(p, 0.0))} | {ENDPOINT_DESC.get(p, p).split('.')[0]}. |"
+        for p in sorted(BASE_PRICES, key=lambda x: _charged_price(x, 0.0))
         if p not in JOB_SUITE and p not in CREDIT_PLANS)[:2600]
     body = f"""---
 name: losbeto-market-intel
@@ -22741,7 +22765,7 @@ def jobs_index():
                     "a verdict — cheaper and faster than calling endpoints apart."),
         "jobs": [{
             "endpoint": f"{base}{p}",
-            "price_usdc": BASE_PRICES[p],
+            "price_usdc": _charged_price(p, 0.0),
             "description": ENDPOINT_DESC[p],
             "tags": ENDPOINT_TAGS.get(p, []),
             "free_preview": f"{base}{p}?preview=1",
@@ -23074,8 +23098,8 @@ def _chat_facts() -> str:
     try:
         n = len(BASE_PRICES)
         price_min, price_max = _call_price_bounds()
-        cheap = sorted(BASE_PRICES.items(), key=lambda kv: kv[1])[:6]
-        cheap_s = ", ".join(f"{p}=${v:.3f}" for p, v in cheap)
+        cheap = sorted(((p_, _charged_price(p_, 0.0)) for p_ in BASE_PRICES), key=lambda kv: kv[1])[:6]
+        cheap_s = ", ".join(f"{p}=${_usd3(v)}" for p, v in cheap)
         plans_s = "; ".join(f"{v['display_price']}→${v['balance_usd']:.2f} credit ({v['bonus']})"
                             for k, v in list(CREDIT_PLANS.items())[:4] if v.get("balance_usd", 0) > 0)
     except Exception:
@@ -24543,7 +24567,7 @@ def llms_txt():
     lines += ["", "## Endpoints por Tier"]
     tiers = {"DISCOVERY ($0.01-0.03)": [], "CORE ($0.04-0.12)": [],
              "PRO ($0.15-0.35)": [], "FLAGSHIP ($0.49-1.00)": []}
-    for p, price in sorted(BASE_PRICES.items(), key=lambda x: x[1]):
+    for p, price in sorted(((p_, _charged_price(p_, 0.0)) for p_ in BASE_PRICES), key=lambda x: x[1]):
         if p in CREDIT_PLANS or not _sellable_now(p):
             continue
         if price <= 0.03:
@@ -27804,12 +27828,12 @@ def agentic_market_manifest():
                    "eip712_domain": {"name": "USD Coin", "version": "2"}}]
                  if (ENABLE_BASE and BASE_PAYTO_EVM) else []),
             "credit_plans": [
-                {"path": ep, "price_usdc": BASE_PRICES.get(ep, 0),
+                {"path": ep, "price_usdc": _charged_price(ep, 0),
                  "pitch": (CREDIT_PLANS.get(ep) or {}).get("pitch", "")}
                 for ep in CREDIT_PLANS if ep in BASE_PRICES
             ],
-            "min_call_price_usdc": min(BASE_PRICES.values()) if BASE_PRICES else 0,
-            "max_call_price_usdc": max(BASE_PRICES.values()) if BASE_PRICES else 0,
+            "min_call_price_usdc": min(_charged_price(p_, 0.0) for p_ in BASE_PRICES) if BASE_PRICES else 0,
+            "max_call_price_usdc": max(_charged_price(p_, 0.0) for p_ in BASE_PRICES) if BASE_PRICES else 0,
         },
         "catalog": {
             "total_endpoints": len(BASE_PRICES),
@@ -27956,7 +27980,7 @@ def llms_full_txt():
     tiers_map = [("DISCOVERY", 0.03), ("CORE", 0.12), ("PRO", 0.35),
                  ("FLAGSHIP", 1.0), ("PREMIUM", 999)]
     grouped = {name: [] for name, _cap in tiers_map}
-    for p, price in sorted(BASE_PRICES.items(), key=lambda x: x[1]):
+    for p, price in sorted(((p_, _charged_price(p_, 0.0)) for p_ in BASE_PRICES), key=lambda x: x[1]):
         if p in CREDIT_PLANS or not _sellable_now(p):
             continue
         for name, cap in tiers_map:
@@ -28083,7 +28107,7 @@ def endpoint_markdown(endpoint_name):
         "## Related endpoints",
     ]
     related = sorted(
-        [(p, pr) for p, pr in BASE_PRICES.items() if p != path],
+        [(p, _charged_price(p, 0.0)) for p in BASE_PRICES if p != path],
         key=lambda x: abs(x[1] - price)
     )[:3]
     for p, pr in related:
@@ -29246,9 +29270,9 @@ def br_pit_proof():
         },
         "paid_products": {
             "as_of": {"url": f"{base}/br-asof?series=ipca_12m_pct&date={_V4104_ASOF_DAY}",
-                      "price_usdc": BASE_PRICES.get("/br-asof")},
+                      "price_usdc": _charged_price("/br-asof")},
             "revisions": {"url": f"{base}/br-revisions?series=ipca_12m_pct",
-                          "price_usdc": BASE_PRICES.get("/br-revisions")},
+                          "price_usdc": _charged_price("/br-revisions")},
         },
         "ts": int(time.time()), "version": VERSION,
     })
@@ -29388,15 +29412,15 @@ def why_buy():
                 {"endpoint": "/br-asof",
                  "because": "the revised series you can fetch for free today is "
                             "NOT what was published back then — this is",
-                 "price_usdc": BASE_PRICES.get("/br-asof")},
+                 "price_usdc": _charged_price("/br-asof")},
                 {"endpoint": "/br-revisions",
                  "because": "no public Brazilian vintage database exists; this "
                             "one cannot be rebuilt retroactively",
-                 "price_usdc": BASE_PRICES.get("/br-revisions")},
+                 "price_usdc": _charged_price("/br-revisions")},
                 {"endpoint": "/br-archive",
                  "because": "signed daily snapshot of the Brazilian market, "
                             "immutable by construction",
-                 "price_usdc": BASE_PRICES.get("/br-archive")},
+                 "price_usdc": _charged_price("/br-archive")},
             ],
         },
         "free_proof": f"{base}/br-pit-proof",
@@ -29603,8 +29627,8 @@ def build_scorecard() -> dict:
         },
         "catalog": {
             "priced_endpoints": len(BASE_PRICES),
-            "min_price_usdc": min(BASE_PRICES.values()) if BASE_PRICES else None,
-            "max_price_usdc": max(BASE_PRICES.values()) if BASE_PRICES else None,
+            "min_price_usdc": min(_charged_price(p_, 0.0) for p_ in BASE_PRICES) if BASE_PRICES else None,
+            "max_price_usdc": max(_charged_price(p_, 0.0) for p_ in BASE_PRICES) if BASE_PRICES else None,
             "networks": [n for n, on in (("eip155:8453", ENABLE_BASE),
                                          (f"solana:{SOL_GENESIS}", True),
                                          (ALGO_CAIP2, ENABLE_ALGO)) if on],
@@ -29805,7 +29829,7 @@ def fidelity_json():
     for ep, spec in FIDELITY_SPECS.items():
         specs.append({
             "endpoint": ep,
-            "price_usdc": BASE_PRICES.get(ep),
+            "price_usdc": _charged_price(ep),
             "probe_url": base + spec["probe_url"],
             "method": spec["method"],
             "free_probe": not spec["paid"],
@@ -31485,7 +31509,7 @@ def zero_upstream_json():
         "verify": ("Call each one repeatedly and compare its latency "
                    "distribution against any endpoint not on this list."),
         "endpoints": [
-            {"path": p, "price_usdc": BASE_PRICES.get(p),
+            {"path": p, "price_usdc": _charged_price(p),
              "upstream_calls": 0,
              "example": base + p + "?" + urlencode(_V47_PRODUCTS[p][4]),
              "purpose": _V47_PRODUCTS[p][2].split(".")[0] + "."}
@@ -31513,21 +31537,21 @@ def what_agents_buy():
     return jsonify({
         "formula": "value_to_agent = cost_of_cheapest_alternative - price_here",
         "worth_paying_for": [
-            {"endpoint": "/br-asof", "price_usdc": BASE_PRICES.get("/br-asof"),
+            {"endpoint": "/br-asof", "price_usdc": _charged_price("/br-asof"),
              "alternative": "does not exist — no public Brazilian vintage database",
              "why": "the revised series you can fetch free today is not what was published then"},
-            {"endpoint": "/br-revisions", "price_usdc": BASE_PRICES.get("/br-revisions"),
+            {"endpoint": "/br-revisions", "price_usdc": _charged_price("/br-revisions"),
              "alternative": "does not exist",
              "why": "cannot be reconstructed retroactively by anyone, including us"},
-            {"endpoint": "/br-bizdays", "price_usdc": BASE_PRICES.get("/br-bizdays"),
+            {"endpoint": "/br-bizdays", "price_usdc": _charged_price("/br-bizdays"),
              "alternative": "implement the ANBIMA calendar yourself and maintain it",
              "why": "Easter-linked holidays plus a 2024 statutory change; getting it wrong corrupts rate math silently"},
-            {"endpoint": "/br-pix-parse", "price_usdc": BASE_PRICES.get("/br-pix-parse"),
+            {"endpoint": "/br-pix-parse", "price_usdc": _charged_price("/br-pix-parse"),
              "alternative": "implement EMV-MPM TLV plus CRC16-CCITT yourself",
              "why": "rejects a tampered QR before an agent moves money"},
         ],
         "convenience_only": [
-            {"endpoint": p, "price_usdc": BASE_PRICES.get(p),
+            {"endpoint": p, "price_usdc": _charged_price(p),
              "free_alternative": src,
              "verdict": "do not pay for this unless you want one schema and one payment rail"}
             for p, src in sorted(COMMODITY_ENDPOINTS.items())
@@ -31684,7 +31708,7 @@ def x402_sig():
     catalog = {}
     for ep in sorted(BASE_PRICES):
         if ENDPOINT_DESC.get(ep):
-            catalog[ep] = round(BASE_PRICES[ep], 6)
+            catalog[ep] = round(_charged_price(ep, 0.0), 6)
     payload = {
         "issuer":       "Losbeto",
         "base":         base,
@@ -32432,6 +32456,7 @@ function walletErrMsg(e, net){
 // v48.104.0: erro da carteira na transferencia vira instrucao + aviso ao no (antes: "Error: Unexpected
 // error" na tela e nada no log — o operador so descobriu testando).
 let PRE_LAST = null;
+let SOL_HELD = null;
 function fmtEth(w){ try{ return (Number(w) / 1e18).toFixed(7); }catch(e){ return '?'; } }
 function xferErrMsg(e){
   const known = walletErrMsg(e);
@@ -32618,20 +32643,32 @@ function ptEvm(code, pre, from){
   }
   return '';
 }
+function solSwapEn(need){
+  const s = (typeof SOL_HELD === 'number' && isFinite(SOL_HELD) && SOL_HELD > 0) ? SOL_HELD : 0;
+  return s > 0 ? (' This account holds ' + s.toFixed(4) + ' SOL, and this checkout is paid in USDC: in Phantom, ' +
+    'swap SOL for at least ' + Number(need).toFixed(4) + ' USDC on the Solana network, then tap Pay again.') : '';
+}
 function ptSol(code, owner, have, need){
   const conta = owner ? ' (' + shortAddr(owner) + ')' : '';
   if(code === 'sol_rpc')
     return '⚠ Não foi possível consultar a rede Solana agora: o saldo não foi verificado, o Phantom não pediu ' +
            'assinatura e nada foi cobrado. Tente de novo em alguns segundos.';
   if(code !== 'sol_no_ata' && code !== 'sol_no_usdc') return '';
+  const sol = (typeof SOL_HELD === 'number' && isFinite(SOL_HELD) && SOL_HELD > 0) ? SOL_HELD : 0;
   return '⚠ O Phantom não pediu assinatura: nada foi assinado nem cobrado.\n' +
     'Sua conta Phantom na Solana' + conta + ' tem ' + (code === 'sol_no_ata' ? '0' : ptNum(have, 4)) +
     ' USDC na rede Solana e este pagamento custa ' + ptNum(need, 4) + ' USDC.\n' +
     'O que fazer:\n' +
-    '1) Envie USDC pela rede Solana para essa conta (numa corretora, saque USDC escolhendo a rede SOLANA) ou ' +
+    (sol > 0
+      ? '1) Essa conta tem ' + ptNum(sol, 4) + ' SOL (no Phantom aparece como "Solana"), e este pagamento é em ' +
+        'USDC. No Phantom, toque em Trocar (Swap) e troque SOL por pelo menos ' + ptNum(need, 4) +
+        ' USDC na rede Solana; a troca cobra uma taxa pequena em SOL, então deixe um pouco de SOL na conta.\n2) Ou e'
+      : '1) E') +
+    'nvie USDC pela rede Solana para essa conta (numa corretora, saque USDC escolhendo a rede SOLANA) ou ' +
     'selecione no Phantom a conta que tem USDC.\n' +
-    '2) Toque de novo no botão roxo "Pay with Phantom · USDC on Solana".\n' +
-    'Não precisa de SOL: o facilitador paga a taxa da rede Solana.' +
+    (sol > 0 ? '3' : '2') + ') Toque de novo no botão roxo "Pay with Phantom · USDC on Solana".\n' +
+    (sol > 0 ? 'Para pagar, não precisa de SOL: o facilitador paga a taxa da rede Solana.'
+             : 'Não precisa de SOL: o facilitador paga a taxa da rede Solana.') +
     (IS_CREDIT ? '' : '\nOu pague pela Base, no botão verde "Pay with browser wallet", ou pelo cartão de transferência manual.');
 }
 function ptWalletErr(e, net){
@@ -32858,12 +32895,14 @@ async function paySolana(){
     // que virou 403 sem chave de API).
     let srcAta = await ataOf(w3, owner, mint);
     let have = 0, found = false, answered = false, blockhash = null;
+    SOL_HELD = null;
     try{
       const r = await fetch('/api/sol-usdc-balance?owner=' + owner.toBase58() +
                             '&ata=' + srcAta.toBase58() + '&mint=' + mint.toBase58());
       const j = await r.json();
       if (j && j.answered){
         answered = true; found = !!j.found; have = Number(j.have || 0);
+        SOL_HELD = (typeof j.sol === 'number' && isFinite(j.sol)) ? j.sol : null;
         if (j.src) srcAta = new w3.PublicKey(j.src);
         blockhash = j.blockhash || null;
       }
@@ -32904,7 +32943,7 @@ async function paySolana(){
       solPre('sol_no_ata', 'No USDC token account on Solana; no signature requested');
       setS('\u26a0 Phantom account ' + shortAddr(owner.toBase58()) + ' has no USDC token account on Solana. ' +
            'Phantom was not opened (no signature requested) and nothing was charged. Add USDC on Solana or select another account ' +
-           'in Phantom, then retry (or use the Base option above).', 'err');
+           'in Phantom, then retry (or use the Base option above).' + solSwapEn(need), 'err');
       btnS.disabled = false; return;
     }
     if (have < need){
@@ -32913,7 +32952,7 @@ async function paySolana(){
       setS('\u26a0 Phantom account ' + shortAddr(owner.toBase58()) + ' has ' + have.toFixed(4) +
            ' USDC on Solana; this payment needs ' + need.toFixed(4) +
            '. Phantom was not opened (no signature requested) and nothing was charged. Top up or select the account that holds ' +
-           'USDC on Solana in Phantom, then retry.', 'err');
+           'USDC on Solana in Phantom, then retry.' + solSwapEn(need), 'err');
       btnS.disabled = false; return;
     }
     setS('Building transaction — the facilitator pays the gas…');
@@ -33601,9 +33640,9 @@ def x402_bazaar_wellknown():
             "id": "USDC", "network": "algorand", "decimals": USDC_DECIMALS,
             "contract": ALGO_USDC_ASA,
         })
-    per_call = {k: v for k, v in BASE_PRICES.items()
+    per_call = {k: _charged_price(k, 0.0) for k in BASE_PRICES
                 if not any(k.startswith(p) for p in _PLAN_PREFIXES)}
-    plans = {k: v for k, v in BASE_PRICES.items() if k not in per_call}
+    plans = {k: _charged_price(k, 0.0) for k in BASE_PRICES if k not in per_call}
     return jsonify({
         "name": SERVICE_NAME,
         "description": ("Cross-asset market data for AI agents: forex, "
@@ -34010,7 +34049,7 @@ def _api_v1_best_handler():
 
     def _rich(ep, score=None):
         d = {"endpoint": ep,
-             "price_usd": round(BASE_PRICES.get(ep, 0.0), 4),
+             "price_usd": round(_charged_price(ep, 0.0), 4),
              "description": _cap500(ENDPOINT_DESC.get(ep, ""), 200),
              "free_preview": f"{base}{ep}?preview=1",
              "pay": f"{base}{ep}",
@@ -36976,7 +37015,7 @@ def catalog_machine():
     tudo que é cobrado + os manifestos de descoberta. Grátis — é a porta."""
     base = _public_base()
     items = [{"endpoint": p,
-              "price_usdc": round(BASE_PRICES[p], 4),
+              "price_usdc": round(_charged_price(p, 0.0), 4),
               "category": _mcp_category_of(p),
               "description": ENDPOINT_DESC.get(p, "")}
              for p in sorted(BASE_PRICES)]
@@ -41105,7 +41144,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.128.0-PRICEFLOOR"
+VERSION = "48.129.0-ONEPRICE"
 
 
 import ipaddress as _ipaddr_w
@@ -42177,8 +42216,8 @@ _v4897_manifest_build = manifest_x402
 
 def _v4897_manifest_key():
     try:
-        return (VERSION, tuple(sorted((str(k), round(float(v), 6))
-                                      for k, v in BASE_PRICES.items())),
+        return (VERSION, tuple(sorted((str(k), round(float(_charged_price(k, 0.0)), 6))
+                                      for k in BASE_PRICES)),
                 tuple(sorted(p for p in BASE_PRICES if not _sellable_now(p))))
     except Exception:
         return None
@@ -48484,6 +48523,255 @@ def _v4128_pricing_state() -> dict:
                      "min_price_usd, the smallest amount the CDP facilitator settles.")}
 
 
+# Bandit de IA compartilhado pelos workers do gunicorn. Cada worker aplica na hora o que mede (a rota
+# dele reage sem esperar) e guarda a observação numa fila; a gravação lê o arquivo sob trava, aplica
+# a fila sobre o estado de todos e grava por troca atômica. Quando outro worker grava, a memória local
+# é refeita a partir do arquivo mais a fila ainda não gravada: a rota, o /health e o /ml enxergam o
+# aprendizado do processo inteiro, e nenhuma medição de um worker apaga a de outro.
+_V4129_BANDIT_PEND = []
+_V4129_BANDIT_FLUSH_S = 20.0
+
+
+def _v4129_bandit_sig(st):
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _v4129_bandit_file_sig():
+    try:
+        return _v4129_bandit_sig(os.stat(_llm_bandit_file()))
+    except Exception:
+        return None
+
+
+def _v4129_bandit_read():
+    """(estado, assinatura) numa leitura só. Sem arquivo: ({}, None). Ilegível: (None, assinatura)."""
+    try:
+        with open(_llm_bandit_file(), "rb") as fh:
+            sig = _v4129_bandit_sig(os.fstat(fh.fileno()))
+            raw = fh.read()
+    except FileNotFoundError:
+        return {}, None
+    except Exception:
+        return None, None
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, sig
+    if not isinstance(d, dict):
+        return None, sig
+    return {str(k): dict(v) for k, v in d.items() if isinstance(v, dict)}, sig
+
+
+_V4129_BANDIT_SEEN = {"sig": _v4129_bandit_file_sig(), "checked": 0.0}
+
+
+def _v4129_bandit_apply(estado, provider, ok, lat_s, agora):
+    """Regra de atualização do bandit sobre um estado qualquer (memória do worker ou arquivo)."""
+    fator = ((1.0 if lat_s < 2 else 0.9 if lat_s < 8 else 0.7 if lat_s < 20 else 0.4) if ok else 0.0)
+    st = estado.setdefault(provider, {"ok": 0, "fail": 0, "lat": 0.0, "reward": _LLM_BANDIT_PRIOR})
+    if _llm_bandit_arm_cfg(provider) and not st.get("cfg"):
+        st["cfg"] = _llm_bandit_arm_cfg(provider)
+    k = "ok" if ok else "fail"
+    st[k] = int(st.get(k, 0) or 0) + 1
+    lat0 = float(st.get("lat", 0.0) or 0.0)
+    st["lat"] = float(lat_s) if lat0 <= 0 else 0.7 * lat0 + 0.3 * float(lat_s)
+    st["reward"] = ((1 - _LLM_BANDIT_ALPHA) * _llm_bandit_reward_eff(st, agora)
+                    + _LLM_BANDIT_ALPHA * fator)
+    st["ts"] = max(int(st.get("ts") or 0), int(agora))
+
+
+def _v4129_bandit_cfg_fix(estado):
+    """Braço gravado com outra configuração de chamada recomeça do prior (mesma regra do boot)."""
+    agora = int(time.time())
+    for prov, want in _LLM_BANDIT_ARM_CFG.items():
+        st = estado.get(prov)
+        if not isinstance(st, dict) or str(st.get("cfg") or "") == want:
+            continue
+        estado[prov] = {
+            "ok": 0, "fail": 0, "lat": 0.0, "reward": _LLM_BANDIT_PRIOR, "cfg": want, "ts": agora,
+            "reset_from": {"ok": int(st.get("ok", 0) or 0), "fail": int(st.get("fail", 0) or 0),
+                           "reward": round(float(st.get("reward", _LLM_BANDIT_PRIOR)), 3),
+                           "lat_s": round(float(st.get("lat", 0.0) or 0.0), 2),
+                           "cfg": str(st.get("cfg") or "")[:40], "at": agora}}
+
+
+_V4129_BANDIT_SAVE_PREV = _llm_bandit_save
+
+
+def _llm_bandit_save(force: bool = False) -> None:  # noqa: F811
+    global _LLM_BANDIT
+    import fcntl
+    agora = time.time()
+    if not force and agora - _LLM_BANDIT_LAST_SAVE["ts"] < _V4129_BANDIT_FLUSH_S:
+        return
+    with _LLM_BANDIT_LOCK:
+        fila = list(_V4129_BANDIT_PEND)
+        del _V4129_BANDIT_PEND[:]
+        local = {p: dict(s) for p, s in _LLM_BANDIT.items() if isinstance(s, dict)}
+    path = _llm_bandit_file()
+    try:
+        with open(path + ".lock", "a") as trava:
+            fcntl.flock(trava.fileno(), fcntl.LOCK_EX)
+            try:
+                disco, sig = _v4129_bandit_read()
+                outro = sig != _V4129_BANDIT_SEEN["sig"]
+                if disco is None:
+                    estado, outro = local, False   # arquivo ilegível: a memória deste worker refaz o arquivo
+                else:
+                    estado = disco
+                    _v4129_bandit_cfg_fix(estado)
+                    for obs in fila:
+                        _v4129_bandit_apply(estado, *obs)
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(estado, fh)
+                os.replace(tmp, path)
+                nova = _v4129_bandit_file_sig()
+            finally:
+                fcntl.flock(trava.fileno(), fcntl.LOCK_UN)
+    except Exception as e:
+        with _LLM_BANDIT_LOCK:
+            _V4129_BANDIT_PEND[:0] = fila
+        log.debug(f"llm bandit save: {e}")
+        return
+    with _LLM_BANDIT_LOCK:
+        if outro:
+            vista = {p: dict(s) for p, s in estado.items()}
+            for obs in _V4129_BANDIT_PEND:
+                _v4129_bandit_apply(vista, *obs)
+            _LLM_BANDIT = vista
+    _LLM_BANDIT_LAST_SAVE["ts"] = agora
+    _V4129_BANDIT_SEEN["sig"] = nova
+
+
+_V4129_BANDIT_UPDATE_PREV = _llm_bandit_update
+
+
+def _llm_bandit_update(provider: str, ok: bool, lat_s: float) -> None:  # noqa: F811
+    if not _LLM_BANDIT_ON or provider == "local":
+        return
+    try:
+        obs = (str(provider), bool(ok), float(lat_s), time.time())
+        with _LLM_BANDIT_LOCK:
+            _v4129_bandit_apply(_LLM_BANDIT, *obs)
+            _V4129_BANDIT_PEND.append(obs)
+            del _V4129_BANDIT_PEND[:-500]
+        _llm_bandit_save(force=not ok)   # falha vai para o arquivo na hora: os outros workers desviam já
+    except Exception:
+        pass
+
+
+def _v4129_bandit_refresh() -> None:
+    global _LLM_BANDIT
+    try:
+        agora = time.time()
+        if agora - _V4129_BANDIT_SEEN["checked"] < 5.0:
+            return
+        _V4129_BANDIT_SEEN["checked"] = agora
+        with _LLM_BANDIT_LOCK:
+            tem_fila = bool(_V4129_BANDIT_PEND)
+        if tem_fila and agora - _LLM_BANDIT_LAST_SAVE["ts"] >= _V4129_BANDIT_FLUSH_S:
+            _llm_bandit_save(force=True)
+            return
+        if _v4129_bandit_file_sig() == _V4129_BANDIT_SEEN["sig"]:
+            return
+        disco, sig = _v4129_bandit_read()
+        if disco is None or sig is None:
+            return
+        _v4129_bandit_cfg_fix(disco)
+        with _LLM_BANDIT_LOCK:
+            for obs in _V4129_BANDIT_PEND:
+                _v4129_bandit_apply(disco, *obs)
+            _LLM_BANDIT = disco
+        _V4129_BANDIT_SEEN["sig"] = sig
+    except Exception as e:
+        log.debug(f"llm bandit refresh: {e}")
+
+
+_V4129_BANDIT_ORDER_PREV = _llm_bandit_order
+
+
+def _llm_bandit_order(cands: List[str]) -> List[str]:  # noqa: F811
+    _v4129_bandit_refresh()
+    return _V4129_BANDIT_ORDER_PREV(cands)
+
+
+_V4129_BANDIT_STATS_PREV = _llm_bandit_stats
+
+
+def _llm_bandit_stats() -> dict:  # noqa: F811
+    _v4129_bandit_refresh()
+    return _V4129_BANDIT_STATS_PREV()
+
+
+_V4129_BANDIT_QUAR_PREV = _llm_bandit_quarantined
+
+
+def _llm_bandit_quarantined() -> list:  # noqa: F811
+    _v4129_bandit_refresh()
+    return _V4129_BANDIT_QUAR_PREV()
+
+
+# /api/sol-usdc-balance: a resposta pública traz também o SOL da conta (quem tem o token "Solana" do
+# Phantom e nenhum USDC recebe a instrução de trocar SOL por USDC antes do botão roxo) e identifica o
+# RPC só pelo domínio: uma URL de RPC configurada com chave não aparece para quem consulta.
+_V4129_SOLBAL_PREV = app.view_functions.get("api_sol_usdc_balance")
+_V4129_SOL_HELD = {}
+
+
+def _v4129_rpc_host(url) -> str:
+    try:
+        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower() or None
+    except Exception:
+        return None
+
+
+def _v4129_sol_held(owner: str, rpc_url):
+    """SOL da conta pelo mesmo RPC que acabou de responder o saldo de USDC (uma tentativa curta: a
+    dica é complemento, nunca atrasa o checkout)."""
+    agora = time.time()
+    hit = _V4129_SOL_HELD.get(owner)
+    if hit and agora - hit[0] < 30:
+        return hit[1]
+    if not rpc_url:
+        return None
+    try:
+        r = _sol_rpc_call(rpc_url, "getBalance", [owner, {"commitment": "confirmed"}], timeout=4)
+        sol = round(int((r or {}).get("value")) / 1e9, 6)
+    except Exception:
+        return None
+    _V4129_SOL_HELD[owner] = (agora, sol)
+    if len(_V4129_SOL_HELD) > 500:
+        for k in sorted(_V4129_SOL_HELD, key=lambda x: _V4129_SOL_HELD[x][0])[:100]:
+            _V4129_SOL_HELD.pop(k, None)
+    return sol
+
+
+def _v4129_sol_usdc_balance():
+    resp = _V4129_SOLBAL_PREV()
+    try:
+        if isinstance(resp, tuple) or getattr(resp, "status_code", 200) != 200:
+            return resp
+        j = resp.get_json(silent=True)
+        if not isinstance(j, dict):
+            return resp
+        out = dict(j)
+        rpc_full = out.get("rpc")
+        out["rpc"] = _v4129_rpc_host(rpc_full) if rpc_full else None
+        owner = (request.args.get("owner") or "").strip()
+        if out.get("answered") and owner:
+            sol = _v4129_sol_held(owner, rpc_full)
+            if sol is not None:
+                out["sol"] = sol
+        return jsonify(out)
+    except Exception:
+        return resp
+
+
+if _V4129_SOLBAL_PREV is not None:
+    app.view_functions["api_sol_usdc_balance"] = _v4129_sol_usdc_balance
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -48506,4 +48794,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.128.0-PRICEFLOOR — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.129.0-ONEPRICE — fim do arquivo (se esta linha faltar, a copia foi cortada)
