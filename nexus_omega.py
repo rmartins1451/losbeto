@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.126.0-OWNERGATE.
+Current release: 48.127.0-SELFHEAL.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -3089,6 +3089,66 @@ _LLM_BANDIT_QUAR = os.environ.get("LLM_BANDIT_QUARANTINE", "1") != "0"
 _LLM_BANDIT_QUAR_DELTA = float(os.environ.get("LLM_BANDIT_QUAR_DELTA", "0.30"))
 LLM_BANDIT_MIN_PULLS = int(os.environ.get("LLM_BANDIT_MIN_PULLS", "8"))
 
+# Bandit dos provedores de IA, aprendizado contínuo em dois mecanismos:
+#  - cada braço guarda a configuração com que foi medido ("cfg"). Quando o jeito de chamar um
+#    provedor muda (modelo, parâmetros), as medições antigas descrevem outro provedor: o braço
+#    recomeça do prior uma única vez, com o carimbo novo, e o histórico fica em "reset_from";
+#  - a recompensa de um braço parado volta aos poucos ao prior (meia-vida LLM_BANDIT_HALFLIFE_H,
+#    24 h por padrão). Uma quarentena expira sozinha com o tempo: o provedor volta à rota como
+#    reserva e uma falha nova o devolve à quarentena na hora.
+_LLM_BANDIT_ARM_CFG = {"gemini": "gen3-thinkingLevel/header-key"}
+try:
+    _LLM_BANDIT_HALFLIFE_H = max(0.0, float(os.environ.get("LLM_BANDIT_HALFLIFE_H", "24") or 24))
+except ValueError:
+    _LLM_BANDIT_HALFLIFE_H = 24.0
+
+
+def _llm_bandit_arm_cfg(provider) -> str:
+    return _LLM_BANDIT_ARM_CFG.get(str(provider or ""), "")
+
+
+def _llm_bandit_reward_eff(st, now=None) -> float:
+    """Recompensa que a rota enxerga: a aprendida, puxada de volta ao prior conforme o braço fica
+    sem medição nova. Braço sem carimbo de tempo fica como está até a próxima medição."""
+    try:
+        st = st if isinstance(st, dict) else {}
+        r = float(st.get("reward", _LLM_BANDIT_PRIOR))
+        ts = float(st.get("ts") or 0)
+        if ts <= 0 or _LLM_BANDIT_HALFLIFE_H <= 0:
+            return r
+        idade_h = max(0.0, (float(now or time.time()) - ts) / 3600.0)
+        return _LLM_BANDIT_PRIOR + (r - _LLM_BANDIT_PRIOR) * (0.5 ** (idade_h / _LLM_BANDIT_HALFLIFE_H))
+    except Exception:
+        return _LLM_BANDIT_PRIOR
+
+
+def _llm_bandit_cfg_sync() -> list:
+    """Braço medido com outra configuração recomeça do prior. Devolve os provedores recomeçados."""
+    feitos = []
+    try:
+        agora = int(time.time())
+        with _LLM_BANDIT_LOCK:
+            for prov, want in _LLM_BANDIT_ARM_CFG.items():
+                st = _LLM_BANDIT.get(prov)
+                if not isinstance(st, dict) or str(st.get("cfg") or "") == want:
+                    continue
+                _LLM_BANDIT[prov] = {
+                    "ok": 0, "fail": 0, "lat": 0.0, "reward": _LLM_BANDIT_PRIOR,
+                    "cfg": want, "ts": agora,
+                    "reset_from": {"ok": int(st.get("ok", 0) or 0), "fail": int(st.get("fail", 0) or 0),
+                                   "reward": round(float(st.get("reward", _LLM_BANDIT_PRIOR)), 3),
+                                   "lat_s": round(float(st.get("lat", 0.0) or 0.0), 2),
+                                   "cfg": str(st.get("cfg") or "")[:40], "at": agora}}
+                feitos.append(prov)
+        if feitos:
+            _LLM_BANDIT_LAST_SAVE["ts"] = 0.0
+            _llm_bandit_save()
+            log.info(f"🧠 bandit de IA: {', '.join(feitos)} recomeça do prior — as medições guardadas "
+                     "eram de outra configuração de chamada (o histórico fica em reset_from)")
+    except Exception as e:
+        log.debug(f"bandit cfg sync: {e}")
+    return feitos
+
 
 def _llm_bandit_quarantined() -> list:
     """Provedores fora da rota síncrona neste instante (diagnóstico /ml)."""
@@ -3100,7 +3160,7 @@ def _llm_bandit_quarantined() -> list:
         def _st(p):
             s = snap.get(p, {})
             return (int(s.get("ok", 0)) + int(s.get("fail", 0)),
-                    float(s.get("reward", _LLM_BANDIT_PRIOR)))
+                    _llm_bandit_reward_eff(s))
         best = max((_st(p)[1] for p in snap), default=0.0)
         return sorted(p for p in snap
                       if _st(p)[0] >= LLM_BANDIT_MIN_PULLS
@@ -3161,15 +3221,20 @@ def _llm_bandit_update(provider: str, ok: bool, lat_s: float) -> None:
                      else 0.7 if lat_s < 20 else 0.4)
         else:
             fator = 0.0
+        agora = time.time()
         with _LLM_BANDIT_LOCK:
             st = _LLM_BANDIT.setdefault(provider,
                                         {"ok": 0, "fail": 0, "lat": 0.0,
                                          "reward": _LLM_BANDIT_PRIOR})
+            if _llm_bandit_arm_cfg(provider) and not st.get("cfg"):
+                st["cfg"] = _llm_bandit_arm_cfg(provider)
             st["ok" if ok else "fail"] = int(st.get("ok" if ok else "fail", 0)) + 1
             st["lat"] = (float(lat_s) if float(st.get("lat", 0.0)) <= 0
                          else 0.7 * float(st["lat"]) + 0.3 * float(lat_s))
-            st["reward"] = ((1 - _LLM_BANDIT_ALPHA) * float(st.get("reward", _LLM_BANDIT_PRIOR))
+            # a média móvel parte da recompensa que a rota enxerga agora (já puxada ao prior)
+            st["reward"] = ((1 - _LLM_BANDIT_ALPHA) * _llm_bandit_reward_eff(st, agora)
                             + _LLM_BANDIT_ALPHA * fator)
+            st["ts"] = int(agora)
         _llm_bandit_save()
     except Exception:
         pass
@@ -3200,13 +3265,12 @@ def _llm_bandit_order(cands: List[str]) -> List[str]:
             return _llm_demote_quarantined(c)
         with _LLM_BANDIT_LOCK:
             snap = dict(_LLM_BANDIT)
-        ordered = sorted(cands, key=lambda p: -float(snap.get(p, {}).get(
-            "reward", _LLM_BANDIT_PRIOR)))
+        ordered = sorted(cands, key=lambda p: -_llm_bandit_reward_eff(snap.get(p, {})))
         if _LLM_BANDIT_QUAR and len(ordered) > 1:
             def _st(p):
                 s = snap.get(p, {})
                 return (int(s.get("ok", 0)) + int(s.get("fail", 0)),
-                        float(s.get("reward", _LLM_BANDIT_PRIOR)))
+                        _llm_bandit_reward_eff(s))
             best_r = _st(ordered[0])[1]
             kept = [p for p in ordered
                     if _st(p)[0] < LLM_BANDIT_MIN_PULLS
@@ -3221,12 +3285,15 @@ def _llm_bandit_order(cands: List[str]) -> List[str]:
 def _llm_bandit_stats() -> dict:
     with _LLM_BANDIT_LOCK:
         return {p: {"reward": round(float(s.get("reward", _LLM_BANDIT_PRIOR)), 3),
+                    "reward_now": round(_llm_bandit_reward_eff(s), 3),
                     "ok": int(s.get("ok", 0)), "fail": int(s.get("fail", 0)),
-                    "lat_s": round(float(s.get("lat", 0.0)), 2)}
+                    "lat_s": round(float(s.get("lat", 0.0)), 2),
+                    "cfg": s.get("cfg") or None}
                 for p, s in _LLM_BANDIT.items()}
 
 
 _llm_bandit_load()
+_LLM_BANDIT_CFG_RESET = _llm_bandit_cfg_sync()
 
 LLM_SMALL_TOKENS = int(os.environ.get("LLM_SMALL_TOKENS", "300"))
 _LLM_ORDER_ENV = [x.strip().lower() for x in
@@ -14147,7 +14214,10 @@ def health_providers():
                  "local_llm": "on" if _LOCAL_LLM_ON else "off",
                  "public_status": "/ml",
                  "mpp_tempo": ("on" if MPP_TEMPO else "off"),
-                 "price_advisor": ("auto" if PRICE_AUTO else "advisory")}
+                 "price_advisor": ("auto" if PRICE_AUTO else "advisory"),
+                 "llm_bandit_quarantined": (_llm_bandit_quarantined() if _LLM_BANDIT_QUAR else []),
+                 "llm_bandit_half_life_h": _LLM_BANDIT_HALFLIFE_H,
+                 "decided_prices_in_force": _v4127_price_in_force()}
     checks, md_age = _v4899_market_checks()
     out["market_data"] = checks
     out["market_data_age_s"] = md_age
@@ -15709,7 +15779,7 @@ function mode(m){
   function add(who,txt){
     var d=document.createElement('div');
     d.className='cwmsg '+(who==='visitor'?'v':who==='system'?'s':'o');
-    d.textContent=txt; msgs.appendChild(d); msgs.scrollTop=msgs.scrollHeight;
+    d.textContent=(who==='visitor')?txt:String(txt).replace(/\*\*/g,''); msgs.appendChild(d); msgs.scrollTop=msgs.scrollHeight;
   }
   function open(){
     pane.classList.add('on'); btn.style.display='none'; opened=true; inp.focus();
@@ -32067,6 +32137,8 @@ button:disabled{opacity:.5;cursor:wait}
         word-break:break-word;font-family:var(--mono)}
 .status.err{color:var(--err)}
 .status.ok{color:var(--acc)}
+.ptbox{margin-top:12px;padding:12px 14px;border:1px solid #f59e0b;border-radius:10px;background:#16120a;
+       color:var(--fg);font-size:14px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
 pre{background:#0d0f13;border:1px solid var(--line);border-radius:8px;
     padding:13px;overflow-x:auto;font:12.5px/1.6 var(--mono);color:#9ecbff;
     margin:12px 0 0;white-space:pre-wrap;word-break:break-word}
@@ -32098,6 +32170,7 @@ __PARAM_CARD__
   <button id="btnConnect">Pay with browser wallet</button>
   <button id="btnXfer" style="display:none;background:#f59e0b;color:#1f1300">Pay with a USDC transfer from this wallet — works with smart wallets</button>
   <div id="status" class="status"></div>
+  <div id="ptBox" class="ptbox" lang="pt-BR" style="display:none"></div>
 </div>
 
 <div class="card" id="cardMobile" style="display:none">
@@ -32125,6 +32198,7 @@ __PIX_CARD__
     the facilitator pays the gas, you only sign:</p>
   <button id="btnSol" style="background:#a78bfa;color:#14071f">Pay with Phantom · USDC on Solana</button>
   <div id="statusSol" class="status"></div>
+  <div id="ptBoxSol" class="ptbox" lang="pt-BR" style="display:none"></div>
 </div>
 
 <div class="card" id="manualCard" style="border:1px dashed var(--dim)">
@@ -32401,6 +32475,7 @@ function preBeacon(code, pre, from){
     else msg += 'credit plans need an EOA x402 signature; this account is ' +
                 (p.delegated ? 'EIP-7702 delegated' : 'a contract');
     payBeacon('precheck', {code: code, message: msg, from: from || ''});
+    ptShow('ptBox', ptEvm(code, p, from));
   }catch(_){}
 }
 // Conta EIP-7702 (no Phantom, delegada ao contrato da Alchemy usado nos swaps sem gás): o USDC
@@ -32417,6 +32492,160 @@ function undelegateHint(){
   return ' To pay by signature instead, remove this account’s smart-account (EIP-7702) delegation in ' +
          'your wallet settings, or switch to a regular account; then the facilitator pays the network fee ' +
          '(no ETH needed).';
+}
+// Orientação em português quando o navegador está em português: o que aconteceu, que nada foi
+// cobrado e as opções numeradas para concluir o pagamento. Fica ao lado da mensagem em inglês e
+// não muda o fluxo do pagamento.
+const PT_UI = (function(){
+  try{
+    const ls = [].concat(navigator.languages || [], navigator.language || []);
+    return ls.some(function(l){ return /^pt(?:-|$)/i.test(String(l || '')); });
+  }catch(_){ return false; }
+})();
+function ptNum(n, d){ const x = Number(n); return isFinite(x) ? x.toFixed(d).replace('.', ',') : '?'; }
+function ptEth(w){ try{ return fmtEth(w).replace('.', ','); }catch(_){ return '?'; } }
+function ptShow(id, txt){
+  try{
+    const el = document.getElementById(id);
+    if(!el) return;
+    if(!PT_UI || !txt){ el.textContent = ''; el.style.display = 'none'; return; }
+    el.textContent = txt; el.style.display = 'block';
+  }catch(_){}
+}
+function ptIsPhantom(){
+  let w = null;
+  try{ w = (XFER && XFER.w) || (typeof evmProvider === 'function' ? evmProvider() : null); }catch(_){ w = null; }
+  return !!(w && w.isPhantom);
+}
+function ptSolOption(n){
+  try{
+    if(!SOL_ACCEPT || !phantomProvider()) return '';
+    return n + ') Ou use o botão roxo "Pay with Phantom · USDC on Solana": precisa de ' +
+      ptNum(Number(BigInt(SOL_ACCEPT.amount)) / 1e6, 4) + ' USDC na rede Solana na sua conta Phantom. O Phantom ' +
+      'pede só a assinatura e o facilitador paga a taxa (não precisa de SOL).\n';
+  }catch(_){ return ''; }
+}
+const PT_NADA = 'A carteira não foi aberta de propósito: nada foi assinado, enviado ou cobrado.';
+function ptEvm(code, pre, from){
+  const p = pre || PRE_LAST || {};
+  const has = function(v){ return v !== null && v !== undefined; };
+  const preco = ptNum(Number(BigInt(ACCEPT.amount)) / 1e6, 4);
+  const conta = from ? ' (' + shortAddr(from) + ')' : '';
+  const phantom = ptIsPhantom();
+  const comum = phantom ? 'outra conta do Phantom sem delegação, MetaMask ou Rabby' : 'MetaMask ou Rabby';
+  const remover = phantom
+    ? 'no Phantom: Configurações (Settings) → Segurança e Privacidade (Security & Privacy) → ' +
+      'Remover delegação da conta (Remove account delegation)'
+    : 'nas configurações da carteira, remova a delegação de conta inteligente (EIP-7702) desta conta';
+  const taxaRem = ' A remoção pode pedir uma pequena taxa em ETH' +
+    (phantom ? ': se faltar, troque antes uns centavos de USDC por ETH na rede Base no próprio Phantom.' : '.');
+  const tipo = p.delegated
+    ? 'Sua conta' + conta + ' na Base é uma conta inteligente (delegação EIP-7702' +
+      (phantom ? ', ativada pelo próprio Phantom para as trocas sem gás' : '') + ').'
+    : (p.contract ? 'Sua conta' + conta + ' na Base é uma carteira-contrato (smart wallet).' : '');
+  let t = '', n = 1;
+  if(code === 'no_usdc'){
+    t = '⚠ Pagamento parado antes de abrir a carteira. ' + PT_NADA + '\n' +
+        'A conta' + conta + ' tem ' + (has(p.usdcBal) ? ptNum(p.usdcBal, 4) : '?') +
+        ' USDC na rede Base e este pagamento custa ' + preco + ' USDC.\n';
+    if(IS_CREDIT && p.contract){
+      t += 'Atenção: além do saldo, ' + tipo.charAt(0).toLowerCase() + tipo.slice(1) +
+           ' Planos de crédito exigem a assinatura x402 de uma conta comum (EOA): mesmo com saldo, esta conta ' +
+           'não compra o plano.\nO que fazer:\n';
+      if(p.delegated) t += (n++) + ') Remova a delegação (' + remover + ') e deixe pelo menos ' + preco +
+                           ' USDC na rede Base nessa conta.' + taxaRem + '\n';
+      t += (n++) + ') Ou use uma conta comum (' + comum + ') com pelo menos ' + preco + ' USDC na rede Base.\n';
+    } else {
+      t += 'O que fazer:\n' +
+           (n++) + ') Se o seu USDC está em outra conta, selecione essa conta na carteira e toque em Pagar de novo.\n' +
+           (n++) + ') Para pôr USDC na Base: numa corretora, saque USDC escolhendo a rede BASE (ou compre com ' +
+           'cartão em pay.coinbase.com).\n';
+      if(!IS_CREDIT) t += (n++) + ') Ou pague de outra carteira ou corretora pelo cartão de transferência manual, mais abaixo.\n';
+    }
+    return (t + ptSolOption(n)).trim();
+  }
+  if(code === 'no_gas'){
+    t = '⚠ Pagamento parado antes de abrir a carteira. ' + PT_NADA + '\n' +
+        (tipo ? tipo + ' Os facilitadores x402 recusam a assinatura de contas assim; por isso esta página paga ' +
+                'com uma transferência comum de USDC, que precisa de um pouco de ETH na Base para a taxa de rede.\n'
+              : 'A transferência de USDC precisa de um pouco de ETH na Base para a taxa de rede.\n') +
+        'ETH na Base nessa conta: ' + (has(p.ethWei) ? ptEth(p.ethWei) : '?') + ' ETH; a taxa pede cerca de ' +
+        (has(p.needWei) ? ptEth(p.needWei) : '?') + ' ETH (normalmente menos de US$ 0,01).\n' +
+        'Escolha uma opção:\n' +
+        (n++) + ') Na carteira, troque uns centavos de USDC por ETH na rede Base' +
+        (phantom ? ' (a troca do Phantom costuma não exigir ETH)' : '') +
+        ' e toque em Pagar de novo: a carteira abre pedindo a transferência.\n';
+    if(p.delegated) t += (n++) + ') Remova a delegação (' + remover + '). A conta volta a ser comum e paga só com ' +
+                         'assinatura, sem ETH: o facilitador paga a taxa.' + taxaRem + '\n';
+    else if(p.contract) t += (n++) + ') Use uma conta comum (EOA: ' + comum + ') com USDC na Base: ela paga só com ' +
+                             'assinatura, sem ETH.\n';
+    t += (n++) + ') Pague de outra carteira ou corretora pelo cartão de transferência manual, mais abaixo: envie ' +
+         'exatamente ' + preco + ' USDC na rede Base e cole o hash da transação.\n';
+    return (t + ptSolOption(n)).trim();
+  }
+  if(code === 'credit_7702'){
+    t = '⚠ Pagamento parado antes de abrir a carteira. ' + PT_NADA + '\n' +
+        'Planos de crédito exigem a assinatura x402 (EIP-3009) de uma conta comum (EOA). ' + tipo +
+        ' Os facilitadores recusam a assinatura de contas assim, e a transferência simples não compra plano de crédito.\n' +
+        'Escolha uma opção:\n';
+    if(p.delegated) t += (n++) + ') Remova a delegação (' + remover + ') e toque em Pagar de novo: a carteira pede só ' +
+                         'a assinatura e o facilitador paga a taxa.' + taxaRem + '\n';
+    t += (n++) + ') Use uma conta comum (' + comum + ') com pelo menos ' + preco + ' USDC na rede Base.\n';
+    return (t + ptSolOption(n)).trim();
+  }
+  if(code === 'sig_rejected'){
+    t = '⚠ O facilitador recusou a assinatura desta carteira; nada foi cobrado.\n';
+    if(IS_CREDIT){
+      t += 'Planos de crédito exigem a assinatura x402 de uma conta comum (EOA). Tente com uma conta comum (' + comum +
+           ') que tenha pelo menos ' + preco + ' USDC na rede Base.\n';
+    } else {
+      t += 'Escolha uma opção:\n' +
+           (n++) + ') Toque no botão laranja acima: paga o mesmo preço com uma transferência comum de USDC (uma ' +
+           'aprovação na carteira; precisa de um pouco de ETH na Base para a taxa).\n' +
+           (n++) + ') Ou use o cartão de transferência manual, mais abaixo.\n';
+    }
+    return (t + ptSolOption(n)).trim();
+  }
+  return '';
+}
+function ptSol(code, owner, have, need){
+  const conta = owner ? ' (' + shortAddr(owner) + ')' : '';
+  if(code === 'sol_rpc')
+    return '⚠ Não foi possível consultar a rede Solana agora: o saldo não foi verificado, o Phantom não pediu ' +
+           'assinatura e nada foi cobrado. Tente de novo em alguns segundos.';
+  if(code !== 'sol_no_ata' && code !== 'sol_no_usdc') return '';
+  return '⚠ O Phantom não pediu assinatura: nada foi assinado nem cobrado.\n' +
+    'Sua conta Phantom na Solana' + conta + ' tem ' + (code === 'sol_no_ata' ? '0' : ptNum(have, 4)) +
+    ' USDC na rede Solana e este pagamento custa ' + ptNum(need, 4) + ' USDC.\n' +
+    'O que fazer:\n' +
+    '1) Envie USDC pela rede Solana para essa conta (numa corretora, saque USDC escolhendo a rede SOLANA) ou ' +
+    'selecione no Phantom a conta que tem USDC.\n' +
+    '2) Toque de novo no botão roxo "Pay with Phantom · USDC on Solana".\n' +
+    'Não precisa de SOL: o facilitador paga a taxa da rede Solana.' +
+    (IS_CREDIT ? '' : '\nOu pague pela Base, no botão verde "Pay with browser wallet", ou pelo cartão de transferência manual.');
+}
+function ptWalletErr(e, net){
+  const code = e && (e.code !== undefined ? e.code : (e.data && e.data.code));
+  const raw = (e && e.message) ? String(e.message) : String(e || '');
+  if(code === 4001 || /user (rejected|denied|cancel)/i.test(raw))
+    return 'Você cancelou o pedido na carteira; nada foi cobrado. Toque no botão para tentar de novo.';
+  if(code === 4100 || /not been authori[sz]ed/i.test(raw))
+    return 'A carteira ainda não autorizou este site para esta conta (código 4100). Abra a carteira, selecione a ' +
+           'conta que tem USDC na rede ' + (net || 'Base') + ', conecte-a a ' + location.host +
+           ((net === 'Solana' || ptIsPhantom()) ? ' (Phantom: Configurações (Settings) → Apps conectados (Connected apps))' : '') +
+           ' e toque em Pagar de novo.';
+  if(code === -32002)
+    return 'A carteira já tem um pedido aberto: conclua ou feche esse pedido na carteira e tente de novo.';
+  return '';
+}
+function ptXferErr(e){
+  const known = ptWalletErr(e);
+  if(known) return known;
+  const raw = (e && e.message) ? String(e.message) : String(e || '');
+  return '⚠ A carteira não conseguiu enviar a transferência (ela disse: "' + raw.slice(0, 120) + '"); nada foi cobrado.\n' +
+    'A causa mais comum é falta de ETH na Base para a taxa de rede (menos de US$ 0,01): troque uns centavos de USDC ' +
+    'por ETH na Base e toque de novo, ou envie exatamente ' + ptNum(Number(BigInt(ACCEPT.amount)) / 1e6, 4) +
+    ' USDC na rede Base pelo cartão de transferência manual, mais abaixo, e cole o hash.';
 }
 function hex32(){ const b=new Uint8Array(32); crypto.getRandomValues(b);
   return '0x'+Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(''); }
@@ -32587,6 +32816,7 @@ async function paySolana(){
   const st = document.getElementById('statusSol');
   const setS = (m, c) => { st.textContent = m; st.className = 'status' + (c ? ' ' + c : ''); };
   btnS.disabled = true;
+  ptShow('ptBoxSol', '');
   if (!requiredFilled()){ setS(PAYGATE_MSG, 'err'); btnS.disabled = false; return; }
   const provider = phantomProvider();
   if (!provider){
@@ -32605,6 +32835,7 @@ async function paySolana(){
     const owner = new w3.PublicKey(conn.publicKey.toString());
     const solPre = function(code, msg){
       payBeacon('precheck', {code: code, message: msg, from: owner.toBase58(), network: 'Solana'});
+      ptShow('ptBoxSol', ptSol(code, owner.toBase58(), have, need));
     };
     const mint  = new w3.PublicKey(SOL_ACCEPT.asset);
     let rpc   = new w3.Connection(SOL_RPC, 'confirmed');  // v48.14.3: reatribuido ao RPC saudavel
@@ -32735,6 +32966,7 @@ async function paySolana(){
   }catch(e){
     payBeacon('sol', e);
     setS(walletErrMsg(e, 'Solana'), 'err');
+    ptShow('ptBoxSol', ptWalletErr(e, 'Solana'));
     btnS.disabled = false;
   }
 }
@@ -32870,6 +33102,7 @@ async function payByTransfer(w, from, pre){
   const b = document.getElementById('btnXfer');
   if(b) b.disabled = true;
   btn.disabled = true;
+  ptShow('ptBox', '');
   try{
     // EIP-3009 de EOA não exige ETH do comprador; plain USDC.transfer exige.
     // Reutiliza apenas o preflight recém-criado pelo fluxo principal. O botão
@@ -32911,6 +33144,7 @@ async function payByTransfer(w, from, pre){
     }
   }catch(e){
     setStatus(xferErrMsg(e), 'err');
+    ptShow('ptBox', ptXferErr(e));
     payBeacon('xfer', e);
     const mcX = document.getElementById('manualCard');
     if(mcX){ mcX.style.border = '2px solid #f59e0b';
@@ -32938,6 +33172,7 @@ async function payAndFetch(retried){
   const w = evmProvider();
   if(!w){ renderWalletPicker(); return; }
   btn.disabled = true;
+  ptShow('ptBox', '');
   if (!requiredFilled()){ setStatus(PAYGATE_MSG, 'err'); btn.disabled = false; return; }
   if (!(await ensureFresh(setStatus))) return;   // v48.16.5: aba velha nunca mais assina
   try{
@@ -32955,7 +33190,9 @@ async function payAndFetch(retried){
       setStatus('Payment stopped before the wallet opened (no signature requested): insufficient USDC on Base in ' +
                 shortAddr(from) + '. ' +
                 (IS_CREDIT
-                  ? 'Top up or switch to the regular EOA that holds your USDC, then tap Pay again. Plain USDC transfers cannot buy credit plans.'
+                  ? 'Top up or switch to the regular EOA that holds your USDC, then tap Pay again. Plain USDC transfers cannot buy credit plans.' +
+                    (pre.contract ? ' This account is also a smart account' + (pre.delegated ? ' (EIP-7702 delegation)' : '') +
+                                    ': even after a top-up it cannot sign a credit plan.' + (pre.delegated ? undelegateHint() : '') : '')
                   : 'Top up, or switch to the account that holds your USDC and tap Pay again \u2014 or use the plain-transfer option below.'),'err');
       btn.disabled = false;
       return;
@@ -33007,6 +33244,7 @@ async function payAndFetch(retried){
                'the same price with a plain USDC transfer (one wallet approval, no signature; delivered after 2 Base confirmations).';
       }
       setStatus(msg,'err');
+      if(/invalid_exact_evm(?:_[a-z]+)*_signature/i.test(reason)) ptShow('ptBox', ptEvm('sig_rejected', PRE_LAST, from));
       btn.disabled=false; return; }
     setStatus('Paid \u2713 \u2014 settled on Base.','ok');
     if(IS_CREDIT && body.api_key){
@@ -33028,7 +33266,7 @@ async function payAndFetch(retried){
       btn.disabled = false;
       return payAndFetch(true);
     }
-    payBeacon('sign', e); setStatus(walletErrMsg(e),'err'); btn.disabled=false; }
+    payBeacon('sign', e); setStatus(walletErrMsg(e),'err'); ptShow('ptBox', ptWalletErr(e)); btn.disabled=false; }
 }
 btn.addEventListener('click', function(){ return payAndFetch(false); });
 </script></body></html>"""
@@ -35155,7 +35393,7 @@ def _ops_llm_planner():
         if ep in BASE_PRICES:
             conv[ep] = {"price": r.get("price_usdc"), "signal": r.get("signal"),
                         "probes": r.get("probes"), "previews": r.get("previews"),
-                        "sales": r.get("sales")}
+                        "sales": r.get("sales"), "price_locked": _v4127_price_locked(ep)}
     paused = _ops_paused()
     if not backlog and not conv and not paused:
         return
@@ -35190,7 +35428,8 @@ def _ops_llm_planner():
         "Hard rules: use ONLY paths/endpoints that appear in the telemetry; at "
         "most 5 actions; create_alias only when the close match is a real "
         "substitute; new_price within +/-30% of current; adjust_price only "
-        "when the structured conversion signal and thresholds support it; "
+        "when the structured conversion signal and thresholds support it, and never for an "
+        "endpoint with price_locked=true (fixed by the operator or outside the allowed price band); "
         "probes without sales never prove that price is the barrier; notes "
         "must not claim price causality without the same reduction evidence; "
         "factory_product ONLY with a real, well-known, KEYLESS public JSON upstream you are confident "
@@ -35217,7 +35456,7 @@ def _ops_llm_planner():
             tgt = _ops_target(a)
             if not ok:
                 _ops_audit("llm-planner", str(a.get("action"))[:40], tgt,
-                           {"rejected_by_policy": str(mode)[:120]}, "failed")
+                           {"rejected_by_policy": str(mode)[:120]}, "vetoed")
                 continue
             if mode == "auto":
                 ok2, msg = _ops_apply(a, "llm-planner")
@@ -40845,7 +41084,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.126.0-OWNERGATE"
+VERSION = "48.127.0-SELFHEAL"
 
 
 import ipaddress as _ipaddr_w
@@ -47803,6 +48042,246 @@ def _contact_ask_text(texto):  # noqa: F811
             "request.")
 
 
+# Decisões da camada autônoma, contadas como o operador as entende: proposta recusada pelas travas
+# determinísticas (preço fora da faixa, endpoint fora dos candidatos, ...) é "vetoed", com o motivo
+# da trava em "why"; "failed" fica para execução que falhou de verdade.
+_V4127_AUDIT_RECENT_PREV = _ops_audit_recent
+
+
+def _v4127_audit_kind(status, detail_txt) -> str:
+    st = str(status or "")
+    if st == "failed" and "rejected_by_policy" in str(detail_txt or ""):
+        return "vetoed"
+    return st
+
+
+def _v4127_audit_why(detail_txt) -> str:
+    try:
+        d = json.loads(detail_txt or "{}")
+        return str((d or {}).get("rejected_by_policy") or "")[:120] if isinstance(d, dict) else ""
+    except Exception:
+        return ""
+
+
+def _ops_audit_recent(n=10):  # noqa: F811
+    try:
+        with LEDGER.lock, LEDGER._conn() as c:
+            if not _OPS_AUDIT_READY["ok"]:
+                c.execute("""CREATE TABLE IF NOT EXISTS ops_audit(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER, actor TEXT, action TEXT,
+                    target TEXT, detail TEXT, status TEXT)""")
+                _OPS_AUDIT_READY["ok"] = True
+            rows = c.execute(
+                "SELECT ts,actor,action,target,status,detail FROM ops_audit "
+                "ORDER BY id DESC LIMIT ?", (int(n),)).fetchall()
+        out = []
+        for r in rows:
+            kind = _v4127_audit_kind(r[4], r[5])
+            item = {"ts": r[0], "actor": r[1], "action": r[2], "target": r[3], "status": kind}
+            if kind == "vetoed":
+                item["why"] = _v4127_audit_why(r[5])
+            out.append(item)
+        return out
+    except Exception:
+        return _V4127_AUDIT_RECENT_PREV(n)
+
+
+# Resumo das decisões de IA/ML das últimas 24 h: o que a camada autônoma aplicou, propôs, vetou ou
+# não conseguiu executar, anomalias do IsolationForest por tipo, a rota de IA que o bandit escolhe
+# agora e quantos preços definidos por decisão (do operador ou da IA) estão valendo.
+_V4127_DIGEST = {"at": 0.0, "v": None}
+_V4127_DIGEST_LOCK = threading.Lock()
+_V4127_MACHINE_ACTORS = ("ops-agent", "llm-planner", "autopilot", "autopilot-24h", "error-watch",
+                         "pregate-watch", "watchdog", "ops-memory", "ops-reminder")
+
+
+def _v4127_price_locked(ep) -> bool:
+    """True quando nenhum preço novo passaria nas travas do adjust_price: preço fixado por ENV, ou a
+    faixa de ±OPS_PRICE_STEP em volta do preço atual não alcança OPS_PRICE_MIN–OPS_PRICE_MAX com
+    variação real (0,0005 ou mais)."""
+    try:
+        if _price_env_key(ep) in os.environ:
+            return True
+        cur = float(get_dynamic_price(ep))
+        lo = max(OPS_PRICE_MIN, cur * (1 - OPS_PRICE_STEP))
+        hi = min(OPS_PRICE_MAX, cur * (1 + OPS_PRICE_STEP))
+        if lo > hi:
+            return True
+        return max(hi - cur, cur - lo) < 0.0005
+    except Exception:
+        return False
+
+
+def _v4127_price_in_force() -> dict:
+    out = {"count": 0, "by": {}}
+    try:
+        saved = _ops_read_json(_ML_PRICE_FILE, {}) or {}
+        for ep, rec in saved.items():
+            if not isinstance(rec, dict) or _price_env_key(ep) in os.environ:
+                continue
+            try:
+                preco = float(rec.get("price"))
+                atual = PRICE_OVERRIDES.get(ep)
+                if atual is None or abs(float(atual) - preco) > 1e-9:
+                    continue
+            except Exception:
+                continue
+            quem = str(rec.get("by") or "?")[:24]
+            out["count"] += 1
+            out["by"][quem] = out["by"].get(quem, 0) + 1
+    except Exception:
+        pass
+    return out
+
+
+def _v4127_llm_route() -> dict:
+    try:
+        cfg = list(llm_providers_configured())
+        quar = set(_llm_bandit_quarantined()) if _LLM_BANDIT_QUAR else set()
+        with _LLM_BANDIT_LOCK:
+            snap = {p: dict(s) for p, s in _LLM_BANDIT.items() if isinstance(s, dict)}
+        agora = time.time()
+        down = [p for p in cfg if _llm_is_down(p)]
+        rank = sorted(cfg, key=lambda p: -_llm_bandit_reward_eff(snap.get(p, {}), agora))
+        usable = [p for p in rank if p not in quar and p not in down]
+        return {"leader": usable[0] if usable else None,
+                "fallback": usable[1:],
+                "quarantined": sorted(p for p in cfg if p in quar),
+                "cooling_down": down,
+                "reward_now": {p: round(_llm_bandit_reward_eff(snap.get(p, {}), agora), 3) for p in rank},
+                "reset_at_boot": list(globals().get("_LLM_BANDIT_CFG_RESET") or []),
+                "quarantine_half_life_h": _LLM_BANDIT_HALFLIFE_H}
+    except Exception as e:
+        return {"error": str(e)[:80]}
+
+
+def _v4127_ai_digest(window_s=86400) -> dict:
+    now = time.time()
+    with _V4127_DIGEST_LOCK:
+        if _V4127_DIGEST["v"] is not None and now - _V4127_DIGEST["at"] < 60:
+            return _V4127_DIGEST["v"]
+    ops = {"auto_applied": 0, "operator_applied": 0, "proposed": 0, "vetoed": 0, "failed": 0,
+           "notes": 0, "other": 0}
+    by_actor, latest = {}, []
+    try:
+        with LEDGER.lock, LEDGER._conn() as c:
+            rows = c.execute(
+                "SELECT ts,actor,action,target,status,detail FROM ops_audit WHERE ts>=? "
+                "ORDER BY id DESC LIMIT 2000", (int(now - window_s),)).fetchall()
+    except Exception:
+        rows = []
+    for ts, actor, action, target, status, detail in rows:
+        kind = _v4127_audit_kind(status, detail)
+        actor = str(actor or "")
+        by_actor[actor] = by_actor.get(actor, 0) + 1
+        if str(action or "") == "note":
+            ops["notes"] += 1
+            continue
+        if kind == "applied":
+            ops["operator_applied" if actor in _OPS_HUMAN_ACTORS else "auto_applied"] += 1
+        elif kind in ("proposed", "vetoed", "failed"):
+            ops[kind] += 1
+        else:
+            ops["other"] += 1
+        if len(latest) < 5:
+            item = {"ts": ts, "actor": actor, "action": action, "target": target, "status": kind}
+            if kind == "vetoed":
+                item["why"] = _v4127_audit_why(detail)
+            latest.append(item)
+    anom = {"total": 0, "by_severity": {}}
+    try:
+        for a in json.loads(_ML_ANOM_FILE.read_text()):
+            if isinstance(a, dict) and now - float(a.get("ts", 0) or 0) < window_s:
+                sev = str(a.get("severity") or "unknown")
+                anom["total"] += 1
+                anom["by_severity"][sev] = anom["by_severity"].get(sev, 0) + 1
+    except Exception:
+        pass
+    paused = {"count": 0, "by": {}}
+    try:
+        for _ep, rec in (_ops_paused() or {}).items():
+            quem = str((rec or {}).get("by") or "?") if isinstance(rec, dict) else "?"
+            paused["count"] += 1
+            paused["by"][quem] = paused["by"].get(quem, 0) + 1
+    except Exception:
+        pass
+    v = {"window_h": int(window_s // 3600),
+         "ops": ops, "by_actor": by_actor, "latest": latest,
+         "anomalies": anom,
+         "llm_routing": _v4127_llm_route(),
+         "pricing": {"mode": "auto" if PRICE_AUTO else "advisory",
+                     "decided_prices_in_force": _v4127_price_in_force()},
+         "paused_now": paused,
+         "autonomy": {"ops_agent": bool(globals().get("OPS_AGENT")),
+                      "ops_llm_planner": bool(globals().get("OPS_LLM")),
+                      "price_changes": "automatic within ±30%/week" if PRICE_AUTO else
+                                       "proposed to the operator (advisory mode)",
+                      "machine_actors": list(_V4127_MACHINE_ACTORS)},
+         "ts": int(now)}
+    with _V4127_DIGEST_LOCK:
+        _V4127_DIGEST.update(at=now, v=v)
+    return v
+
+
+def _v4127_ai_digest_line(d=None) -> str:
+    try:
+        d = d or _v4127_ai_digest()
+        o = d.get("ops") or {}
+        r = d.get("llm_routing") or {}
+        an = d.get("anomalies") or {}
+        pr = (d.get("pricing") or {}).get("decided_prices_in_force") or {}
+        sev = ", ".join(f"{k} {v}" for k, v in sorted((an.get("by_severity") or {}).items()))
+        rota = (r.get("leader") or "nenhum provedor utilizável")
+        if r.get("fallback"):
+            rota += " (reserva: " + ", ".join(r["fallback"]) + ")"
+        if r.get("quarantined"):
+            rota += "; quarentena: " + ", ".join(r["quarantined"])
+        modo = "automático" if (d.get("pricing") or {}).get("mode") == "auto" else "consultivo"
+        return (f"🧠 IA/ML 24h: aplicadas automaticamente: {o.get('auto_applied', 0)} · "
+                f"propostas para você: {o.get('proposed', 0)} · vetadas pelas travas: {o.get('vetoed', 0)} · "
+                f"falhas de execução: {o.get('failed', 0)} · anomalias: {an.get('total', 0)}"
+                + (f" ({sev})" if sev else "") + f" · rota de IA: {rota} · "
+                f"preços decididos em vigor: {pr.get('count', 0)} (modo {modo})")
+    except Exception as e:
+        return f"🧠 IA/ML 24h: resumo indisponível ({str(e)[:60]})"
+
+
+_V4127_DAILY_PREV = _v4104_daily_lines
+
+
+def _v4104_daily_lines(stats: dict) -> str:  # noqa: F811
+    base = _V4127_DAILY_PREV(stats)
+    try:
+        return base + "\n" + _v4127_ai_digest_line()
+    except Exception:
+        return base
+
+
+_V4127_ML_VIEW_PREV = app.view_functions.get("ml_public")
+
+
+def _v4127_ml_public():
+    r = _V4127_ML_VIEW_PREV()
+    try:
+        if isinstance(r, dict):
+            r = dict(r)
+            r["decisions_24h"] = _v4127_ai_digest()
+            r["llm_routing"] = {
+                "algorithm": "epsilon-greedy bandit, adaptive epsilon, exploit-quarantine, "
+                             "reward decays to the prior while an arm is idle, per-arm call config",
+                "epsilon_effective": round(_llm_bandit_eps_eff(), 4),
+                "providers": _llm_bandit_stats(),
+                "route_now": r["decisions_24h"].get("llm_routing")}
+    except Exception as e:
+        log.debug(f"/ml digest: {e}")
+    return r
+
+
+if _V4127_ML_VIEW_PREV is not None:
+    app.view_functions["ml_public"] = _v4127_ml_public
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -47825,4 +48304,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.126.0-OWNERGATE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.127.0-SELFHEAL — fim do arquivo (se esta linha faltar, a copia foi cortada)
