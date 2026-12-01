@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.127.0-SELFHEAL.
+Current release: 48.128.0-PRICEFLOOR.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -6088,6 +6088,15 @@ class Brain:
         }
 
 
+# Menor valor que o facilitador CDP liquida: 800 unidades (US$ 0,0008) voltam amount_too_low e
+# 1000 (US$ 0,001) passam; a partir da milésima liquidação do mês o CDP cobra US$ 0,001 por
+# liquidação. O multiplicador dinâmico nunca leva um preço abaixo desse piso.
+try:
+    X402_MIN_PRICE_USD = max(0.0, float(os.environ.get("X402_MIN_PRICE_USD", "0.001") or 0.001))
+except ValueError:
+    X402_MIN_PRICE_USD = 0.001
+
+
 def get_dynamic_price(endpoint: str) -> float:
     base = PRICE_OVERRIDES.get(endpoint, BASE_PRICES.get(endpoint, 0.05))
     if endpoint == "/starter-pack" or endpoint in CREDIT_PLANS:
@@ -6100,7 +6109,7 @@ def get_dynamic_price(endpoint: str) -> float:
                     "/portfolio-copilot", "/launch-sniper", "/whale-dossier",
                     "/thesis-engine"):
         poi = 1.0 + (poi - 1.0) * 2
-    return round(base * max(0.5, min(3.0, poi)), 4)
+    return round(max(base * max(0.5, min(3.0, poi)), min(base, X402_MIN_PRICE_USD)), 4)
 
 
 def _call_price_bounds():
@@ -14218,6 +14227,7 @@ def health_providers():
                  "llm_bandit_quarantined": (_llm_bandit_quarantined() if _LLM_BANDIT_QUAR else []),
                  "llm_bandit_half_life_h": _LLM_BANDIT_HALFLIFE_H,
                  "decided_prices_in_force": _v4127_price_in_force()}
+    out["pricing"] = _v4128_pricing_state()
     checks, md_age = _v4899_market_checks()
     out["market_data"] = checks
     out["market_data_age_s"] = md_age
@@ -35432,9 +35442,10 @@ def _ops_llm_planner():
         "endpoint with price_locked=true (fixed by the operator or outside the allowed price band); "
         "probes without sales never prove that price is the barrier; notes "
         "must not claim price causality without the same reduction evidence; "
-        "factory_product ONLY with a real, well-known, KEYLESS public JSON upstream you are confident "
-        "exists — the apply step probe-tests it and the product dies if the "
-        "probe fails; notes must be strictly entailed by the telemetry and "
+        "factory_product ONLY for a backlog item whose closest is null (when closest is set, the "
+        "right action is create_alias to it) and ONLY with a real, well-known, KEYLESS public JSON "
+        "upstream you are confident exists — it is probe-tested before it reaches the operator and a "
+        "failing source is vetoed; notes must be strictly entailed by the telemetry and "
         "must never call an endpoint unpriced when price_usdc is present; "
         "notes must not recommend raising or lowering any price (only adjust_price, "
         "under the thresholds above, may change a price) and must never claim that "
@@ -38082,7 +38093,9 @@ a{color:#7dd3fc}
             body.append(f"<div>{esc(d_.get('status'))} · "
                         f"{esc(d_.get('action'))} {esc(d_.get('target'))} "
                         f"· há {age}h · {esc(d_.get('by'))}"
-                        + (" · já retomado (à venda)" if ended else "") + "</div>")
+                        + (" · já retomado (à venda)" if ended else "")
+                        + (f" · {esc(str(d_.get('why'))[:110])}" if d_.get("why") else "")
+                        + "</div>")
         body.append("</div>")
     body.append("</body></html>")
     return "".join(body)
@@ -38622,7 +38635,11 @@ def _factory_fetch(spec, params, _allow_cache=True):  # noqa: F811
             return False, f"upstream HTTP {r.status_code}"
         if len(r.content or b"") > FACTORY_MAX_BYTES:
             return False, "upstream response too large"
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            ctype = str(r.headers.get("Content-Type") or "sem content-type").split(";")[0].strip()[:40]
+            return False, f"upstream respondeu HTTP {r.status_code} sem JSON ({ctype})"
         if pick:
             node = data
             for part in pick.split("."):
@@ -38824,7 +38841,11 @@ def _factory_fetch(spec, params, _allow_cache=True):  # noqa: F811
             return False, f"upstream HTTP {r.status_code}"
         if len(r.content or b"") > FACTORY_MAX_BYTES:
             return False, "upstream response too large"
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            ctype = str(r.headers.get("Content-Type") or "sem content-type").split(";")[0].strip()[:40]
+            return False, f"upstream respondeu HTTP {r.status_code} sem JSON ({ctype})"
         if pick:
             node = data
             for part in pick.split("."):
@@ -41084,7 +41105,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.127.0-SELFHEAL"
+VERSION = "48.128.0-PRICEFLOOR"
 
 
 import ipaddress as _ipaddr_w
@@ -46001,7 +46022,11 @@ def _factory_fetch(spec, params, _allow_cache=True):  # noqa: F811
             return False, f"upstream HTTP {r.status_code}"
         if len(r.content or b"") > FACTORY_MAX_BYTES:
             return False, "upstream response too large"
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            ctype = str(r.headers.get("Content-Type") or "sem content-type").split(";")[0].strip()[:40]
+            return False, f"upstream respondeu HTTP {r.status_code} sem JSON ({ctype})"
         if pick:
             node = data
             for part in pick.split("."):
@@ -48282,6 +48307,183 @@ if _V4127_ML_VIEW_PREV is not None:
     app.view_functions["ml_public"] = _v4127_ml_public
 
 
+# Memória de decisões com o motivo: proposta aprovada que falha ao aplicar entra como "failed",
+# com o porquê, no painel, na memória do planner e na supressão (7 dias para fábrica, 3 para as
+# demais ações), para o mesmo pedido condenado não voltar ao operador.
+def _v4128_decision_record(action, status, by, why=""):
+    try:
+        k = str((action or {}).get("action") or "")
+        if not k or k == "note":
+            return
+        rec = {"action": k, "target": _ops_target(action), "status": str(status),
+               "by": str(by)[:24], "ts": int(time.time())}
+        if why:
+            rec["why"] = str(why)[:160]
+        if (action or {}).get("new_price") is not None:
+            try:
+                rec["new_price"] = float(action.get("new_price"))
+            except Exception:
+                pass
+        d = _ops_decisions()
+        d.append(rec)
+        _ops_write_json(_OPS_DECISIONS_FILE, d[-500:])
+    except Exception as e:
+        log.debug(f"ops decision record: {e}")
+
+
+_V4128_DECIDE_PREV = _ops_decide
+
+
+def _ops_decide(pid, approve, actor="operator"):  # noqa: F811
+    antes = ""
+    if approve:
+        try:
+            _ops_proposals_reload()
+            antes = str(((_OPS_PROPOSALS.get("items") or {}).get(str(pid)) or {}).get("status") or "")
+        except Exception:
+            antes = ""
+    ok, msg = _V4128_DECIDE_PREV(pid, approve, actor)
+    try:
+        if approve and not ok and antes == "pending":
+            rec = (_OPS_PROPOSALS.get("items") or {}).get(str(pid)) or {}
+            if rec.get("status") == "failed" and rec.get("action"):
+                _v4128_decision_record(rec["action"], "failed", actor, str(rec.get("result") or msg))
+    except Exception:
+        pass
+    return ok, msg
+
+
+_V4128_SUPPRESS_PREV = _ops_decision_suppress
+
+
+def _ops_decision_suppress(action):  # noqa: F811
+    sup, why = _V4128_SUPPRESS_PREV(action)
+    if sup:
+        return sup, why
+    try:
+        k = str((action or {}).get("action") or "")
+        tgt = _ops_target(action or {})
+        if not k or not tgt or k in ("note", "adjust_price"):
+            return False, ""
+        lim = 7 * 86400 if k == "factory_product" else 3 * 86400
+        now = int(time.time())
+        for d in reversed(_ops_decisions()):
+            if d.get("action") != k or d.get("target") != tgt:
+                continue
+            if str(d.get("status") or "") == "failed":
+                age = now - int(d.get("ts", 0) or 0)
+                if age < lim:
+                    return True, (f"falhou há {age // 3600}h "
+                                  f"({str(d.get('why') or 'sem motivo registrado')[:90]})")
+            break
+    except Exception:
+        pass
+    return False, ""
+
+
+# Fábrica guiada pela telemetria: item do backlog com rota parecida (closest) pede apelido, não
+# produto novo; a fonte de um produto novo é sondada de verdade no momento da proposta (o operador
+# só vê proposta com fonte aprovada) e fonte reprovada entra na memória do planner.
+def _v4128_factory_preprobe(action) -> str:
+    """'' quando a fonte responde de verdade (sem cópia guardada); senão o motivo curto."""
+    spec = {"upstream": str(action.get("upstream") or "").strip()[:300],
+            "params": {str(k): str(v) for k, v in (action.get("params") or {}).items()},
+            "pick": str(action.get("pick") or "")[:80]}
+    antes = bool(getattr(_FACTORY_CTX, "probe", False))
+    _FACTORY_CTX.probe = True
+    try:
+        ok, out = _factory_fetch(spec, dict(spec["params"]))
+    except Exception as e:
+        ok, out = False, str(e)[:160]
+    finally:
+        _FACTORY_CTX.probe = antes
+    return "" if ok else (str(out)[:140] or "sem resposta")
+
+
+_V4128_OPS_VALIDATE_PREV = _ops_validate
+
+
+def _v4128_ops_validate(action, candidates):
+    ok, mode = _V4128_OPS_VALIDATE_PREV(action, candidates)
+    if not ok or not isinstance(action, dict) or action.get("action") != "factory_product":
+        return ok, mode
+    path = str(action.get("path") or "")
+    item = ((candidates or {}).get("backlog") or {}).get(path) or {}
+    near = item.get("closest") if isinstance(item, dict) else None
+    if near:
+        return False, (f"rota parecida já existe ({str(near)[:60]}): o caminho é apelido "
+                       f"(create_alias), não produto novo")
+    try:
+        sup, why_s = _ops_decision_suppress(action)
+    except Exception:
+        sup, why_s = False, ""
+    if sup:
+        return False, f"memória de decisões: {why_s}"
+    why = _v4128_factory_preprobe(action)
+    if why:
+        _v4128_decision_record(action, "failed", "factory-probe", f"sonda antes de propor: {why}")
+        return False, f"sonda da fonte falhou antes de propor: {why}"
+    return ok, mode
+
+
+_ops_validate = _v4128_ops_validate
+
+_V4128_MEMORY_PREV = _ops_planner_memory_text
+
+
+def _ops_planner_memory_text():  # noqa: F811
+    base = _V4128_MEMORY_PREV()
+    try:
+        agora = time.time()
+        vistos, itens = set(), []
+        for r in _ops_audit_recent(60):
+            if (r.get("status") != "vetoed" or r.get("actor") != "llm-planner"
+                    or agora - float(r.get("ts") or 0) >= 3 * 86400):
+                continue
+            chave = (r.get("action"), r.get("target"))
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            itens.append(f"{r.get('action')} {r.get('target')} -> {r.get('why') or 'vetoed'}")
+            if len(itens) >= 6:
+                break
+        if itens:
+            base += ("\nRecently VETOED by the deterministic guardrails (never re-propose the same "
+                     "action+target; follow the reason): " + "; ".join(itens))
+    except Exception:
+        pass
+    return base
+
+
+# /oracle-consensus: a fonte índice CoinGecko usa a chave quando configurada (cota própria, fora do
+# pool sem chave dividido por IP no Railway).
+_V4128_ORACLE_CG_PREV = _oracle_coingecko
+
+
+def _oracle_coingecko(cg_id):  # noqa: F811
+    if not COINGECKO_KEY:
+        return _V4128_ORACLE_CG_PREV(cg_id)
+    j = _v4121_cg_json("/api/v3/simple/price", params={"ids": cg_id, "vs_currencies": "usd"},
+                       timeout=4)
+    px = float((((j or {}).get(cg_id)) or {}).get("usd", 0) or 0)
+    if not (px > 0 and math.isfinite(px)):
+        raise ValueError("coingecko zero")
+    return {"price": px}
+
+
+def _v4128_pricing_state() -> dict:
+    try:
+        mult = float(LEDGER.get_poi_multiplier()) if DYNAMIC_PRICING else 1.0
+    except Exception:
+        mult = None
+    return {"dynamic": bool(DYNAMIC_PRICING),
+            "poi_multiplier": round(mult, 2) if mult is not None else None,
+            "min_price_usd": X402_MIN_PRICE_USD,
+            "note": ("DYNAMIC_PRICING=true multiplies list prices by the win-rate heuristic "
+                     "(0.5x-1.5x); any other value keeps list prices. No price goes below "
+                     "min_price_usd, the smallest amount the CDP facilitator settles.")}
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -48304,4 +48506,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.127.0-SELFHEAL — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.128.0-PRICEFLOOR — fim do arquivo (se esta linha faltar, a copia foi cortada)
