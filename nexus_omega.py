@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.130.0-BASECARD.
+Current release: 48.131.0-ONEVIEW.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -32442,6 +32442,13 @@ function baseCardShown(){
     return !!(ci && ci.style.display === 'block');
   } catch(_){ return true; }
 }
+function baseBtnLabel(){
+  try {
+    const b = document.getElementById('btnConnect');
+    const t = b ? String(b.textContent || '').trim() : '';
+    return t || 'Pay with browser wallet';
+  } catch(_){ return 'Pay with browser wallet'; }
+}
 function baseAltEn(){
   if (baseCardShown()) return ' (or use the Base option above)';
   return IS_CREDIT ? '' : ' (or pay on Base with a plain USDC transfer in the manual card below)';
@@ -32727,7 +32734,7 @@ function ptSol(code, owner, have, need){
     (sol > 0 ? 'Para pagar, não precisa de SOL: o facilitador paga a taxa da rede Solana.'
              : 'Não precisa de SOL: o facilitador paga a taxa da rede Solana.') +
     (IS_CREDIT ? '' : ((typeof baseCardShown !== 'function' || baseCardShown())
-      ? '\nOu pague pela Base, no botão verde "Pay with browser wallet", ou pelo cartão de transferência manual.'
+      ? '\nOu pague pela Base, no botão verde "' + (typeof baseBtnLabel === 'function' ? baseBtnLabel() : 'Pay with browser wallet') + '", ou pelo cartão de transferência manual.'
       : '\nOu pague pela Base com uma transferência comum de USDC, no cartão de transferência manual mais abaixo.'));
 }
 function ptWalletErr(e, net){
@@ -34442,9 +34449,10 @@ def _cortex_backlog(days: int = 7, min_ips: int = 3, limit: int = 12) -> list:
         if (not _cortex_backlog_signal_eligible(path, hits, ips)
                 or path in _AUTO_ALIASES or _route_now_live(path)):
             continue  # scanner, sinal sem repetição, alias ou rota já atendida
+        cls = {}
         try:
-            cls = _demand_classify_ml(path)
-            label = (cls or {}).get("kind", "")
+            cls = _demand_classify_ml(path) or {}
+            label = cls.get("kind", "")
             if "scanner" in str(label).lower():
                 continue
         except Exception:
@@ -34453,11 +34461,15 @@ def _cortex_backlog(days: int = 7, min_ips: int = 3, limit: int = 12) -> list:
             near = _radar_semantic_target(path)
         except Exception:
             near = None
+        similar = (_v4131_similar_paths(cls, near)
+                   if "_v4131_similar_paths" in globals() else [])
         out.append({"requested_path": path, "hits_7d": hits,
                     "distinct_ips": ips,
                     "closest_existing": near,
-                    "action": ("alias to existing endpoint"
-                               if near else "candidate new endpoint")})
+                    "similar_existing": similar,
+                    "action": ("alias to existing endpoint" if near
+                               else ("served by similar endpoints: " + ", ".join(similar))
+                               if similar else "candidate new endpoint")})
         if len(out) >= limit:
             break
     return out
@@ -34556,7 +34568,9 @@ def _cortex_backlog_delta(previous_rows, current_rows):
             f"🆕 backlog: `{path}` "
             f"({b.get('distinct_ips', 0)} IPs, {b.get('hits_7d', 0)} hits/7d)"
             + (f" → alias p/ {b['closest_existing']}"
-               if b.get("closest_existing") else ""))
+               if b.get("closest_existing") else
+               (f" → já atendido por {', '.join(b['similar_existing'])}"
+                if b.get("similar_existing") else "")))
     return changes
 
 
@@ -35494,7 +35508,8 @@ def _ops_llm_planner():
         if p and p not in _AUTO_ALIASES:
             backlog[p] = {"hits": b.get("hits_7d", 0),
                           "ips": b.get("distinct_ips", 0),
-                          "closest": b.get("closest_existing")}
+                          "closest": b.get("closest_existing"),
+                          "similar": list(b.get("similar_existing") or [])}
     conv = {}
     for r in ((brain.get("conversion") or {}).get("by_endpoint") or [])[:10]:
         ep = r.get("endpoint")
@@ -35540,8 +35555,11 @@ def _ops_llm_planner():
         "endpoint with price_locked=true (fixed by the operator or outside the allowed price band); "
         "probes without sales never prove that price is the barrier; notes "
         "must not claim price causality without the same reduction evidence; "
-        "factory_product ONLY for a backlog item whose closest is null (when closest is set, the "
-        "right action is create_alias to it) and ONLY with a real, well-known, KEYLESS public JSON "
+        "factory_product ONLY for a backlog item whose closest is null and whose similar list is "
+        "empty (when closest is set, the right action is create_alias to it; similar lists catalog "
+        "endpoints that already share the requested name, so that demand is already served by them: "
+        "never describe such an item as unserved or without a substitute, and an alias to a similar "
+        "endpoint goes to the operator for approval) and ONLY with a real, well-known, KEYLESS public JSON "
         "upstream you are confident exists — it is probe-tested before it reaches the operator and a "
         "failing source is vetoed; notes must be strictly entailed by the telemetry and "
         "must never call an endpoint unpriced when price_usdc is present; "
@@ -38315,7 +38333,8 @@ def _ops_candidates_live():
             if p and p not in _AUTO_ALIASES:
                 backlog[p] = {"hits": b.get("hits_7d", 0),
                               "ips": b.get("distinct_ips", 0),
-                              "closest": b.get("closest_existing")}
+                              "closest": b.get("closest_existing"),
+                              "similar": list(b.get("similar_existing") or [])}
     except Exception as e:
         log.debug(f"opsinbox candidates: {e}")
     return {"backlog": backlog, "endpoints": {}}
@@ -41219,7 +41238,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.130.0-BASECARD"
+VERSION = "48.131.0-ONEVIEW"
 
 
 import ipaddress as _ipaddr_w
@@ -48847,6 +48866,204 @@ if _V4129_SOLBAL_PREV is not None:
     app.view_functions["api_sol_usdc_balance"] = _v4129_sol_usdc_balance
 
 
+# Planejador de operações e radar enxergam o mesmo pedido do mesmo jeito. O radar do painel marca
+# como "apelido resolve" o caminho que divide o nome com rotas do catálogo (/quote → /world-quote,
+# /stock-quote); o backlog que alimenta a IA só olhava o casamento semântico e mandava "closest"
+# vazio, a IA concluía que não havia substituto e sugeria produto novo. Agora o backlog leva as rotas
+# parecidas, a fábrica é vetada quando elas existem, apelido só vai para uma rota da telemetria
+# (parecida só no nome: o operador confirma) e nota que contradiz o radar não chega ao Telegram.
+def _v4131_similar_paths(cls, near=None, n: int = 3) -> list:
+    """Rotas que o radar do painel mostra como 'apelido resolve' (mesma regra: _demand_classify →
+    _suggest_paths), como caminho, sem repetir a rota semântica."""
+    out = []
+    try:
+        if isinstance(cls, dict) and str(cls.get("kind") or "").startswith("alias_candidate"):
+            for u in cls.get("closest") or []:
+                p = urllib.parse.urlsplit(str(u)).path or str(u)
+                if p and p in BASE_PRICES and p != near and p not in out:
+                    out.append(p)
+    except Exception:
+        return []
+    return out[:n]
+
+
+def _v4131_paths(v) -> list:
+    if isinstance(v, str):
+        v = [v]
+    out = []
+    for x in (v if isinstance(v, (list, tuple)) else []):
+        if isinstance(x, str) and x:
+            p = urllib.parse.urlsplit(x).path or x
+            if p not in out:
+                out.append(p)
+    return out
+
+
+_V4131_NOTE_NOSUB_RE = re.compile(
+    r"(?:lack|lacks|lacking|missing|without|no)\s+(?:a\s+|an\s+|any\s+)?(?:\w+\s+)?"
+    r"(?:substitute|alternative|equivalent|counterpart|existing\s+(?:endpoint|route|product))"
+    r"|candidate\s+for\s+(?:a\s+|an\s+)?(?:factory|new)\s+(?:product|endpoint)", re.I)
+_V4131_OPS_VALIDATE_PREV = _ops_validate
+
+
+def _v4131_ops_validate(action, candidates):
+    if not isinstance(action, dict):
+        return _V4131_OPS_VALIDATE_PREV(action, candidates)
+    k = action.get("action")
+    backlog = (candidates or {}).get("backlog") or {}
+    if k in ("create_alias", "factory_product"):
+        item = backlog.get(str(action.get("path") or ""))
+        if isinstance(item, dict):
+            closest = _v4131_paths(item.get("closest"))
+            similar = [p for p in _v4131_paths(item.get("similar")) if p not in closest]
+            if k == "factory_product" and similar and not closest:
+                return False, (f"rota parecida já existe ({', '.join(similar)[:60]}): o caminho é "
+                               "apelido (create_alias), não produto novo")
+            if k == "create_alias":
+                alvo = _v4131_paths(str(action.get("target") or ""))
+                alvo = alvo[0] if alvo else ""
+                if not (closest or similar):
+                    return False, "nenhuma rota parecida na telemetria: o apelido seria chute"
+                if alvo not in closest and alvo not in similar:
+                    return False, ("alvo fora das rotas parecidas da telemetria "
+                                   f"({', '.join(closest + similar)[:60]})")
+                ok, mode = _V4131_OPS_VALIDATE_PREV(action, candidates)
+                if ok and mode == "auto" and alvo not in closest:
+                    return True, "approval"   # parecida só no nome: o operador confirma
+                return ok, mode
+    if k == "note":
+        txt = str(action.get("text") or "")
+        if _V4131_NOTE_NOSUB_RE.search(txt):
+            for ep in re.findall(r"/[A-Za-z0-9][A-Za-z0-9._~/-]{0,59}", txt):
+                ep = ep.rstrip(".,;:)")
+                item = backlog.get(ep)
+                if isinstance(item, dict):
+                    viz = list(dict.fromkeys(_v4131_paths(item.get("closest"))
+                                             + _v4131_paths(item.get("similar"))))
+                    if viz:
+                        return False, (f"nota contradiz o radar: {ep} já é atendido por "
+                                       f"{', '.join(viz)[:80]}")
+    return _V4131_OPS_VALIDATE_PREV(action, candidates)
+
+
+_ops_validate = _v4131_ops_validate
+
+
+# /health/providers e /live/api nunca esperam a IA nem a montagem das estatísticas. O probe da IA
+# (uma chamada ao LLM) e a página /live ficam guardados no banco, valem para os quatro workers e,
+# vencidos, voltam na hora enquanto UM worker refaz em segundo plano. Só se mede ou monta na hora
+# quando não há resultado nenhum desta versão ou ele passou do teto.
+_V4131_AIP_PREV = _ai_probe_cached
+_V4131_AIP_KEY = "health:aiprobe:v1"
+try:
+    _V4131_AIP_MAX_STALE = max(float(AI_PROBE_TTL) * 4, 3600.0)
+except Exception:
+    _V4131_AIP_MAX_STALE = 3600.0
+
+
+def _v4131_aip_measure():
+    try:
+        probe = LLM.ask("Reply with exactly: OK", max_tokens=8, temperature=0)
+    except Exception as e:
+        probe = f"error: {e}"
+    probe = str(probe or "")
+    live = bool(probe) and "LLM offline" not in probe and not probe.startswith("error")
+    rec = {"ts": time.time(), "probe": probe[:60], "live": live, "v": VERSION}
+    _AI_PROBE_CACHE.update({"ts": rec["ts"], "probe": rec["probe"], "live": live})
+    try:
+        LEDGER.cache_set(_V4131_AIP_KEY, rec)
+    except Exception:
+        pass
+    return rec["probe"], live
+
+
+def _v4131_ai_probe_cached():
+    """(probe, live): medição compartilhada pelos workers; vencida, devolve a última e um worker
+    mede de novo em segundo plano; sem medição desta versão (ou além do teto), mede na hora."""
+    try:
+        rec = LEDGER.cache_get(_V4131_AIP_KEY, int(_V4131_AIP_MAX_STALE) + 60)
+        if (isinstance(rec, dict) and rec.get("v") == VERSION
+                and float(rec.get("ts") or 0) > float(_AI_PROBE_CACHE["ts"] or 0)):
+            _AI_PROBE_CACHE.update({"ts": float(rec["ts"]), "probe": str(rec.get("probe") or ""),
+                                    "live": bool(rec.get("live"))})
+    except Exception:
+        pass
+    idade = time.time() - float(_AI_PROBE_CACHE["ts"] or 0)
+    if idade < AI_PROBE_TTL:
+        return _AI_PROBE_CACHE["probe"], _AI_PROBE_CACHE["live"]
+    if not _AI_PROBE_CACHE["ts"] or idade >= _V4131_AIP_MAX_STALE:
+        return _v4131_aip_measure()
+    try:
+        if LEDGER.cache_claim("health:aiprobe:claim", max(30, int(AI_PROBE_TTL) // 3)):
+            threading.Thread(target=_v4131_aip_measure, daemon=True).start()
+    except Exception:
+        pass
+    return _AI_PROBE_CACHE["probe"], _AI_PROBE_CACHE["live"]
+
+
+_ai_probe_cached = _v4131_ai_probe_cached
+_V4131_LIVE_KEY = "live:api:v1"
+try:
+    _V4131_LIVE_MAX_STALE = max(float(LIVE_API_TTL),
+                                float(os.environ.get("LIVE_API_MAX_STALE", "600") or 600))
+except Exception:
+    _V4131_LIVE_MAX_STALE = 600.0
+
+
+def _v4131_live_store(body) -> None:
+    ts = time.time()
+    _LIVE_API_CACHE["body"], _LIVE_API_CACHE["ts"] = body, ts
+    try:
+        LEDGER.cache_set(_V4131_LIVE_KEY, {"ts": ts, "v": VERSION,
+                                           "body": body.decode("utf-8")})
+    except Exception:
+        pass
+
+
+def _v4131_live_refresh() -> None:
+    try:
+        with app.app_context():
+            resp = _live_api_build()
+            if getattr(resp, "status_code", 200) == 200:
+                _v4131_live_store(resp.get_data())
+    except Exception as e:
+        log.debug(f"live api refresh: {e}")
+
+
+def _v4131_live_api():
+    c = _LIVE_API_CACHE
+    try:
+        rec = LEDGER.cache_get(_V4131_LIVE_KEY, int(_V4131_LIVE_MAX_STALE) + 60)
+        if (isinstance(rec, dict) and rec.get("v") == VERSION and rec.get("body")
+                and float(rec.get("ts") or 0) > float(c["ts"] or 0)):
+            c["body"], c["ts"] = str(rec["body"]).encode("utf-8"), float(rec["ts"])
+    except Exception:
+        pass
+    idade = time.time() - float(c["ts"] or 0)
+    if c["body"] is not None and idade < LIVE_API_TTL:
+        return app.response_class(c["body"], mimetype="application/json",
+                                  headers={"X-Cache": "hit"})
+    if c["body"] is not None and idade < _V4131_LIVE_MAX_STALE:
+        try:
+            if LEDGER.cache_claim("live:api:claim", max(5, int(LIVE_API_TTL))):
+                threading.Thread(target=_v4131_live_refresh, daemon=True).start()
+        except Exception:
+            pass
+        return app.response_class(c["body"], mimetype="application/json",
+                                  headers={"X-Cache": "stale"})
+    resp = _live_api_build()
+    try:
+        if getattr(resp, "status_code", 200) == 200:
+            _v4131_live_store(resp.get_data())
+    except Exception:
+        pass
+    return resp
+
+
+if app.view_functions.get("live_api") is not None:
+    app.view_functions["live_api"] = _v4131_live_api
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -48869,4 +49086,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.130.0-BASECARD — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.131.0-ONEVIEW — fim do arquivo (se esta linha faltar, a copia foi cortada)
