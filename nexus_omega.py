@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.131.0-ONEVIEW.
+Current release: 48.132.0-PLANPATH.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -28215,8 +28215,8 @@ def mcp_registry_server_json():
                     "2025-12-11/server.schema.json"),
         "name": MCP_SERVER_NAME,
         "description": (
-            "Cross-asset market data, LLM gateway and ML forecasts for AI "
-            "agents. USDC via x402 + MPP."),
+            "Market data, LLM gateway and ML forecasts for AI agents. "
+            "Pay per call (x402, MPP) or prepaid plans."),
         "version": _semver_clean(VERSION),
         "title": "Losbeto — Market Data for AI Agents",
         "websiteUrl": base,
@@ -32313,6 +32313,7 @@ async function ensureFresh(notify){
 const ENDPOINT_URL = "__ENDPOINT_URL__";
 const PAGE_URL = "__PAGE_URL__";
 const IS_CREDIT = __IS_CREDIT__;
+const PLAN_XFER = IS_CREDIT && __PLAN_XFER__;
   const PARAM_FIELDS = __PARAM_FIELDS_JSON__;
   // v48.18.3-PAYGUARD: a chamada paga SEMPRE leva os parametros — da URL da
   // pagina ou do cartao pre-preenchido. O botao nao dispara com campo
@@ -32496,6 +32497,21 @@ function escHtml(s){ return String(s).replace(/[&<>"']/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 // resultado pago entra como TEXTO: /fetch, /extract & cia. devolvem HTML de terceiros
 function showResult(obj){ resultEl.innerHTML = '<pre>' + escHtml(JSON.stringify(obj, null, 2).slice(0, 4000)) + '</pre>'; }
+// v48.132.0: a chave do plano usa a origem do nó. Antes: ENDPOINT_URL.replace('/buy-credits', ...)
+// só acertava em /buy-credits (o day-pass mandava o MCP para /day-pass) e '/<endpoint>' cru no
+// innerHTML virava uma tag invisível.
+function planOrigin(){
+  try{ return new URL(ENDPOINT_URL, location.href).origin; }catch(_){ return location.origin; }
+}
+function planKeyHtml(key){
+  const k = escHtml(String(key || ''));
+  const o = escHtml(planOrigin());
+  return '<pre>X-API-Key: ' + k +
+    '<span class="copy" onclick="navigator.clipboard.writeText(\'' + k + '\')">copy</span>\n\n' +
+    '# use it on any endpoint:\ncurl -H "X-API-Key: ' + k + '" ' + o + '/&lt;endpoint&gt;' +
+    '\n\n# or in Claude Code / Cursor:\nclaude mcp add --transport http losbeto ' + o +
+    '/mcp --header "X-API-Key: ' + k + '"</pre>';
+}
 // erro EIP-1193 -> instrucao acionavel (antes: texto cru da carteira, ex. o 4100 do Phantom em 18/nov)
 function walletErrMsg(e, net){
   net = net || 'Base';
@@ -32513,7 +32529,7 @@ function walletErrMsg(e, net){
     return 'Your wallet is not connected to the ' + net + ' network right now \u2014 switch it to ' + net + ' and retry.';
   if (net === 'Base' && /insufficient funds|exceeds balance|gas required/i.test(raw))
     return 'Your wallet cannot cover the Base network fee \u2014 add a few cents of ETH on Base and retry' +
-           (IS_CREDIT ? '. Credit plans require a signed x402 authorization from a regular EOA.' :
+           (IS_CREDIT ? (PLAN_XFER ? '.' : '. Credit plans require a signed x402 authorization from a regular EOA.') :
                         ' or use the plain-transfer card below.');
   return 'Error: ' + raw;
 }
@@ -32532,6 +32548,10 @@ function xferErrMsg(e){
     gas = 'This account has ' + fmtEth(PRE_LAST.ethWei) + ' ETH on Base' +
           (PRE_LAST.noGas ? ', below the ~' + fmtEth(PRE_LAST.needWei) + ' ETH the network fee needs' : '') + '. ';
   }
+  if(IS_CREDIT)
+    return 'Your wallet could not send the transfer (it said: "' + raw.slice(0, 120) + '"). ' + gas +
+      'The usual cause is no ETH on Base for the network fee (under $0.01): add a few cents of ETH on Base ' +
+      'and tap the button again \u2014 nothing has been charged.';
   return 'Your wallet could not send the transfer (it said: "' + raw.slice(0, 120) + '"). ' + gas +
     'The usual cause is no ETH on Base for the network fee (under $0.01): add a few cents of ETH on Base ' +
     'and tap the button again. Or skip the wallet step: send exactly ' + need + ' USDC on Base to ' +
@@ -32571,6 +32591,9 @@ function preBeacon(code, pre, from){
                                   ' is below the price ' + need;
     else if(code === 'no_gas') msg += 'ETH on Base ' + (has(p.ethWei) ? fmtEth(p.ethWei) : '?') +
                                       ' is below the fee estimate ' + (has(p.needWei) ? fmtEth(p.needWei) : '?');
+    else if(PLAN_XFER) msg += 'credit plan from an ' + (p.delegated ? 'EIP-7702 delegated' : 'contract') +
+                              ' account: the transfer path needs ETH on Base ' + (has(p.ethWei) ? fmtEth(p.ethWei) : '?') +
+                              ' < ' + (has(p.needWei) ? fmtEth(p.needWei) : '?');
     else msg += 'credit plans need an EOA x402 signature; this account is ' +
                 (p.delegated ? 'EIP-7702 delegated' : 'a contract');
     payBeacon('precheck', {code: code, message: msg, from: from || ''});
@@ -32647,7 +32670,19 @@ function ptEvm(code, pre, from){
     t = '⚠ Pagamento parado antes de abrir a carteira. ' + PT_NADA + '\n' +
         'A conta' + conta + ' tem ' + (has(p.usdcBal) ? ptNum(p.usdcBal, 4) : '?') +
         ' USDC na rede Base e este pagamento custa ' + preco + ' USDC.\n';
-    if(IS_CREDIT && p.contract){
+    if(IS_CREDIT && p.contract && PLAN_XFER){
+      t += tipo + ' Planos de crédito exigem a assinatura x402 de uma conta comum (EOA) para pagar só com ' +
+           'assinatura; depois de completar o saldo, esta conta compra o plano com uma transferência comum de USDC ' +
+           'mais uma assinatura de posse (grátis, não move fundos), e a transferência precisa de uns centavos de ' +
+           'ETH na Base para a taxa.\nO que fazer:\n' +
+           (n++) + ') Deixe pelo menos ' + preco + ' USDC e uns centavos de ETH na rede Base nessa conta e toque em ' +
+           'Pagar de novo.\n';
+      if(p.delegated) t += (n++) + ') Remova a delegação (' + remover + ') e deixe pelo menos ' + preco +
+                           ' USDC na rede Base nessa conta: ela volta a ser comum e paga o plano só com assinatura, ' +
+                           'sem ETH.' + taxaRem + '\n';
+      t += (n++) + ') Ou use uma conta comum (' + comum + ') com pelo menos ' + preco + ' USDC na rede Base: ela ' +
+           'paga só com assinatura, sem ETH.\n';
+    } else if(IS_CREDIT && p.contract){
       t += 'Atenção: além do saldo, ' + tipo.charAt(0).toLowerCase() + tipo.slice(1) +
            ' Planos de crédito exigem a assinatura x402 de uma conta comum (EOA): mesmo com saldo, esta conta ' +
            'não compra o plano.\nO que fazer:\n';
@@ -32678,8 +32713,24 @@ function ptEvm(code, pre, from){
                          'assinatura, sem ETH: o facilitador paga a taxa.' + taxaRem + '\n';
     else if(p.contract) t += (n++) + ') Use uma conta comum (EOA: ' + comum + ') com USDC na Base: ela paga só com ' +
                              'assinatura, sem ETH.\n';
-    t += (n++) + ') Pague de outra carteira ou corretora pelo cartão de transferência manual, mais abaixo: envie ' +
-         'exatamente ' + preco + ' USDC na rede Base e cole o hash da transação.\n';
+    if(!IS_CREDIT)
+      t += (n++) + ') Pague de outra carteira ou corretora pelo cartão de transferência manual, mais abaixo: envie ' +
+           'exatamente ' + preco + ' USDC na rede Base e cole o hash da transação.\n';
+    return (t + ptSolOption(n)).trim();
+  }
+  if(code === 'credit_7702' && PLAN_XFER){
+    t = '⚠ Pagamento parado antes de abrir a carteira. ' + PT_NADA + '\n' + (tipo ? tipo + ' ' : '') +
+        'Planos de crédito exigem a assinatura x402 (EIP-3009) de uma conta comum (EOA) para pagar só com ' +
+        'assinatura; com conta assim, o plano é comprado com uma transferência comum de USDC mais uma assinatura ' +
+        'de posse (grátis, não move fundos), e a transferência precisa de um pouco de ETH na Base para a taxa de rede.\n' +
+        'ETH na Base nessa conta: ' + (has(p.ethWei) ? ptEth(p.ethWei) : '?') + ' ETH; a taxa pede cerca de ' +
+        (has(p.needWei) ? ptEth(p.needWei) : '?') + ' ETH (normalmente menos de US$ 0,01).\n' +
+        'Escolha uma opção:\n' +
+        (n++) + ') Na carteira, troque uns centavos de USDC por ETH na rede Base' +
+        (phantom ? ' (a troca do Phantom costuma não exigir ETH)' : '') + ' e toque em Pagar de novo.\n';
+    if(p.delegated) t += (n++) + ') Remova a delegação (' + remover + '): a conta volta a ser comum e paga o plano ' +
+                         'só com assinatura, sem ETH.' + taxaRem + '\n';
+    t += (n++) + ') Use uma conta comum (' + comum + ') com pelo menos ' + preco + ' USDC na rede Base.\n';
     return (t + ptSolOption(n)).trim();
   }
   if(code === 'credit_7702'){
@@ -32694,7 +32745,13 @@ function ptEvm(code, pre, from){
   }
   if(code === 'sig_rejected'){
     t = '⚠ O facilitador recusou a assinatura desta carteira; nada foi cobrado.\n';
-    if(IS_CREDIT){
+    if(IS_CREDIT && PLAN_XFER){
+      t += 'Escolha uma opção:\n' +
+           (n++) + ') Toque no botão laranja acima: compra o plano com uma transferência comum de USDC mais uma ' +
+           'assinatura de posse (grátis, não move fundos; a transferência precisa de um pouco de ETH na Base).\n' +
+           (n++) + ') Ou tente com outra conta comum (' + comum + ') que tenha pelo menos ' + preco +
+           ' USDC na rede Base.\n';
+    } else if(IS_CREDIT){
       t += 'Planos de crédito exigem a assinatura x402 de uma conta comum (EOA). Tente com uma conta comum (' + comum +
            ') que tenha pelo menos ' + preco + ' USDC na rede Base.\n';
     } else {
@@ -32755,6 +32812,10 @@ function ptXferErr(e){
   const known = ptWalletErr(e);
   if(known) return known;
   const raw = (e && e.message) ? String(e.message) : String(e || '');
+  if(IS_CREDIT)
+    return '⚠ A carteira não conseguiu enviar a transferência (ela disse: "' + raw.slice(0, 120) + '"); nada foi cobrado.\n' +
+      'A causa mais comum é falta de ETH na Base para a taxa de rede (menos de US$ 0,01): troque uns centavos de USDC ' +
+      'por ETH na Base e toque de novo.';
   return '⚠ A carteira não conseguiu enviar a transferência (ela disse: "' + raw.slice(0, 120) + '"); nada foi cobrado.\n' +
     'A causa mais comum é falta de ETH na Base para a taxa de rede (menos de US$ 0,01): troque uns centavos de USDC ' +
     'por ETH na Base e toque de novo, ou envie exatamente ' + ptNum(Number(BigInt(ACCEPT.amount)) / 1e6, 4) +
@@ -32803,7 +32864,10 @@ async function preflightWallet(from){
           : 'This is a SMART CONTRACT wallet (' + who + ', e.g. Coinbase Smart Wallet / passkey). ') +
         'x402 facilitators reject USDC payment signatures from contract accounts (known ecosystem issue x402#623)' +
         (IS_CREDIT
-          ? ' \u2014 credit plans need that signature: pay from a regular MetaMask/Rabby account (EOA) with USDC on Base.'
+          ? (PLAN_XFER
+             ? ' \u2014 so this checkout buys the plan with a plain USDC transfer from your wallet plus a free ' +
+               'ownership signature (it moves no funds): two approvals in your wallet, key delivered after 2 Base confirmations.'
+             : ' \u2014 credit plans need that signature: pay from a regular MetaMask/Rabby account (EOA) with USDC on Base.')
           : ' \u2014 so this checkout pays with a plain USDC transfer from your wallet instead: one approval in ' +
             'your wallet, data delivered automatically after 2 Base confirmations.') +
         (delegated ? undelegateHint() : ''));
@@ -32826,7 +32890,7 @@ async function preflightWallet(from){
     }
   }catch(e){}
   let ethWei = null, needWei = null;
-  if((contract || forTransfer) && !insufficient && !IS_CREDIT){
+  if((contract || forTransfer) && !insufficient && (!IS_CREDIT || PLAN_XFER)){
     try{
       // v48.104.0: antes so avisava com saldo EXATAMENTE zero; poeira de ETH passava e a carteira
       // falhava depois com "Unexpected error" (Phantom 7702, 20/nov). Taxa estimada de um
@@ -32840,7 +32904,8 @@ async function preflightWallet(from){
           noGas = true;
           warns.push('ETH on Base in ' + who + ': ' + fmtEth(ethWei) + ' — the network fee of this transfer ' +
             'needs about ' + fmtEth(needWei) + ' ETH (usually under $0.01). Add a few cents of ETH on Base ' +
-            'first, or pay from another wallet or an exchange with the plain-transfer card below.');
+            (IS_CREDIT ? 'first, or pay from a regular account (EOA): it signs and needs no ETH.'
+                       : 'first, or pay from another wallet or an exchange with the plain-transfer card below.'));
         }
       }
     }catch(e){}
@@ -33070,10 +33135,7 @@ async function paySolana(){
     }
     setS('Paid ✓ — settled on Solana.', 'ok');
     if(IS_CREDIT && body.api_key){
-      resultEl.innerHTML = '<pre>X-API-Key: ' + body.api_key +
-        '<span class="copy" onclick="navigator.clipboard.writeText(\'' + body.api_key + '\')">copy</span>\n\n' +
-        '# use it on any endpoint:\ncurl -H "X-API-Key: ' + body.api_key + '" ' +
-        ENDPOINT_URL.replace('/buy-credits', '/<endpoint>') + '</pre>';
+      resultEl.innerHTML = planKeyHtml(body.api_key);
     } else {
       showResult(body);
     }
@@ -33109,35 +33171,59 @@ const CLAIM_MSGS = {
             'To call again, send a new payment.',
   'tx-failed': 'That transaction reverted on-chain \u2014 no funds moved.',
   'bad_tx_hash': 'Paste a valid Base tx hash (0x + 64 hex) or a Solana signature.',
-  'credit_plan': 'Credit plans need the signed checkout above.',
+  'credit_plan': 'Credit plans need the signed checkout above, or the wallet transfer with a free ownership signature.',
+  'plan-claim-signature': 'The ownership signature does not match the wallet that sent this transfer \u2014 ' +
+                          'connect that wallet and tap "Finish activating my plan".',
+  'plan-claim-wallet': 'The wallet that signed is not the one that sent this transfer \u2014 connect the sending ' +
+                       'wallet and tap "Finish activating my plan".',
+  'plan-claim-expired': 'The ownership signature expired \u2014 tap "Finish activating my plan" to sign a fresh one ' +
+                        '(no new transfer needed).',
+  'plan-claim-nonce': 'That signature was already used \u2014 tap "Finish activating my plan" to sign a fresh one.',
+  'plan-claim-window': 'This transfer happened more than 1 hour after the signature \u2014 tap "Finish activating my ' +
+                       'plan" to sign a fresh one.',
+  'plan-claim-message': 'The claim message was not accepted \u2014 reload the page and tap "Finish activating my plan".',
+  'plan-claim-mismatch': 'That signature is for a different plan \u2014 open this plan\u2019s page and tap "Finish ' +
+                         'activating my plan".',
+  'plan-claim-node': 'That signature is for a different site \u2014 reload the page and tap "Finish activating my plan".',
+  'plan-grant-failed': 'Transfer and ownership verified, but the key was not issued yet \u2014 tap "Finish activating ' +
+                       'my plan" again in a minute (it never charges twice).',
   'unknown_endpoint': 'This endpoint is not sold here.'};
 const CLAIM_TRANSIENT = {'tx-not-found': 1, 'insufficient-confirmations': 1, 'rpc-error': 1,
                          'block-not-found': 1, 'network': 1, 'rate_limited': 1};
 function claimEndpoint(){ return location.pathname.replace(/^\/pay/, '') + (location.search || qsFromInputs()); }
-async function claimOnce(ep, tx){
+async function claimOnce(ep, tx, claim){
   try{
+    const payload = { endpoint: ep, tx: tx };
+    if(claim && claim.msg && claim.sig){ payload.msg = claim.msg; payload.sig = claim.sig; }
     const r = await fetch('/api/claim-transfer', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpoint: ep, tx: tx }) });
+      body: JSON.stringify(payload) });
     const j = await r.json().catch(() => ({}));
     return { status: r.status, j: j || {} };
   }catch(e){ return { status: 0, j: { error: 'network' } }; }
 }
-async function claimLoop(tx, say, tries){
+async function claimLoop(tx, say, tries, claim){
   const ep = claimEndpoint();
   const max = tries || 45;
   for(let i = 1; i <= max; i++){
-    const res = await claimOnce(ep, tx);
+    const res = await claimOnce(ep, tx, claim);
     if(res.j && res.j.ok) return res.j;
     const err = String((res.j && res.j.error) || res.status);
     if(!CLAIM_TRANSIENT[err]){
       const refund = res.j && res.j.refund_key ? '\nCredit key: ' + res.j.refund_key : '';
       say('\u26a0 ' + (CLAIM_MSGS[err] || ('Not accepted: ' + err)) + refund + '\nTransaction: ' + tx, 'err');
+      if(claim) planFinishButton();
       return null;
     }
     say((CLAIM_MSGS[err] || 'Waiting for the transfer on Base') +
         ' \u2014 checking again automatically (' + i + '/' + max + ')\u2026');
     await new Promise(function(r){ setTimeout(r, err === 'rate_limited' ? 15000 : 4000); });
+  }
+  if(claim){
+    say('\u26a0 Not confirmed yet after the automatic checks. The transfer is saved on this device \u2014 tap ' +
+        '"Finish activating my plan" in a minute. Transaction: ' + tx, 'err');
+    planFinishButton();
+    return null;
   }
   say('\u26a0 Not confirmed after the automatic checks. Keep this hash/signature and paste it below in a moment: ' + tx, 'err');
   return null;
@@ -33211,8 +33297,95 @@ let XFER = null;
 function showXfer(w, from){
   XFER = { w: w, from: from };
   const b = document.getElementById('btnXfer');
-  if(b && !IS_CREDIT) b.style.display = 'block';
+  if(b && (!IS_CREDIT || PLAN_XFER)) b.style.display = 'block';
 }
+// v48.132.0: plano de crédito por conta inteligente (EIP-7702 ou carteira-contrato). Antes da
+// transferência a carteira assina uma mensagem de posse (personal_sign, não move fundos); o nó só
+// entrega a chave se essa assinatura for da carteira que enviou a transferência.
+function planPath(){
+  try{ return new URL(ENDPOINT_URL, location.href).pathname; }catch(_){ return location.pathname.replace(/^\/pay/, ''); }
+}
+function planClaimMessage(from){
+  const issued = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return ['Losbeto plan purchase', 'plan: ' + planPath(), 'wallet: ' + String(from).toLowerCase(),
+          'node: ' + location.host, 'nonce: ' + hex32().slice(2, 34), 'issued: ' + issued,
+          'Signing proves you own the paying wallet. It moves no funds.'].join('\n');
+}
+function utf8Hex(str){
+  const b = new TextEncoder().encode(str);
+  let h = '0x';
+  for(let i = 0; i < b.length; i++) h += b[i].toString(16).padStart(2, '0');
+  return h;
+}
+async function planOwnershipSign(w, from, step){
+  const msg = planClaimMessage(from);
+  setStatus((step || 'Step 1 of 2') + ' \u2014 sign in your wallet to prove you own ' + shortAddr(from) +
+            '. It is free and moves no funds\u2026');
+  const sig = String(await w.request({ method: 'personal_sign', params: [utf8Hex(msg), from] }));
+  return { msg: msg, sig: sig };
+}
+const PLAN_PENDING_KEY = 'losbeto_plan_pending';
+function planPendingSave(txh){
+  try{ localStorage.setItem(PLAN_PENDING_KEY, JSON.stringify({ plan: planPath(), tx: txh, ts: Date.now() })); }catch(_){}
+}
+function planPendingGet(){
+  try{
+    const j = JSON.parse(localStorage.getItem(PLAN_PENDING_KEY) || 'null');
+    return (j && j.plan === planPath() && /^0x[0-9a-fA-F]{64}$/.test(String(j.tx || '')) &&
+            Date.now() - Number(j.ts || 0) < 86400000) ? j : null;
+  }catch(_){ return null; }
+}
+function planPendingClear(){ try{ localStorage.removeItem(PLAN_PENDING_KEY); }catch(_){} }
+function planFinishButton(){
+  try{
+    if(!(IS_CREDIT && PLAN_XFER)) return;
+    const p = planPendingGet();
+    const bx = document.getElementById('btnXfer');
+    if(!p || !bx || !bx.parentNode) return;
+    let fb = document.getElementById('btnPlanFinish');
+    if(!fb){
+      fb = document.createElement('button');
+      fb.id = 'btnPlanFinish';
+      fb.style.cssText = 'background:#22c55e;color:#04130a';
+      fb.addEventListener('click', function(){ return finishPlanClaim(); });
+      bx.parentNode.insertBefore(fb, bx);
+    }
+    fb.textContent = 'Finish activating my plan (transfer ' + String(p.tx).slice(0, 10) + '\u2026)';
+    fb.style.display = 'block';
+    fb.disabled = false;
+  }catch(_){}
+}
+async function finishPlanClaim(){
+  const p = planPendingGet();
+  const fb = document.getElementById('btnPlanFinish');
+  if(!p){ if(fb) fb.style.display = 'none'; return; }
+  const w = evmProvider();
+  if(!w){ renderWalletPicker(); return; }
+  if(fb) fb.disabled = true;
+  try{
+    const accounts = await w.request({ method: 'eth_requestAccounts' });
+    const from = accounts[0];
+    const claim = await planOwnershipSign(w, from, 'Activation');
+    setStatus('Checking the transfer ' + String(p.tx).slice(0, 12) + '\u2026 on Base\u2026');
+    const j = await claimLoop(p.tx, setStatus, 0, claim);
+    if(j && j.ok && j.data && j.data.api_key){
+      setStatus('Plan activated \u2713 \u2014 transfer and wallet ownership verified on-chain. Your key is below.', 'ok');
+      resultEl.innerHTML = planKeyHtml(j.data.api_key);
+      planPendingClear();
+      if(fb) fb.style.display = 'none';
+      return;
+    }
+  }catch(e){
+    setStatus(xferErrMsg(e), 'err');
+  }
+  if(fb) fb.disabled = false;
+}
+(function(){
+  if(!(IS_CREDIT && PLAN_XFER)) return;
+  const bx = document.getElementById('btnXfer');
+  if(bx) bx.textContent = 'Buy this plan with a USDC transfer + a free ownership signature \u2014 for smart accounts';
+  planFinishButton();
+})();
 async function payByTransfer(w, from, pre){
   const b = document.getElementById('btnXfer');
   if(b) b.disabled = true;
@@ -33242,18 +33415,37 @@ async function payByTransfer(w, from, pre){
       if(b) b.disabled = false;
       return;
     }
+    let claim = null;
+    if(IS_CREDIT){
+      if(!PLAN_XFER){
+        setStatus('Credit plans need the signed checkout above \u2014 nothing was sent.', 'err');
+        btn.disabled = false;
+        if(b) b.disabled = false;
+        return;
+      }
+      claim = await planOwnershipSign(w, from);
+    }
     const need = (Number(BigInt(ACCEPT.amount)) / 1e6).toFixed(4);
-    setStatus('Confirm in your wallet: send ' + need + ' USDC on Base to ' + shortAddr(ACCEPT.payTo) +
-              ' \u2014 a plain transfer, no signature (network fee in ETH, usually under $0.01)\u2026');
+    setStatus((claim ? 'Step 2 of 2 \u2014 confirm' : 'Confirm') + ' in your wallet: send ' + need + ' USDC on Base to ' +
+              shortAddr(ACCEPT.payTo) + (claim ? ' \u2014 a plain transfer' : ' \u2014 a plain transfer, no signature') +
+              ' (network fee in ETH, usually under $0.01)\u2026');
     const txh = String(await w.request({ method: 'eth_sendTransaction', params: [{
       from: from, to: ACCEPT.asset, data: transferCalldata(), value: '0x0' }] }));
+    if(claim) planPendingSave(txh);
     const ti = document.getElementById('txHashIn');
     if(ti) ti.value = txh;   // fica visivel e recuperavel no cartao manual
-    setStatus('Transfer sent (' + txh.slice(0, 12) + '\u2026) \u2014 waiting for Base confirmations, then delivering your data\u2026');
-    const j = await claimLoop(txh, setStatus);
+    setStatus('Transfer sent (' + txh.slice(0, 12) + '\u2026) \u2014 waiting for Base confirmations, then ' +
+              (claim ? 'issuing your key' : 'delivering your data') + '\u2026');
+    const j = await claimLoop(txh, setStatus, 0, claim);
     if(j && j.ok){
-      setStatus('Paid \u2713 \u2014 USDC transfer verified on-chain.', 'ok');
-      showResult(j.data);
+      if(claim && j.data && j.data.api_key){
+        setStatus('Paid \u2713 \u2014 USDC transfer and wallet ownership verified on-chain. Your key is below.', 'ok');
+        resultEl.innerHTML = planKeyHtml(j.data.api_key);
+        planPendingClear();
+      } else {
+        setStatus('Paid \u2713 \u2014 USDC transfer verified on-chain.', 'ok');
+        showResult(j.data);
+      }
       btn.textContent = 'Pay again';
       markClaimed(txh);
     }
@@ -33304,7 +33496,13 @@ async function payAndFetch(retried){
       preBeacon('no_usdc', pre, from);
       setStatus('Payment stopped before the wallet opened (no signature requested): insufficient USDC on Base in ' +
                 shortAddr(from) + '. ' +
-                (IS_CREDIT
+                (IS_CREDIT && PLAN_XFER
+                  ? 'Top up USDC on Base in this account (or switch to the account that holds it), then tap Pay again.' +
+                    (pre.contract ? ' This account is also a smart account' + (pre.delegated ? ' (EIP-7702 delegation)' : '') +
+                                    ': after the top-up it buys the plan with a plain USDC transfer plus a free ownership ' +
+                                    'signature, which also needs a few cents of ETH on Base for the fee.' +
+                                    (pre.delegated ? undelegateHint() : '') : '')
+                  : IS_CREDIT
                   ? 'Top up or switch to the regular EOA that holds your USDC, then tap Pay again. Plain USDC transfers cannot buy credit plans.' +
                     (pre.contract ? ' This account is also a smart account' + (pre.delegated ? ' (EIP-7702 delegation)' : '') +
                                     ': even after a top-up it cannot sign a credit plan.' + (pre.delegated ? undelegateHint() : '') : '')
@@ -33312,13 +33510,26 @@ async function payAndFetch(retried){
       btn.disabled = false;
       return;
     }
+    if (pre && pre.contract && IS_CREDIT && PLAN_XFER && !pre.noGas){
+      // v48.132.0: conta inteligente compra o plano por transferência comum + assinatura de posse
+      showXfer(w, from);
+      return await payByTransfer(w, from, pre);
+    }
     if (pre && pre.contract && IS_CREDIT){
       preBeacon('credit_7702', pre, from);
-      setStatus('Payment stopped before the wallet opened (no signature requested): credit plans require an ' +
-                'EIP-3009 x402 authorization from a regular EOA. ' +
-                'Switch to a regular MetaMask/Rabby account with USDC on Base and tap Pay again. ' +
-                'No signature was requested, no payment was sent, and plain USDC transfers cannot buy credit plans.' +
-                (pre.delegated ? undelegateHint() : ''), 'err');
+      setStatus(PLAN_XFER
+        ? ('Payment stopped before the wallet opened (nothing was signed or sent): this is a smart account' +
+           (pre.delegated ? ' (EIP-7702 delegation)' : '') + ', so the plan is bought with a plain USDC transfer plus a ' +
+           'free ownership signature, and the transfer needs about ' + (pre.needWei ? fmtEth(pre.needWei) : 'a little') +
+           ' ETH on Base for the network fee (this account has ' +
+           ((pre.ethWei !== null && pre.ethWei !== undefined) ? fmtEth(pre.ethWei) : '?') + '). Add a few cents of ' +
+           'ETH on Base and tap Pay again, or pay from a regular account (EOA), which signs and needs no ETH.' +
+           (pre.delegated ? undelegateHint() : ''))
+        : ('Payment stopped before the wallet opened (no signature requested): credit plans require an ' +
+           'EIP-3009 x402 authorization from a regular EOA. ' +
+           'Switch to a regular MetaMask/Rabby account with USDC on Base and tap Pay again. ' +
+           'No signature was requested, no payment was sent, and plain USDC transfers cannot buy credit plans.' +
+           (pre.delegated ? undelegateHint() : '')), 'err');
       btn.disabled = false;
       return;
     }
@@ -33352,22 +33563,21 @@ async function payAndFetch(retried){
       const reason = String(body.reason||body.error||resp.status);
       let msg = 'Payment not accepted: ' + reason +
                 '\nNo funds moved if this failed before settlement \u2014 you can retry.';
-      if(!IS_CREDIT && /invalid_exact_evm(?:_[a-z]+)*_signature/i.test(reason)){
+      if((!IS_CREDIT || PLAN_XFER) && /invalid_exact_evm(?:_[a-z]+)*_signature/i.test(reason)){
         // v48.97.0: a assinatura foi recusada -> o mesmo pagamento como transferencia comum
         showXfer(w, from);
-        msg += '\nThe facilitator rejected this wallet signature \u2014 tap the orange button above to pay ' +
-               'the same price with a plain USDC transfer (one wallet approval, no signature; delivered after 2 Base confirmations).';
+        msg += IS_CREDIT
+          ? '\nThe facilitator rejected this wallet signature \u2014 tap the orange button above to buy the plan ' +
+            'with a plain USDC transfer plus a free ownership signature (key delivered after 2 Base confirmations).'
+          : '\nThe facilitator rejected this wallet signature \u2014 tap the orange button above to pay ' +
+            'the same price with a plain USDC transfer (one wallet approval, no signature; delivered after 2 Base confirmations).';
       }
       setStatus(msg,'err');
       if(/invalid_exact_evm(?:_[a-z]+)*_signature/i.test(reason)) ptShow('ptBox', ptEvm('sig_rejected', PRE_LAST, from));
       btn.disabled=false; return; }
     setStatus('Paid \u2713 \u2014 settled on Base.','ok');
     if(IS_CREDIT && body.api_key){
-      resultEl.innerHTML='<pre>X-API-Key: '+body.api_key+
-        '<span class="copy" onclick="navigator.clipboard.writeText(\''+body.api_key+'\')">copy</span>\n\n'+
-        '# use it on any endpoint:\ncurl -H "X-API-Key: '+body.api_key+'" '+ENDPOINT_URL.replace('/buy-credits','/<endpoint>')+
-        '\n\n# or in Claude Code / Cursor:\nclaude mcp add --transport http losbeto '+
-        ENDPOINT_URL.replace('/buy-credits','/mcp')+' --header "X-API-Key: '+body.api_key+'"</pre>';
+      resultEl.innerHTML = planKeyHtml(body.api_key);
     } else {
       showResult(body);
     }
@@ -33555,9 +33765,15 @@ def _pay_bridge_handler(raw_endpoint):
                     '<div class="card" style="border-color:#f59e0b">'
                     '<p style="margin:0;font-size:14px;color:#fbbf24">'
                     '<b>⚠ Facilitator rails are temporarily down</b> (CDP + PayAI '
-                    'both rejecting settlements at the moment). Credit plans require '
-                    'the signed x402 flow; do not send a plain transfer because it '
-                    'cannot claim a plan. Wait for the facilitators to recover and retry.</p></div>')
+                    'both rejecting settlements at the moment). '
+                    + ('The signed x402 flow needs them, so wait for them to recover and retry; '
+                       'smart accounts can still buy this plan with the wallet transfer plus a free '
+                       'ownership signature, which does not use the facilitators. Never paste a '
+                       'transfer hash without that signature: it cannot claim a plan.'
+                       if globals().get("_V4132_PLAN_XFER_ON") else
+                       'Credit plans require the signed x402 flow; do not send a plain transfer because it '
+                       'cannot claim a plan. Wait for the facilitators to recover and retry.')
+                    + '</p></div>')
             else:
                 rails_banner = (
                     '<div class="card" style="border-color:#f59e0b">'
@@ -33570,6 +33786,12 @@ def _pay_bridge_handler(raw_endpoint):
     except Exception:
         rails_banner = ""
     smart_account_help = (
+        ('Credit plans are paid with the signed x402 authorization from a regular EOA. '
+         'Smart-account wallets (contract or EIP-7702) buy them with a plain USDC transfer plus a free '
+         'ownership signature (it moves no funds); the transfer needs a few cents of ETH on Base for the '
+         'network fee. An EIP-7702 account can instead remove the delegation (Phantom: Settings → '
+         'Security & Privacy → Remove account delegation) and pay by signature, with no ETH.')
+        if ep in CREDIT_PLANS and globals().get("_V4132_PLAN_XFER_ON") else
         'Credit plans require the signed x402 authorization from a regular EOA. '
         'Smart-account wallets (contract or EIP-7702) must switch to a regular EOA; '
         'plain USDC transfers cannot buy credit plans. An EIP-7702 account becomes a regular EOA '
@@ -33596,6 +33818,7 @@ def _pay_bridge_handler(raw_endpoint):
             .replace("__SOL_ACCEPT_JSON__", json.dumps(sol_accept) if sol_accept else "null")
             .replace("__PAY_VERSION__", VERSION)
             .replace("__IS_CREDIT__", "true" if ep in CREDIT_PLANS else "false")
+            .replace("__PLAN_XFER__", "true" if globals().get("_V4132_PLAN_XFER_ON") else "false")
             .replace("__SMART_ACCOUNT_HELP__", smart_account_help)
             .replace("__ALSO_HTML__", _pay_also_html(ep)))
     try:
@@ -35574,7 +35797,8 @@ def _ops_llm_planner():
         return
     actions = _ops_parse_actions(txt)
     if not actions:
-        log.info("🤖 ops-planner: nenhuma ação válida no retorno do LLM")
+        log.info("🤖 ops-planner: " + (_v4132_planner_empty(txt) if "_v4132_planner_empty" in globals()
+                                       else "nenhuma ação válida no retorno do LLM"))
         return
     applied, proposed, notes = 0, 0, []
     for a in actions[:OPS_MAX_ACTIONS]:
@@ -41238,7 +41462,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.131.0-ONEVIEW"
+VERSION = "48.132.0-PLANPATH"
 
 
 import ipaddress as _ipaddr_w
@@ -49064,6 +49288,778 @@ if app.view_functions.get("live_api") is not None:
     app.view_functions["live_api"] = _v4131_live_api
 
 
+# /br-cep e /br-cnpj: o produto é conferido antes de liquidar. A BrasilAPI responde 404 tanto para CEP
+# inexistente quanto quando todos os provedores dela falham (cep-promise service_error, em
+# pages/api/cep/v2); por isso um 404 dela é confirmado no ViaCEP, que diz se o CEP existe ou entrega o
+# endereço, e o OpenCEP fica de reserva. Quando a chamada traz pagamento, CEP/CNPJ inexistente,
+# malformado ou fonte fora voltam sem cobrança, e o que foi conferido é exatamente o que se entrega
+# depois da liquidação.
+import copy as _v4132_copy
+
+_V4132_CEP_TTL = {"ok": 30 * 86400, "nf": 6 * 3600, "down": 60}
+_V4132_CEP_CACHE: Dict[str, tuple] = {}
+_V4132_CEP_MAX = 4096
+
+
+def _v4132_get_json(url, timeout):
+    """(status, json ou None, erro curto). Status 0 = sem resposta."""
+    try:
+        r = requests.get(url, timeout=timeout,
+                         headers={"User-Agent": f"Losbeto/{VERSION} (+https://api.losbeto.xyz)",
+                                  "Accept": "application/json"})
+    except Exception as e:
+        return 0, None, type(e).__name__
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+    return int(r.status_code or 0), data, ""
+
+
+def _v4132_txt(v):
+    s = str(v or "").strip()
+    return s or None
+
+
+def _v4132_viacep_like(d, source):
+    if not isinstance(d, dict) or not d.get("localidade") or not d.get("uf"):
+        return None
+    return {"street": _v4132_txt(d.get("logradouro")), "neighborhood": _v4132_txt(d.get("bairro")),
+            "city": _v4132_txt(d.get("localidade")), "state": _v4132_txt(d.get("uf")),
+            "latitude": None, "longitude": None, "source": source}
+
+
+def _v4132_cep_fetch(digits):
+    """(tipo, dados, motivo) com tipo ok | nf | down."""
+    why = []
+    sc, d, err = _v4132_get_json(f"https://brasilapi.com.br/api/cep/v2/{digits}", 6)
+    if sc == 200 and isinstance(d, dict) and (d.get("city") or d.get("state")):
+        loc = d.get("location") if isinstance(d.get("location"), dict) else {}
+        co = loc.get("coordinates") if isinstance(loc.get("coordinates"), dict) else {}
+        return "ok", {"street": _v4132_txt(d.get("street")),
+                      "neighborhood": _v4132_txt(d.get("neighborhood")),
+                      "city": _v4132_txt(d.get("city")), "state": _v4132_txt(d.get("state")),
+                      "latitude": co.get("latitude") or None, "longitude": co.get("longitude") or None,
+                      "source": "BrasilAPI CEP v2"}, ""
+    why.append("brasilapi:" + (f"HTTP {sc}" if sc else err))
+    sc, d, err = _v4132_get_json(f"https://viacep.com.br/ws/{digits}/json/", 5)
+    if sc == 200 and isinstance(d, dict):
+        e = d.get("erro")
+        if e is True or str(e).strip().lower() in ("true", "1"):
+            return "nf", None, "viacep: CEP inexistente"
+        row = _v4132_viacep_like(d, "ViaCEP (BrasilAPI did not answer)")
+        if row:
+            return "ok", row, ""
+    why.append("viacep:" + (f"HTTP {sc}" if sc else err))
+    sc, d, err = _v4132_get_json(f"https://opencep.com/v1/{digits}", 5)
+    row = _v4132_viacep_like(d, "OpenCEP (BrasilAPI and ViaCEP did not answer)") if sc == 200 else None
+    if row:
+        return "ok", row, ""
+    why.append("opencep:" + (f"HTTP {sc}" if sc else err))
+    return "down", None, "; ".join(why)[:200]
+
+
+def _v4132_cep_lookup(digits):
+    now = time.time()
+    hit = _V4132_CEP_CACHE.get(digits)
+    if hit and now - hit[0] < _V4132_CEP_TTL.get(hit[1], 60):
+        return hit[1], hit[2], hit[3]
+    try:
+        rec = LEDGER.cache_get("cep:v1:" + digits, _V4132_CEP_TTL["ok"])
+        if isinstance(rec, dict) and rec.get("city"):
+            _V4132_CEP_CACHE[digits] = (now, "ok", rec, "")
+            return "ok", rec, ""
+    except Exception:
+        pass
+    kind, data, why = _v4132_cep_fetch(digits)
+    if len(_V4132_CEP_CACHE) > _V4132_CEP_MAX:
+        _V4132_CEP_CACHE.clear()
+    _V4132_CEP_CACHE[digits] = (now, kind, data, why)
+    if kind == "ok":
+        try:
+            LEDGER.cache_set("cep:v1:" + digits, data)
+        except Exception:
+            pass
+    return kind, data, why
+
+
+def _v4132_h_br_cep():
+    v = (request.args.get("cep") or "").strip()
+    ts_now = int(time.time())
+    digits = re.sub(r"\D", "", v)
+    if len(digits) != 8:
+        return ({"status": "bad_request", "charged": False,
+                 "error": "cep=<8 digits> is required", "ts": ts_now, "version": VERSION}, 400)
+    kind, d, why = _v4132_cep_lookup(digits)
+    if kind == "nf":
+        return ({"status": "not_found", "charged": False, "error": "CEP not found", "cep": digits,
+                 "detail": "ViaCEP, the public mirror of the national postal base, confirms this CEP does not exist.",
+                 "ts": ts_now, "version": VERSION}, 404)
+    if kind != "ok" or not isinstance(d, dict):
+        return ({"status": "unavailable", "charged": False,
+                 "error": "CEP sources unavailable (BrasilAPI, ViaCEP, OpenCEP)",
+                 "upstreams_failed": why, "retry_after_seconds": 120,
+                 "ts": ts_now, "version": VERSION}, 503)
+    return {"cep": digits, "street": d.get("street"), "neighborhood": d.get("neighborhood"),
+            "city": d.get("city"), "state": d.get("state"),
+            "latitude": d.get("latitude"), "longitude": d.get("longitude"),
+            "source": d.get("source") or "BrasilAPI CEP v2", "cache_ttl_days": 30,
+            "ts": ts_now, "version": VERSION}
+
+
+_V4132_PRE_PATHS = ("/br-cep", "/br-cnpj")
+
+
+def _v4132_qsig():
+    try:
+        return request.path + "?" + "&".join(
+            f"{k}={v}" for k, v in sorted(request.args.items(multi=True)))
+    except Exception:
+        return ""
+
+
+def _v4132_presettled(path, fn):
+    """Depois de liquidar, entrega exatamente o produto conferido antes da liquidação (mesma
+    requisição, mesmos parâmetros, uma vez só); fora disso chama o handler normal."""
+    def _h():
+        try:
+            from flask import g as _g
+            st = getattr(_g, "_v4132_pre", None)
+            if (isinstance(st, dict) and st.get("path") == path and st.get("q") == _v4132_qsig()
+                    and "res" in st):
+                _g._v4132_pre = None
+                return _v4132_copy.deepcopy(st["res"])
+        except Exception:
+            pass
+        return fn()
+    _h.__name__ = getattr(fn, "__name__", "handler")
+    _h.__doc__ = getattr(fn, "__doc__", None)
+    return _h
+
+
+_v4104_rebind("/br-cep", _v4132_presettled("/br-cep", _v4132_h_br_cep))
+_v4104_rebind("/br-cnpj", _v4132_presettled("/br-cnpj", _h_br_cnpj))
+
+
+def _v4132_split(res):
+    if isinstance(res, tuple) and res and isinstance(res[0], dict):
+        code = res[1] if len(res) > 1 and isinstance(res[1], int) else 200
+        return res[0], code
+    if isinstance(res, dict):
+        return res, 200
+    return None, 0
+
+
+_V4132_PRE_LOG_AT: Dict[str, float] = {}
+
+
+def _v4132_pre_log(path, code, body):
+    key = f"{path}:{code}"
+    now = time.time()
+    if now - _V4132_PRE_LOG_AT.get(key, 0.0) < 600:
+        return
+    _V4132_PRE_LOG_AT[key] = now
+    why = str((body or {}).get("upstreams_failed") or (body or {}).get("error") or "?")[:160]
+    (log.warning if code >= 500 else log.info)(
+        f"⛔ pré-liquidação: {path} recusado sem cobrança (HTTP {code}) — {why}")
+
+
+def _v4132_pre_run(path):
+    """Monta o produto antes da liquidação (uma vez por requisição) e guarda para a entrega."""
+    from flask import g as _g
+    q = _v4132_qsig()
+    st = getattr(_g, "_v4132_pre", None)
+    if isinstance(st, dict) and st.get("path") == path and st.get("q") == q and "res" in st:
+        return st["res"]
+    fn = ENDPOINT_HANDLERS.get(path)
+    try:
+        res = fn() if callable(fn) else None
+    except Exception as e:
+        log.warning(f"pré-liquidação {path}: {type(e).__name__}: {str(e)[:120]}")
+        res = _unavailable_body("The data source did not answer while this call was being prepared.", 120)
+    _g._v4132_pre = {"path": path, "q": q, "res": res}
+    return res
+
+
+_V4132_PPC_PREV = _preflight_param_check
+
+
+def _v4132_pay_header_garbage() -> bool:
+    """Cabeçalho de pagamento presente mas que nem decodifica como x402: não vale uma consulta à
+    fonte; a verificação de pagamento responde 402."""
+    try:
+        h = request.headers
+        raw = (h.get("X-PAYMENT") or h.get("X-Payment") or h.get("PAYMENT-SIGNATURE")
+               or h.get("Payment-Signature") or "").strip()
+    except Exception:
+        return False
+    return bool(raw) and _v4132_pay_version() < 1
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    bad = _V4132_PPC_PREV(path, check_required)
+    if bad is not None or not check_required or path not in _V4132_PRE_PATHS:
+        return bad
+    try:
+        if request.method == "HEAD" or _v4132_pay_header_garbage():
+            return None
+        body, code = _v4132_split(_v4132_pre_run(path))
+    except Exception as e:
+        log.debug(f"pré-liquidação {path}: {e}")
+        return None
+    if isinstance(body, dict) and code in (400, 404):
+        out = dict(body)
+        out.update(charged=False, settlement_attempted=False,
+                   note=("No payment was captured: this was checked before settlement. "
+                         + ("Use an existing value and retry." if code == 404
+                            else "Fix the parameter and retry.")))
+        _v4132_pre_log(path, code, body)
+        return out, code
+    return None
+
+
+_V4132_PFU_PREV = _preflight_unavailable
+
+
+def _preflight_unavailable(path: str):  # noqa: F811
+    g0 = _V4132_PFU_PREV(path)
+    if g0 is not None or path not in _V4132_PRE_PATHS:
+        return g0
+    try:
+        from flask import g as _g
+        st = getattr(_g, "_v4132_pre", None)
+        if not (isinstance(st, dict) and st.get("path") == path and st.get("q") == _v4132_qsig()):
+            return None
+        body, code = _v4132_split(st.get("res"))
+    except Exception:
+        return None
+    if not isinstance(body, dict) or code < 500:
+        return None
+    out = dict(body)
+    try:
+        out["retry_after_seconds"] = max(30, int(out.get("retry_after_seconds") or 120))
+    except Exception:
+        out["retry_after_seconds"] = 120
+    out.update(status="unavailable", charged=False, settlement_attempted=False,
+               note=("The source did not answer while this call was being prepared, so nothing was "
+                     "settled or captured. Retry the same request later."))
+    _v4132_pre_log(path, code, body)
+    return out, 503
+
+
+# Plano de crédito por conta inteligente (EIP-7702 ou carteira-contrato): o facilitador recusa a
+# assinatura EIP-3009 de conta com código, e uma transferência comum sozinha não prova quem pode levar
+# a chave (qualquer um vê a TX na rede). A página pede uma assinatura de posse (personal_sign, não move
+# fundos) e a reivindicação só vale se ela for da carteira que enviou a transferência (ecrecover;
+# carteira-contrato via ERC-1271), com valor exato, 2 confirmações e nonce de uso único.
+_V4132_PLAN_XFER_ON = os.environ.get("PLAN_TRANSFER_CLAIM", "1") != "0"
+try:
+    _V4132_PLAN_CLAIM_MAX_AGE = max(900, int(os.environ.get("PLAN_CLAIM_MAX_AGE", "86400") or 86400))
+except Exception:
+    _V4132_PLAN_CLAIM_MAX_AGE = 86400
+_V4132_PLAN_MSG_HEAD = "Losbeto plan purchase"
+_V4132_PLAN_MSG_TAIL = "Signing proves you own the paying wallet. It moves no funds."
+_V4132_PLAN_FIELDS = ("plan", "wallet", "node", "nonce", "issued")
+_V4132_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+_V4132_ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_V4132_6492_SUFFIX = bytes.fromhex("6492" * 16)
+
+_SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+_SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+
+
+def _v4132_jdouble(P):
+    X, Y, Z = P
+    if not Y:
+        return (0, 0, 0)
+    p = _SECP_P
+    S = (4 * X * Y * Y) % p
+    M = (3 * X * X) % p
+    X2 = (M * M - 2 * S) % p
+    Y2 = (M * (S - X2) - 8 * Y * Y * Y * Y) % p
+    return (X2, Y2, (2 * Y * Z) % p)
+
+
+def _v4132_jadd(P, Q):
+    if not P[2]:
+        return Q
+    if not Q[2]:
+        return P
+    p = _SECP_P
+    X1, Y1, Z1 = P
+    X2, Y2, Z2 = Q
+    Z1s, Z2s = (Z1 * Z1) % p, (Z2 * Z2) % p
+    U1, U2 = (X1 * Z2s) % p, (X2 * Z1s) % p
+    S1, S2 = (Y1 * Z2s * Z2) % p, (Y2 * Z1s * Z1) % p
+    if U1 == U2:
+        return _v4132_jdouble(P) if S1 == S2 else (0, 0, 0)
+    H, R = (U2 - U1) % p, (S2 - S1) % p
+    H2 = (H * H) % p
+    H3 = (H * H2) % p
+    U1H2 = (U1 * H2) % p
+    X3 = (R * R - H3 - 2 * U1H2) % p
+    return (X3, (R * (U1H2 - X3) - S1 * H3) % p, (H * Z1 * Z2) % p)
+
+
+def _v4132_jmul(P, k):
+    R = (0, 0, 0)
+    for bit in bin(k % _SECP_N)[2:]:
+        R = _v4132_jdouble(R)
+        if bit == "1":
+            R = _v4132_jadd(R, P)
+    return R
+
+
+def _v4132_ecrecover(digest: bytes, sig: bytes):
+    """Endereço (0x + 40 hex minúsculos) que assinou o digest de 32 bytes; None se inválido."""
+    try:
+        if len(digest) != 32 or len(sig) != 65:
+            return None
+        r = int.from_bytes(sig[:32], "big")
+        s = int.from_bytes(sig[32:64], "big")
+        v = sig[64] - 27 if sig[64] >= 27 else sig[64]
+        if v not in (0, 1) or not (0 < r < _SECP_N) or not (0 < s < _SECP_N):
+            return None
+        p = _SECP_P
+        y2 = (pow(r, 3, p) + 7) % p
+        y = pow(y2, (p + 1) // 4, p)
+        if (y * y) % p != y2:
+            return None
+        if (y & 1) != v:
+            y = p - y
+        e = int.from_bytes(digest, "big") % _SECP_N
+        rinv = pow(r, _SECP_N - 2, _SECP_N)
+        Q = _v4132_jmul(_v4132_jadd(_v4132_jmul((r, y, 1), s),
+                                    _v4132_jmul((_SECP_GX, _SECP_GY, 1), (_SECP_N - e) % _SECP_N)), rinv)
+        if not Q[2]:
+            return None
+        zi = pow(Q[2], p - 2, p)
+        x, y = (Q[0] * zi * zi) % p, (Q[1] * zi * zi * zi) % p
+        return "0x" + _keccak256(x.to_bytes(32, "big") + y.to_bytes(32, "big"))[-20:].hex()
+    except Exception:
+        return None
+
+
+def _v4132_eip191(msg: str) -> bytes:
+    b = msg.encode("utf-8")
+    return _keccak256(b"\x19Ethereum Signed Message:\n" + str(len(b)).encode() + b)
+
+
+def _v4132_unwrap_6492(blob: bytes):
+    try:
+        off = int.from_bytes(blob[64:96], "big")
+        ln = int.from_bytes(blob[off:off + 32], "big")
+        inner = blob[off + 32:off + 32 + ln]
+        return inner if ln and len(inner) == ln else None
+    except Exception:
+        return None
+
+
+def _v4132_erc1271(wallet: str, digest: bytes, sig: bytes):
+    """True/False pela carteira-contrato (ERC-1271, envelope ERC-6492 aceito); None = RPC sem resposta."""
+    if sig.endswith(_V4132_6492_SUFFIX):
+        sig = _v4132_unwrap_6492(sig[:-32])
+        if not sig:
+            return False
+    try:
+        code = _evm_rpc_call(BASE_CAIP2, "eth_getCode", [wallet, "latest"])
+    except Exception:
+        return None
+    if not isinstance(code, str) or len(code) <= 2:
+        return False
+    pad = (-len(sig)) % 32
+    data = ("0x1626ba7e" + digest.hex() + (64).to_bytes(32, "big").hex()
+            + len(sig).to_bytes(32, "big").hex() + (sig + b"\x00" * pad).hex())
+    try:
+        out = _evm_rpc_call(BASE_CAIP2, "eth_call", [{"to": wallet, "data": data}, "latest"])
+    except Exception as e:
+        # revert = a carteira recusou a assinatura; falha de transporte = tentar de novo
+        return False if "revert" in str(e).lower() else None
+    return isinstance(out, str) and out.lower().startswith("0x1626ba7e")
+
+
+def _v4132_sig_owner(wallet: str, msg: str, sig: bytes):
+    """'eip191' (EOA, inclusive conta EIP-7702) | 'erc1271' (carteira-contrato) | '' (não prova) |
+    None (a rede não respondeu à consulta ERC-1271: tentar de novo)."""
+    digest = _v4132_eip191(msg)
+    if len(sig) == 65 and _v4132_ecrecover(digest, sig) == wallet:
+        return "eip191"
+    ok = _v4132_erc1271(wallet, digest, sig)
+    if ok is None:
+        return None
+    return "erc1271" if ok else ""
+
+
+def _v4132_plan_hosts() -> set:
+    hosts = set()
+    try:
+        hosts.add(urllib.parse.urlsplit(_public_base()).netloc.lower())
+    except Exception:
+        pass
+    try:
+        hosts.add(str(request.host or "").lower())
+    except Exception:
+        pass
+    hosts.discard("")
+    return hosts
+
+
+def _v4132_plan_msg_parse(msg):
+    if not isinstance(msg, str) or len(msg) > 600:
+        return None
+    lines = msg.split("\n")
+    if (len(lines) != len(_V4132_PLAN_FIELDS) + 2 or lines[0] != _V4132_PLAN_MSG_HEAD
+            or lines[-1] != _V4132_PLAN_MSG_TAIL):
+        return None
+    out = {}
+    for line, key in zip(lines[1:-1], _V4132_PLAN_FIELDS):
+        if not line.startswith(key + ": "):
+            return None
+        out[key] = line[len(key) + 2:]
+    if (not re.fullmatch(r"0x[0-9a-f]{40}", out["wallet"])
+            or not _V4132_NONCE_RE.fullmatch(out["nonce"])
+            or not _V4132_ISO_RE.fullmatch(out["issued"])):
+        return None
+    try:
+        out["issued_ts"] = datetime.strptime(out["issued"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return None
+    return out
+
+
+def _v4132_plan_grant(path, txh, payer, usd, how, idempotent):
+    from flask import g as _g
+    _g.losbeto_payer = payer
+    _g.losbeto_payment = {"payer": payer, "tx": txh, "via": "transfer-claim", "payment_verified": True,
+                          "amount_usd": usd, "required_usd": usd}
+    try:
+        res = _credits_purchase_handler(path)()
+    except Exception as e:
+        log.error(f"plano {path} por transferência: chave não emitida ({type(e).__name__}: {e})")
+        res = None
+    body = res[0] if isinstance(res, tuple) and res else res
+    if not isinstance(body, dict) or not body.get("api_key"):
+        return 503, {"ok": False, "error": "plan-grant-failed", "charged": True, "tx": txh,
+                     "note": ("The transfer and the ownership signature were verified, but the key could "
+                              "not be issued right now. Retry the same claim: it is idempotent by "
+                              "transaction and never charges twice.")}
+    if not idempotent:
+        try:
+            LEDGER.log_request(path, True, 0, (request.headers.get("X-Forwarded-For")
+                                               or request.remote_addr or "").split(",")[0].strip(),
+                               kind="paid", ua=request.headers.get("User-Agent", ""),
+                               params=f"via=transfer-claim&proof={how}")
+        except Exception:
+            pass
+    return 200, {"ok": True, "endpoint": path, "payer": payer, "tx": txh, "usd": usd, "proof": how,
+                 "idempotent_replay": bool(idempotent), "data": body}
+
+
+def _v4132_plan_claim(path, txh, msg, sig_hex):
+    """(status HTTP, corpo). Plano pago por transferência comum de USDC na Base + assinatura de posse."""
+    if not _V4132_PLAN_XFER_ON or not BASE_PAYTO_EVM:
+        return 400, {"ok": False, "error": "credit_plan",
+                     "hint": "credit plans need the signed x402 flow on this node"}
+    f = _v4132_plan_msg_parse(msg)
+    if not f:
+        return 400, {"ok": False, "error": "plan-claim-message"}
+    if f["plan"] != path:
+        return 400, {"ok": False, "error": "plan-claim-mismatch"}
+    if f["node"].lower() not in _v4132_plan_hosts():
+        return 400, {"ok": False, "error": "plan-claim-node"}
+    now = time.time()
+    if f["issued_ts"] > now + 300 or now - f["issued_ts"] > _V4132_PLAN_CLAIM_MAX_AGE:
+        return 400, {"ok": False, "error": "plan-claim-expired"}
+    s = str(sig_hex or "").strip()
+    s = s[2:] if s[:2].lower() == "0x" else s
+    try:
+        sig = bytes.fromhex(s)
+    except ValueError:
+        sig = b""
+    if not (65 <= len(sig) <= 4096):
+        return 400, {"ok": False, "error": "plan-claim-signature"}
+    wallet = f["wallet"]
+    prior = LEDGER.revenue_by_tx(txh)
+    if prior:
+        if (prior.get("endpoint") == path and str(prior.get("payer") or "").lower() == wallet):
+            # mesma transferência já ativada: a página repetindo a MESMA assinatura, ou o dono
+            # provando posse de novo com assinatura nova (nonce inédito) para recuperar a chave
+            how = _v4132_sig_owner(wallet, msg, sig)
+            if how is None:
+                return 402, {"ok": False, "error": "rpc-error"}
+            if not how:
+                return 400, {"ok": False, "error": "plan-claim-signature"}
+            try:
+                orig = (LEDGER.cache_get("plansig:tx:" + txh, 400 * 86400) or {}).get("nonce")
+            except Exception:
+                orig = None
+            if orig != f["nonce"] and not LEDGER.replay_claim("plansig:" + f["nonce"]):
+                return 400, {"ok": False, "error": "plan-claim-nonce"}
+            return _v4132_plan_grant(path, txh, wallet, float(prior.get("amount") or 0), how, True)
+        return 400, {"ok": False, "error": "replay"}
+    req = {"scheme": "exact", "network": BASE_CAIP2, "asset": _BASE_USDC,
+           "amount": str(int(round(get_dynamic_price(path) * 1_000_000))), "payTo": BASE_PAYTO_EVM}
+    if _requirement_amount_atomic(req) <= 0:
+        return 400, {"ok": False, "error": "free-endpoint"}
+    ok, reason, proof = _evm_receipt_verify(txh, req, min_confirmations=2,
+                                            max_age=_V4132_PLAN_CLAIM_MAX_AGE)
+    if not ok:
+        out = {"ok": False, "error": reason}
+        out.update(proof or {})
+        return (402 if _settlement_transient(reason) else 400), out
+    payer = str(proof.get("payer") or "").lower()
+    if payer != wallet:
+        return 400, {"ok": False, "error": "plan-claim-wallet",
+                     "detail": "the signed wallet is not the sender of this transfer"}
+    bt = int(proof.get("block_time") or 0)
+    if bt and bt > f["issued_ts"] + 3600:
+        return 400, {"ok": False, "error": "plan-claim-window",
+                     "detail": "the transfer happened more than 1 hour after the signature"}
+    how = _v4132_sig_owner(wallet, msg, sig)
+    if how is None:
+        return 402, {"ok": False, "error": "rpc-error"}
+    if not how:
+        return 400, {"ok": False, "error": "plan-claim-signature"}
+    if not LEDGER.replay_claim("plansig:" + f["nonce"]):
+        return 400, {"ok": False, "error": "plan-claim-nonce"}
+    if not LEDGER.replay_claim("tx:base:" + txh):
+        return 400, {"ok": False, "error": "replay"}
+    usd = round(float(proof.get("received_usd") or 0), 6)
+    if not LEDGER.add_revenue(path, usd, txh, payer, source="direct", chain="base"):
+        return 400, {"ok": False, "error": "replay"}
+    try:
+        LEDGER.cache_set("plansig:tx:" + txh, {"nonce": f["nonce"]})
+    except Exception:
+        pass
+    log.info(f"💳 plano {path} pago por transferência na Base + assinatura de posse ({how}) — "
+             f"{payer[:6]}…{payer[-4:]} · ${usd:.4f} · tx {txh[:18]}…")
+    return _v4132_plan_grant(path, txh, payer, usd, how, False)
+
+
+_V4132_CLAIM_PREV = app.view_functions.get("api_claim_transfer")
+
+
+def _v4132_claim_transfer():
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+    path = str(body.get("endpoint") or "").strip().split("?", 1)[0] or "/"
+    if path not in CREDIT_PLANS:
+        return _V4132_CLAIM_PREV()
+    txh = str(body.get("tx") or "").strip().lower()
+    msg, sig = body.get("msg"), str(body.get("sig") or "").strip()
+    if not (_V4132_PLAN_XFER_ON and msg and sig):
+        return jsonify({"ok": False, "error": "credit_plan",
+                        "hint": ("credit plans need the signed x402 flow, or a plain USDC transfer on Base "
+                                 "claimed with an ownership signature (fields msg and sig) — see /pay"
+                                 + path)}), 400
+    if not re.fullmatch(r"0x[0-9a-f]{64}", txh):
+        return jsonify({"ok": False, "error": "bad_tx_hash"}), 400
+    ip = request.headers.get("CF-Connecting-IP") or request.remote_addr or "?"
+    now = time.time()
+    rl = [t for t in _CLAIM_RL.get(ip, []) if now - t < 60]
+    if len(rl) >= 20:
+        return jsonify({"ok": False, "error": "rate_limited"}), 429
+    rl.append(now)
+    _CLAIM_RL[ip] = rl
+    status, out = _v4132_plan_claim(path, txh, str(msg), sig)
+    return jsonify(out), status
+
+
+if _V4132_CLAIM_PREV is not None:
+    app.view_functions["api_claim_transfer"] = _v4132_claim_transfer
+
+
+# Dica de plano que o cliente consegue pagar: clientes x402 de fábrica limitam um pagamento a US$ 1,00
+# (SDKs x402 v2: DEFAULT_MAX_AMOUNT_PER_PAYMENT = "$1") e o x402-fetch/x402-axios v1 a US$ 0,10
+# (maxValue). A dica prefere o melhor plano dentro do teto de quem pagou e cita o maior como opção.
+_V4132_CAP_V1, _V4132_CAP_V2 = 0.10, 1.00
+
+
+def _v4132_pay_version() -> int:
+    try:
+        h = request.headers
+        raw = (h.get("X-PAYMENT") or h.get("X-Payment") or h.get("PAYMENT-SIGNATURE")
+               or h.get("Payment-Signature") or "").strip()
+        if not raw:
+            return 0
+        d = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace"))
+        return int(d.get("x402Version") or 0) if isinstance(d, dict) else 0
+    except Exception:
+        return 0
+
+
+def _v4132_client_cap():
+    v = _v4132_pay_version()
+    return _V4132_CAP_V1 if v == 1 else (_V4132_CAP_V2 if v >= 2 else None)
+
+
+_V4132_UPSELL_PREV = _upsell_note
+
+
+def _upsell_note(payer):  # noqa: F811
+    tip = _V4132_UPSELL_PREV(payer)
+    if not isinstance(tip, dict):
+        return tip
+    try:
+        cap = _v4132_client_cap()
+        price = float(tip.get("plan_price_usdc") or 0)
+        if not cap or price <= cap + 1e-9:
+            return tip
+        unit = float(tip.get("avg_usd_per_call") or 0)
+        days = max(1.0, float(tip.get("window_days") or 1.0))
+        cpd = float(tip.get("calls_in_window") or 0) / days
+        ppc30, rows = _v4113_plan_matrix(unit, cpd, 30)
+        alt = next((r for r in rows if r["price_usdc"] <= cap + 1e-9 and r["total_usd"] <= ppc30 * 0.9
+                    and ppc30 - r["total_usd"] >= 0.01), None)
+        cap_txt = (f"The x402 client that paid this call signs at most ${cap:.2f} per payment by default "
+                   f"({'legacy x402-fetch/x402-axios maxValue' if cap < 0.5 else 'x402 SDK spendControls.maxAmountPerPayment'})")
+        tip = dict(tip)
+        tip["client_spend_cap_usdc"] = cap
+        if alt:
+            bigger = {k: tip.get(k) for k in ("plan_endpoint", "plan_price_usdc", "projected_30d_with_plan_usdc",
+                                              "projected_30d_savings_usdc", "buy")}
+            buys = f" ({alt['purchases']} purchases)" if alt["purchases"] > 1 else ""
+            tip.update(plan=CREDIT_PLANS[alt["endpoint"]].get("plan"), plan_endpoint=alt["endpoint"],
+                       plan_price_usdc=alt["price_usdc"], projected_30d_with_plan_usdc=alt["total_usd"],
+                       projected_30d_savings_usdc=alt["saves_usd"], buy=alt["buy"],
+                       bigger_plan_if_you_raise_the_cap=bigger)
+            tip["message"] = (f"This wallet paid ${float(tip.get('you_spent_usdc') or 0):.4f} for "
+                              f"{tip.get('calls_in_window')} calls (avg ${unit:.4f}/call). At that pace 30 days cost "
+                              f"about ${ppc30:.2f} paying per call; {alt['endpoint']} covers it for "
+                              f"${alt['total_usd']:.2f}{buys} and fits your client's per-payment cap. Buy it "
+                              f"with this same x402 client — this wallet's next x402 calls are then paid from the "
+                              f"plan automatically (signature verified, nothing settled). {cap_txt}; "
+                              f"{bigger.get('plan_endpoint')} saves more if you raise it.")
+        else:
+            tip["message"] = (str(tip.get("message") or "") + f" Note: {cap_txt}, and this plan costs "
+                              f"${price:.2f} — raise that cap to buy it.")
+    except Exception as e:
+        log.debug(f"upsell 48.132: {e}")
+    return tip
+
+
+# Primeira compra de uma carteira: o bônus de 1 chamada vai no cabeçalho X-First-Call-Bonus, que agentes
+# de LLM não leem; o corpo leva, uma vez por carteira, quantas chamadas deste endpoint cada plano dentro
+# do teto de pagamento do cliente cobre.
+_V4132_OFFER_SKIP = {"/v1/chat/completions", "/bundle", "/batch"}
+
+
+def _v4132_plan_offer(path):
+    unit = float(get_dynamic_price(path))
+    if unit <= 0:
+        return None
+    cap = _v4132_client_cap() or _V4132_CAP_V2
+    base = _public_base()
+    fits = []
+    for ep, cfg in CREDIT_PLANS.items():
+        if ep not in BASE_PRICES or cfg.get("balance_usd") in (None, -1):
+            continue
+        price = float(get_dynamic_price(ep))
+        if price <= 0 or price > cap + 1e-9:
+            continue
+        covers = int((float(cfg["balance_usd"]) + 1e-9) // unit)
+        if covers < 2:
+            continue
+        fits.append({"plan": ep, "price_usdc": round(price, 2), "credit_usd": cfg["balance_usd"],
+                     "bonus": cfg.get("bonus"), "valid_days": cfg.get("ttl_days"),
+                     "covers_calls_of_this_endpoint": covers,
+                     "buy": f"{base}{ep}", "checkout_page": f"{base}/pay{ep}"})
+    if not fits:
+        return None
+    fits.sort(key=lambda x: x["price_usdc"])
+    return {"why": (f"You paid ${unit:.4f} for this call. Prepaid credit pays the next ones with no "
+                    "on-chain settlement per call: buy once with this same x402 client and this "
+                    "wallet's later x402 payments are verified and paid from the credit (nothing "
+                    "settles), or send the returned key as X-API-Key."),
+            "fits_your_client": fits[:2],
+            "spend_cap_note": (f"Both fit the ${cap:.2f} per-payment cap of the x402 client that paid "
+                               "this call (stock defaults: $1.00 for x402 SDKs, $0.10 for legacy "
+                               "x402-fetch/x402-axios)."),
+            "all_plans": f"{base}/plans?endpoint={path}"}
+
+
+@app.after_request
+def _v4132_first_plan_offer(resp):
+    try:
+        if (resp.status_code != 200 or resp.direct_passthrough or resp.mimetype != "application/json"
+                or not resp.headers.get("X-First-Call-Bonus")):
+            return resp
+        path = request.path
+        if path in CREDIT_PLANS or path in _V4132_OFFER_SKIP or path not in BASE_PRICES:
+            return resp
+        b = resp.get_json(silent=True)
+        if not isinstance(b, dict) or "plan_offer" in b or "choices" in b:
+            return resp
+        offer = _v4132_plan_offer(path)
+        if offer:
+            b["plan_offer"] = offer
+            resp.set_data(json.dumps(b, default=str))
+            log.info(f"🧭 oferta de plano na 1ª compra: {path} → "
+                     f"{', '.join(o['plan'] for o in offer['fits_your_client'])}")
+    except Exception as e:
+        log.debug(f"plan offer 48.132: {e}")
+    return resp
+
+
+# MCP sem chave: quem usa o MCP no Claude/Cursor é gente, e a URL x402 só um agente paga; o retorno leva
+# também a página de checkout no navegador.
+_V4132_BPO_PREV = _best_plan_option
+
+
+def _best_plan_option(unit_price):  # noqa: F811
+    o = _V4132_BPO_PREV(unit_price)
+    if isinstance(o, dict) and o.get("endpoint"):
+        o = dict(o)
+        o["checkout_page"] = f"{_public_base()}/pay{o['endpoint']}"
+    return o
+
+
+_V4132_MCP_ACCOUNT_PREV = _mcp_account
+
+
+def _mcp_account(key: str) -> dict:  # noqa: F811
+    out = _V4132_MCP_ACCOUNT_PREV(key)
+    if key:
+        return out
+    try:
+        body = json.loads(out["content"][0]["text"])
+        base = _public_base()
+        rec = (body.get("recommended_plan") or {}).get("endpoint") or "/buy-credits-micro"
+        body["checkout_for_humans"] = {
+            "recommended": f"{base}/pay{rec}",
+            "more_credit": f"{base}/pay/buy-credits",
+            "how": ("Open the link in a browser and pay with Phantom, MetaMask, Rabby or Coinbase Wallet "
+                    "(USDC on Base or Solana). The page shows the key; add it to this MCP connection as "
+                    "Authorization: Bearer <key>."
+                    + (" Smart accounts (EIP-7702) buy with a USDC transfer plus a free ownership "
+                       "signature." if _V4132_PLAN_XFER_ON else "")),
+        }
+        return _mcp_wrap(body)
+    except Exception as e:
+        log.debug(f"mcp account 48.132: {e}")
+        return out
+
+
+def _v4132_planner_empty(txt) -> str:
+    """Separa 'a IA não viu motivo para agir' (actions vazio, JSON válido) de resposta ilegível."""
+    try:
+        t = str(txt or "")
+        i, j = t.find("{"), t.rfind("}")
+        d = json.loads(t[i:j + 1]) if 0 <= i < j else None
+        if isinstance(d, dict) and isinstance(d.get("actions"), list):
+            n = len(d["actions"])
+            if n == 0:
+                return "a IA leu a telemetria e não propôs ação neste ciclo (nada a fazer)"
+            return f"a IA devolveu {n} item(ns) sem o campo action — nada aplicado"
+    except Exception:
+        pass
+    return "retorno da IA ilegível (não é o JSON pedido) — nada aplicado neste ciclo"
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -49086,4 +50082,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.131.0-ONEVIEW — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.132.0-PLANPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
