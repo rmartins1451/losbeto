@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.129.0-ONEPRICE.
+Current release: 48.130.0-BASECARD.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -6136,6 +6136,13 @@ def _charged_price(ep, default=None):
         return BASE_PRICES.get(ep, default)
 
 
+def _llm_price_now() -> float:
+    """Preço por chamada que o desafio 402 do gateway LLM (/v1/chat/completions e /llm) cobra agora."""
+    lista = float(globals().get("LLM_PROXY_PRICE", 0.005))
+    p = _charged_price("/v1/chat/completions", lista)
+    return float(p if p is not None else lista)
+
+
 def _call_price_bounds():
     prices = [get_dynamic_price(ep) for ep in BASE_PRICES if ep not in CREDIT_PLANS]
     prices = [p for p in prices if p > 0]
@@ -8700,7 +8707,7 @@ def _build_402(endpoint: str, price_override: float = None):
                                        "recommended first purchase.")},
             "llm_gateway": {"endpoint": f"{base}/v1/chat/completions",
                             "openai_compatible": True,
-                            "price_usd": f"{globals().get('LLM_PROXY_PRICE', 0.005):.4f}",
+                            "price_usd": f"{_llm_price_now():.4f}",
                             "status": f"{base}/llm/status",
                             "try_free": f"{base}/llm/free?q=your+prompt",
                             "note": ("Flagship: pay-per-call LLM inference — change "
@@ -11528,7 +11535,7 @@ def _h_ping402():
     payload = {"node": WALLET.node_id, "ts": ts, "version": VERSION,
                "chains": ["eip155:8453", "solana", "algorand", "eip155:137"]}
     return {"pong": True,
-            "you_paid": "$0.001 — the cheapest live call on this node",
+            "you_paid": "$" + _usd3(_charged_price("/ping402", 0.001)) + " — the cheapest live call on this node",
             "purpose": "x402 payment-loop smoke test against a real merchant: "
                        "402 challenge, signature, facilitator settle, delivery. "
                        "If this came back, your client is wired correctly.",
@@ -11544,7 +11551,7 @@ def _h_ping402():
 ENDPOINT_HANDLERS["/ping402"] = _h_ping402
 BASE_PRICES["/ping402"] = float(os.environ.get("PRICE_PING402", "0.001"))
 ENDPOINT_DESC["/ping402"] = (
-    "x402 hello-world: the cheapest live call on this node ($0.001), built for "
+    "x402 hello-world: the cheapest live call on this node, built for "
     "agents to smoke-test the full payment loop — 402 challenge, wallet "
     "signature, facilitator settlement, JSON delivery — against a real "
     "merchant. Returns a signed liveness receipt, the node version and a map "
@@ -12815,7 +12822,7 @@ def _credits_payload(endpoint, plan, key, balance_usd, expires, idempotent=False
                      "Confira saldo em GET /credits-status?key=..."),
         },
         "catalog": {"endpoints": len(BASE_PRICES) - len(CREDIT_PLANS),
-                    "cheapest": "$0.010", "flagship": "/launch-risk",
+                    "cheapest": _cheapest_call_label(), "flagship": "/launch-risk",
                     "pricing": f"{base}/get-pricing"},
         "top_up": f"{base}/buy-credits",
         "provider": "Losbeto", "version": VERSION,
@@ -12919,7 +12926,7 @@ def sales_agent():
         return {"id": ep.strip("/"), "emoji": emoji, "label": label,
                 "recommendation": f"{base}{ep}",
                 "price_usdc": round(get_dynamic_price(ep), 4),
-                "price": f"${get_dynamic_price(ep):.2f}",
+                "price": "$" + _usd3(get_dynamic_price(ep), 2),
                 "value": value, "why": why}
 
     options = [o for o in (
@@ -14950,7 +14957,7 @@ tr:hover td{background:var(--bg2)}
 <div class="demo-card">
   <h3>🚀 Quick Start para AI Agents</h3>
   <p>1 comando — testado e funcionando em produção. Pagamento automático via x402:</p>
-<pre class="code-block"><span class="c"># AgentCash CLI (npm i -g agentcash) — paga $0.01 e recebe o dado</span>
+<pre class="code-block"><span class="c"># AgentCash CLI (npm i -g agentcash) — paga em USDC e recebe o dado</span>
 agentcash fetch <span class="s">"__URL__/fear-greed"</span>
 
 <span class="c"># ou Python, com o SDK oficial x402 (pip install x402)</span>
@@ -15005,7 +15012,7 @@ curl -H "X-API-Key: lsk_..." __BASE__/launch-risk<br><br>
 </div>
 
 <h2>Pricing <span class="em">transparente</span> — por chamada, passe ou plano mensal</h2>
-<p class="lead">Pague por chamada, por dia/semana, ou assine um plano mensal com bônus. Sem contrato, sem cadastro, cancele simplesmente não renovando. Só USDC. Ordenado do mais barato — comece com $0.003.</p>
+<p class="lead">Pague por chamada, por dia/semana, ou assine um plano mensal com bônus. Sem contrato, sem cadastro, cancele simplesmente não renovando. Só USDC. Ordenado do mais barato — comece com $__MIN__.</p>
 
 <div class="pricing">
 <table>
@@ -15056,7 +15063,7 @@ def _is_bot(ua: str) -> bool:
 CLEAN_LANDING = r"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Losbeto — LLM inference + cross-asset market data for AI agents (x402)</title>
-<meta name="description" content="OpenAI-compatible LLM gateway at $0.005/call — change base_url, pay in USDC. Plus pay-per-call market data: multi-oracle price consensus, sentiment, forex, equities, commodities, Brazil macro (BCB/B3) and crypto. No API keys, no accounts. USDC on __CHAINS_AND__ via x402.">
+<meta name="description" content="OpenAI-compatible LLM gateway at __P_LLM__/call — change base_url, pay in USDC. Plus pay-per-call market data: multi-oracle price consensus, sentiment, forex, equities, commodities, Brazil macro (BCB/B3) and crypto. No API keys, no accounts. USDC on __CHAINS_AND__ via x402.">
 <link rel="canonical" href="__BASE__/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Losbeto — cross-asset market data for AI agents">
@@ -15930,7 +15937,7 @@ def _priciest_call_label() -> str:
     espelho de _cheapest_call_label p/ a linha 'Prices:' da secao Payment."""
     try:
         pagos = [p for p in BASE_PRICES if p not in CREDIT_PLANS]
-        return f"${max(get_dynamic_price(p) for p in pagos):.2f}"
+        return f"${_usd3(max(get_dynamic_price(p) for p in pagos), 2)}"
     except Exception:
         return "$0.50"
 
@@ -15972,7 +15979,8 @@ def _render_clean_landing() -> str:
                     ("__P_BRMACRO__", "/br-macro"),
                     ("__P_BRIEF_BR__", "/br-brief"),
                     ("__P_CURVE__", "/br-curve"),
-                    ("__P_BREQ__", "/br-equity")):
+                    ("__P_BREQ__", "/br-equity"),
+                    ("__P_LLM__", "/v1/chat/completions")):
         html = html.replace(tag, _price_label(ep))
     return html
 
@@ -15980,7 +15988,7 @@ def _render_clean_landing() -> str:
 def _price_label(ep: str) -> str:
     try:
         p = get_dynamic_price(ep)
-        return f"${p:.3f}" if p < 0.01 else f"${p:.2f}"
+        return "$" + _usd3(p, 2)
     except Exception:
         return "$0.001"
 
@@ -16068,14 +16076,14 @@ def root():
     receipts_html = ("".join(receipt_rows) or
         '<tr><td colspan="5" style="color:var(--muted)">'
         'Primeiras vendas em processamento…</td></tr>')
-    desc_meta = f"Losbeto: {len(BASE_PRICES)} endpoints x402 monetizados. {_chains_text()}. USDC micropayments para AI agents. Preços a partir de ${min_price:.3f}."
+    desc_meta = f"Losbeto: {len(BASE_PRICES)} endpoints x402 monetizados. {_chains_text()}. USDC micropayments para AI agents. Preços a partir de ${_usd3(min_price)}."
     html = (LANDING_HTML
         .replace("__V__", VERSION)
         .replace("__EPS__", str(len(BASE_PRICES)))
         .replace("__CHAINS_OR__", _chains_or())
         .replace("__CHAINS__", _chains_text())
         .replace("__WR__", f"{LEDGER.win_rate():.0f}")
-        .replace("__MIN__", f"{min_price:.3f}")
+        .replace("__MIN__", _usd3(min_price))
         .replace("__ROWS__", rows_html)
         .replace("__RECEIPTS__", receipts_html)
         .replace("__URL__", _public_base())
@@ -16698,7 +16706,7 @@ def _mcp_tools_list() -> list:
                 "'is this Solana token a rug pull', 'correlation between bitcoin and "
                 "the S&P', 'what is the Ibovespa doing'."),
             "_meta": {"pricing": {"cost": "free",
-                                   "live_data": f"per-endpoint x402 price, ${price_min:.3f}-${price_max:.3f}/call"}},
+                                   "live_data": f"per-endpoint x402 price, ${_usd3(price_min)}-${_usd3(price_max)}/call"}},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -16714,14 +16722,14 @@ def _mcp_tools_list() -> list:
             "name": "get_market_data",
             "description": (
                 "FREE for the delayed sample; the endpoint's x402 price applies for "
-                f"live data (from ${price_min:.3f}/call). Fetch data from an endpoint returned "
+                f"live data (from ${_usd3(price_min)}/call). Fetch data from an endpoint returned "
                 "by search_market_data. Without a subscription this returns a REAL "
                 "but delayed sample at no cost — enough to see the exact response "
                 "shape and judge the data. With an active subscription key it "
                 "returns live data. Live data is also purchasable per call in USDC "
                 f"over x402 at {base}."),
             "_meta": {"pricing": {"delayed_sample": "free",
-                                   "live": f"endpoint's x402 price, from ${price_min:.3f} USDC/call",
+                                   "live": f"endpoint's x402 price, from ${_usd3(price_min)} USDC/call",
                                    "subscription": f"plans from {plan_min} at {base}/plans"}},
             "inputSchema": {
                 "type": "object",
@@ -17150,7 +17158,7 @@ def mcp_streamable():
             "tools": [
                 {"name": "search_market_data", "price": "free",
                  "description": "Plain-language semantic search over the full endpoint catalog"},
-                {"name": "get_market_data", "price": "from $0.001",
+                {"name": "get_market_data", "price": "from " + _cheapest_call_label(),
                  "description": "Fetch a supported data endpoint — delayed sample free, live at its x402 price"},
                 {"name": "market_snapshot", "price": "bundled",
                  "description": "One call for a whole area: brazil, global or crypto"},
@@ -17578,7 +17586,7 @@ def _llm_count():
 
 def _llm_limits_block():
     day = time.strftime("%Y-%m-%d", time.gmtime())
-    return {"price_usd_per_call": LLM_PROXY_PRICE, "launch_price": True,
+    return {"price_usd_per_call": _llm_price_now(), "launch_price": True,
             "beta_caps": {"per_key_per_day": LLM_DAILY_KEY_CAP,
                           "global_per_day": LLM_DAILY_GLOBAL_CAP,
                           "global_used_today": _llm_db_read(f"g:{day}"),
@@ -17654,7 +17662,7 @@ def llm_chat_docs():
     return jsonify({
         "endpoint": "/v1/chat/completions",
         "method": "POST",
-        "price_usd": f"{LLM_PROXY_PRICE:.4f}",
+        "price_usd": f"{_llm_price_now():.4f}",
         "how": "Send the POST body below with a valid x402 payment header (PAYMENT-SIGNATURE or X-PAYMENT).",
         "input_schema": _bs["schema"],
         "example_body": _bs["example"],
@@ -18059,7 +18067,7 @@ def _h_br_cnpj():
     if not _cnpj_valid(digits):
         return ({"status": "bad_request", "charged": False,
                  "error": "check digits do not match — this CNPJ is malformed "
-                          "(use /br-doc to validate for $0.01 first)",
+                          f"(use /br-doc to validate for ${_usd3(_charged_price('/br-doc', 0.01), 2)} first)",
                  "ts": ts_now, "version": VERSION}, 400)
     d, err = _reg_get(f"https://brasilapi.com.br/api/cnpj/v1/{digits}", 86400)
     if d is None:
@@ -18417,7 +18425,7 @@ def llm_models():
                        "completion_tokens_max_post": 2048,
                        "completion_tokens_max_get": 512}}],
         "backends": rep,
-        "x402": {"pay_per_call_usd": LLM_PROXY_PRICE,
+        "x402": {"pay_per_call_usd": _llm_price_now(),
                  "chat_completions": f"{base}/v1/chat/completions",
                  "get_alternative": f"{base}/llm?q=your+prompt",
                  "status": f"{base}/llm/status"},
@@ -18431,7 +18439,7 @@ def llm_status():
     return jsonify({
         "status": "ok" if rep["healthy"] else "degraded",
         "backends": rep,
-        "price_usd_per_call": LLM_PROXY_PRICE, "launch_price": True,
+        "price_usd_per_call": _llm_price_now(), "launch_price": True,
         "beta_caps": {"per_key_per_day": LLM_DAILY_KEY_CAP,
                       "global_per_day": LLM_DAILY_GLOBAL_CAP,
                       "global_used_today": _llm_db_read(f"g:{day}"),
@@ -18460,7 +18468,7 @@ def llm_free():
                                     f"question ({LLM_FREE_PER_DAY}/day per IP).",
                             "upgrade": {"paid_endpoint": f"{base}/llm?q=...",
                                         "openai_compatible": f"{base}/v1/chat/completions",
-                                        "price_usd_per_call": LLM_PROXY_PRICE},
+                                        "price_usd_per_call": _llm_price_now()},
                             "ts": int(time.time()), "provider": "Losbeto/LLMProxy"})
     day = time.strftime("%Y-%m-%d", time.gmtime())
     ip = (request.headers.get("X-Forwarded-For", request.remote_addr or "")).split(",")[0].strip() or "unknown"
@@ -18472,7 +18480,7 @@ def llm_free():
                         "free_global_per_day": LLM_FREE_GLOBAL_PER_DAY,
                         "resets": "00:00 UTC",
                         "paid_no_caps": {"endpoint": f"{base}/llm?q=...",
-                                         "price_usd": LLM_PROXY_PRICE,
+                                         "price_usd": _llm_price_now(),
                                          "openai_compatible": f"{base}/v1/chat/completions"},
                         "ts": int(time.time())}), 429
     if not llm_healthy():
@@ -18491,7 +18499,7 @@ def llm_free():
                     "free_calls_left_today": max(0, LLM_FREE_PER_DAY - k - 1),
                     "upgrade": {"paid_endpoint": f"{base}/llm?q=...",
                                 "openai_compatible": f"{base}/v1/chat/completions",
-                                "price_usd_per_call": LLM_PROXY_PRICE,
+                                "price_usd_per_call": _llm_price_now(),
                                 "paid_gives": "2048 tokens (16x), POST + OpenAI SDK, 200 calls/day per key"},
                     "ts": int(time.time()), "provider": "Losbeto/LLMProxy"})
 
@@ -18597,7 +18605,7 @@ _INTEGRATE_SYSTEM = (
     "'npx -y stipend' installs an agent wallet; one FREE real call via GET "
     "/welcome then the X-Welcome-Token header; free samples via ?preview=1 "
     "where advertised in the catalog; LLM gateway: POST /v1/chat/completions is "
-    "OpenAI-compatible (change base_url only), $0.005/call, free trial at "
+    "OpenAI-compatible (change base_url only), __LLM_PRICE__/call, free trial at "
     "/llm/free; npm SDKs: losbeto-llm and losbeto-mcp; catalog: /llms.txt. "
     "Always end with the exact next step.")
 
@@ -18614,7 +18622,7 @@ def integrate_help():
                         "resets": "00:00 UTC", "ts": int(time.time())}), 429
     ans = None
     if llm_healthy():
-        ans = LLM.ask(_INTEGRATE_SYSTEM + "\n\nQuestion: " + q,
+        ans = LLM.ask(_INTEGRATE_SYSTEM.replace("__LLM_PRICE__", "$" + _usd3(_llm_price_now())) + "\n\nQuestion: " + q,
                       max_tokens=280, temperature=0.2, cache=False)
     if not ans:
         ans = ("Pay per call via x402: GET any paid path, read the 402 body's "
@@ -18643,7 +18651,7 @@ def ard_json():
                      "openai_compatible": True,
                      "models": f"{base}/v1/models",
                      "status": f"{base}/llm/status",
-                     "price_usd_per_call": LLM_PROXY_PRICE},
+                     "price_usd_per_call": _llm_price_now()},
         "payment": {"scheme": "x402 exact", "asset": "USDC",
                     "networks": [f"{BASE_CAIP2}",
                                  f"solana:{SOL_GENESIS}"]},
@@ -21149,7 +21157,7 @@ def ml_public():
                 "warm_reranker": os.environ.get("ML_WARM_RERANK", "0") == "1",
                 "reranker": _ML_RERANK_MODEL if _ML_RERANK_ON else "off"},
             "price_forecast": {
-                "endpoint": "/forecast?symbol=BTC&horizon=24h ($0.05)",
+                "endpoint": f"/forecast?symbol=BTC&horizon=24h (${_usd3(_charged_price('/forecast', 0.05), 2)})",
                 "algorithm": "quantile HistGradientBoosting p10/p50/p90, 4 horizons",
                 "trained_on": "this node's own collected price history (Pyth + 90d backfill)",
                 "symbols": fc_syms},
@@ -22611,7 +22619,7 @@ def archive_status():
                           "with sorted keys, then verify the base64 signature "
                           "against the signer pubkey — proof the data was not "
                           "altered retroactively."),
-        "how_to_buy":    f"GET {base}/br-archive?day=YYYY-MM-DD — $0.05 via x402",
+        "how_to_buy":    f"GET {base}/br-archive?day=YYYY-MM-DD — ${_usd3(_charged_price('/br-archive', 0.05), 2)} via x402",
         "note":          ("A new signed snapshot is added every day after the "
                           "B3 close and PTAX publication (21h UTC). The history "
                           "cannot be backfilled by anyone — including us."),
@@ -23109,7 +23117,7 @@ def _chat_facts() -> str:
     base = _public_base()
     return (
         f"Service: Losbeto — pay-per-call machine API for AI agents, by Roberto (Brazil). "
-        f"{n} paid endpoints, US${price_min:.3f}–{price_max:.3f}/call. Cheapest: {cheap_s}. "
+        f"{n} paid endpoints, US${_usd3(price_min)}–{_usd3(price_max)}/call. Cheapest: {cheap_s}. "
         f"Payment: x402 protocol, USDC on {_chains_text()} — the payment IS the auth; "
         f"no accounts, no API keys, no signup. Humans can also pay via browser checkout ({base}/pay/<endpoint>) "
         f"Free evaluation: /try, ?preview=1 where free_preview is advertised, /welcome (1 free call), "
@@ -23243,7 +23251,7 @@ def _chat_greet_message(ip: str, ua: str) -> dict:
     if _is_bot(ua):
         return {"kind": "machine", "lang": "en", "chips": [],
                 "message": (f"Agent detected. Machine catalog: {base}/.well-known/x402.json — "
-                            f"{n} endpoints, from ${price_min:.3f}, USDC on {_chains_text()}, "
+                            f"{n} endpoints, from ${_usd3(price_min)}, USDC on {_chains_text()}, "
                             f"no signup, the payment is the auth. Free start: {base}/welcome · "
                             f"First paid step that clears stock client spend caps: "
                             f"{base}/buy-credits-micro ($0.10 → $0.11 credit). "
@@ -23265,19 +23273,19 @@ def _chat_greet_message(ip: str, ua: str) -> dict:
             preco_visto = get_dynamic_price(visto)
             if visto in _PREVIEW_REQUIRE_PAYMENT:
                 msg = (f"Olá de novo! Vi que você avaliou o {visto} — custa "
-                       f"${preco_visto:.3f}. Este plano ou bundle não tem preview gratuito; "
+                       f"${_usd3(preco_visto)}. Este plano ou bundle não tem preview gratuito; "
                        f"você pode revisar as condições em {base}/plans ou abrir o checkout: "
                        f"{base}/pay{visto}.")
                 chips = ["Ver condições do plano", "Quero o link de pagamento", "Explorar amostras de dados"]
             else:
                 msg = (f"Olá de novo! Vi que você avaliou o {visto} — custa "
-                       f"${preco_visto:.3f} por chamada e o checkout está em {base}/pay{visto}. "
+                       f"${_usd3(preco_visto)} por chamada e o checkout está em {base}/pay{visto}. "
                        "Quer ver os detalhes da resposta ou a amostra delayed anunciada antes de pagar?")
                 chips = ["Quero o link de pagamento", f"O que o {visto} retorna?", "Ver planos com bônus"]
         else:
             msg = (f"Olá! Sou a IA do Losbeto. São {n} endpoints de dados para "
                    f"agentes de IA, pagamento por chamada em USDC ({_chains_md()}), "
-                   f"sem cadastro — a partir de ${price_min:.3f}. "
+                   f"sem cadastro — a partir de ${_usd3(price_min)}. "
                    f"Posso te mostrar o mais popular ou um teste grátis agora.")
             chips = ["Quero testar grátis", "Como pago em USDC?", "Ver planos a partir de $0,10"]
     else:
@@ -23285,17 +23293,17 @@ def _chat_greet_message(ip: str, ua: str) -> dict:
             preco_visto = get_dynamic_price(visto)
             if visto in _PREVIEW_REQUIRE_PAYMENT:
                 msg = (f"Welcome back! You evaluated {visto} last time — it costs "
-                       f"${preco_visto:.3f}. This plan or bundle has no free preview. "
+                       f"${_usd3(preco_visto)}. This plan or bundle has no free preview. "
                        f"Review its terms at {base}/plans or open checkout: {base}/pay{visto}.")
                 chips = ["View plan terms", "Take me to checkout", "Explore data samples"]
             else:
                 msg = (f"Welcome back! You evaluated {visto} last time — it's "
-                       f"${preco_visto:.3f}, and checkout is at {base}/pay{visto}. "
+                       f"${_usd3(preco_visto)}, and checkout is at {base}/pay{visto}. "
                        "Would you like the response details or its advertised delayed sample first?")
                 chips = ["See response details", "Take me to checkout", "Plans with bonus credit"]
         else:
             msg = (f"Hi! I'm the Losbeto concierge. {n} pay-per-call endpoints for AI agents, "
-                   f"from ${price_min:.3f} — no signup, the payment is the auth. Public receipts "
+                   f"from ${_usd3(price_min)} — no signup, the payment is the auth. Public receipts "
                    f"label operator tests; grade A on x402lint. First call is free at /welcome — "
                    f"or tell me what your agent needs and I'll point to the exact endpoint.")
             chips = ["Free test", "How do I pay?", "Plans from $0.10"]
@@ -23816,7 +23824,7 @@ def live_api():
 def about_operator():
     base = _public_base()
     _live_prices = [get_dynamic_price(p) for p in BASE_PRICES if _sellable_now(p)]
-    _price_range = (f"${min(_live_prices):.3f} - ${max(_live_prices):.2f}"
+    _price_range = (f"${_usd3(min(_live_prices))} - ${_usd3(max(_live_prices), 2)}"
                     if _live_prices else "unavailable")
     return jsonify({
         "service": SERVICE_NAME,
@@ -24512,7 +24520,7 @@ def llms_txt():
     base = _public_base()
     lines = [
         f"# Losbeto v{VERSION}",
-        f"> OpenAI-compatible LLM gateway (${LLM_PROXY_PRICE:.4f}/call) + {len(BASE_PRICES)} paid endpoints. {_chains_text()}. Pay-per-call via x402.",
+        f"> OpenAI-compatible LLM gateway (${_llm_price_now():.4f}/call) + {len(BASE_PRICES)} paid endpoints. {_chains_text()}. Pay-per-call via x402.",
         "",
         "## TALK TO THE OPERATOR",
         f"Missing an endpoint your agent needs? Open an issue: {FEEDBACK_GITHUB}",
@@ -24526,7 +24534,7 @@ def llms_txt():
         "Paid data-endpoint 402 responses can carry an inline `upsell.sample` with real output.",
         "",
         "## FLAGSHIP — LLM GATEWAY (OpenAI-compatible, pay-per-call)",
-        f"POST {base}/v1/chat/completions — any OpenAI SDK works; change only base_url. Flat ${LLM_PROXY_PRICE:.4f}/call, USDC via x402 ({_chains_csv()}).",
+        f"POST {base}/v1/chat/completions — any OpenAI SDK works; change only base_url. Flat ${_llm_price_now():.4f}/call, USDC via x402 ({_chains_csv()}).",
         f"GET  {base}/llm?q=your+prompt — same engine over GET, same price.",
         f"FREE: GET {base}/v1/models (model list) · GET {base}/llm/status (live backend telemetry + beta caps)",
         f"Beta caps: {LLM_DAILY_KEY_CAP} calls/day per key, {LLM_DAILY_GLOBAL_CAP}/day global (free-tier backends, honest limits; paid tiers lift them).",
@@ -24562,7 +24570,7 @@ def llms_txt():
         "- Call an endpoint: mcp__agentcash__fetch with the full URL — payment settles automatically in USDC on Base.",
         "- Free probes that cost nothing: GET /try, GET /welcome, GET /ip, and ?preview=1 on selected data paths.",
         "- Brazil in depth: Selic, CDI, IPCA and Ibovespa series plus B3 data (/br-brief, /br-macro, /br-curve, /br-equity, /br-agro).",
-        f"- Cheapest calls start at ${min(get_dynamic_price(p) for p in BASE_PRICES if p not in CREDIT_PLANS):.3f}; plan a budget in one request: GET {base}/agent-market",
+        f"- Cheapest calls start at ${_usd3(min(get_dynamic_price(p) for p in BASE_PRICES if p not in CREDIT_PLANS))}; plan a budget in one request: GET {base}/agent-market",
         "---"]
     lines += ["", "## Endpoints por Tier"]
     tiers = {"DISCOVERY ($0.01-0.03)": [], "CORE ($0.04-0.12)": [],
@@ -24752,7 +24760,7 @@ def launch_risk_preview():
         ],
         "full_version": {
             "endpoint": f"{_public_base()}/launch-risk",
-            "price_usdc": f"{get_dynamic_price('/launch-risk'):.2f}",
+            "price_usdc": _usd3(get_dynamic_price('/launch-risk'), 2),
             "how": "GET com pagamento x402 (o 402 traz as instruções) — ou ?token=<mint> para alvo específico",
         },
         "honesty": "The preview and the paid version use the same declared methodology \u2014 heuristics plus AI. Not financial advice.",
@@ -25047,7 +25055,7 @@ def _cheapest_call_label() -> str:
     """Menor preço entre os endpoints de dado (planos não contam)."""
     try:
         pagos = [p for p in BASE_PRICES if p not in CREDIT_PLANS]
-        return f"${min(get_dynamic_price(p) for p in pagos):.3f}"
+        return f"${_usd3(min(get_dynamic_price(p) for p in pagos))}"
     except Exception:
         return "$0.003"
 
@@ -25489,8 +25497,8 @@ a{{color:#60a5fa}} .m{{color:#8b9199;font-size:13px}}
 catalog to your agent.</p>
 
 <h2>Per call</h2>
-<p>{len(pagos)} endpoints, ${min(get_dynamic_price(p) for p in pagos):.3f} to
-${max(get_dynamic_price(p) for p in pagos):.2f} in USDC, settled on {_chains_or()}.
+<p>{len(pagos)} endpoints, ${_usd3(min(get_dynamic_price(p) for p in pagos))} to
+${_usd3(max(get_dynamic_price(p) for p in pagos), 2)} in USDC, settled on {_chains_or()}.
 No signup, no API key — your wallet answers the 402 challenge and retries.</p>
 <pre>npx agentcash fetch {base}/br-macro</pre>
 
@@ -30242,7 +30250,7 @@ _AGENTS_FLOWS = [
      "name": "Brazilian macro series as known on a past date",
      "description": ("Returns the value of a BCB series (Selic, CDI, IPCA 12m, "
                      "IGP-M, PTAX, EUR/BRL) AS IT WAS PUBLISHED on a given date — "
-                     "no look-ahead bias. Costs $0.09 in USDC via x402 (HTTP 402)."),
+                     "no look-ahead bias. Costs __PRICE__ in USDC via x402 (HTTP 402)."),
      "actions": [{"id": "br_asof", "source_id": "losbeto-api",
                   "path": "/br-asof", "method": "GET",
                   "parameters": [
@@ -30258,7 +30266,7 @@ _AGENTS_FLOWS = [
      "name": "Full revision history of Brazilian official statistics",
      "description": ("First print and every correction of a BCB series, with "
                      "timestamps and deltas. No public Brazilian equivalent "
-                     "exists. $0.19 in USDC via x402."),
+                     "exists. __PRICE__ in USDC via x402."),
      "actions": [{"id": "br_revisions", "source_id": "losbeto-api",
                   "path": "/br-revisions", "method": "GET",
                   "parameters": [
@@ -30273,7 +30281,7 @@ _AGENTS_FLOWS = [
     {"id": "brazil-market-brief",
      "name": "Brazil macro + equities brief with AI synthesis",
      "description": ("BCB macro, Ibovespa, B3 blue chips and global context in "
-                     "one call, with AI-written synthesis. $0.50 via x402."),
+                     "one call, with AI-written synthesis. __PRICE__ via x402."),
      "actions": [{"id": "br_brief", "source_id": "losbeto-api",
                   "path": "/br-brief", "method": "GET", "parameters": []}]},
     {"id": "discover-full-catalog",
@@ -30283,6 +30291,22 @@ _AGENTS_FLOWS = [
      "actions": [{"id": "catalog", "source_id": "losbeto-api",
                   "path": "/.well-known/ai-catalog.json", "method": "GET", "parameters": []}]},
 ]
+
+
+def _agents_flows_priced():
+    """Fluxos do agents.json com o preço que o desafio 402 de cada ação cobra agora."""
+    out = []
+    for flow in _AGENTS_FLOWS:
+        f2 = dict(flow)
+        desc = str(f2.get("description") or "")
+        if "__PRICE__" in desc:
+            acts = f2.get("actions") or [{}]
+            ep = str((acts[0] or {}).get("path") or "")
+            p = _charged_price(ep)
+            f2["description"] = desc.replace(
+                "__PRICE__", ("$" + _usd3(p, 2)) if p is not None else "the 402 challenge price")
+        out.append(f2)
+    return out
 
 
 @app.route("/agents.json")
@@ -30308,7 +30332,7 @@ def agents_json():
             "free_tier": [f"{base}/br-pit-proof", f"{base}/try",
                           f"{base}/.well-known/ai-catalog.json", f"{base}/why-buy"],
         },
-        "flows": _AGENTS_FLOWS,
+        "flows": _agents_flows_priced(),
         "links": [],
         "x402_manifest": f"{base}/.well-known/x402.json",
         "scorecard": f"{base}/scorecard.json",
@@ -31631,7 +31655,7 @@ ENDPOINT_DESC["/br-macro-snapshot"] = (
     "the ex-post real interest rate, straight from the Central Bank of Brazil "
     "(BCB/SGS). Built for "
     "agents that need a BR risk read before trading BRL, B3 equities or LatAm "
-    "baskets. $0.02 discovery price.")
+    "baskets. Discovery-tier price.")
 ENDPOINT_TAGS["/br-macro-snapshot"] = ["Brazil", "Macro", "Selic", "IPCA", "Official"]
 ENDPOINT_PARAM_HINTS["/br-macro-snapshot"] = {"format": "json"}
 ENDPOINT_HANDLERS["/br-macro-snapshot"] = _br_macro_snapshot_handler
@@ -32400,6 +32424,31 @@ function onPhantomReady(){
   if (revealPhantomCard()) document.getElementById('cardMobile').style.display = 'none';
 }
 window.addEventListener('phantom#initialized', onPhantomReady);
+// v48.130.0: carteira EVM injetada depois deste script (extensão acordando, Phantom abrindo a aba)
+// também ganha o cartão da Base — pelo anúncio EIP-6963, pelos eventos das carteiras ou pela checagem
+// periódica abaixo — e o aviso "abra no app da carteira" sai da tela quando a carteira chega.
+function onEvmLate(){
+  if (!(window.ethereum || EIP6963.length)) return false;
+  const ci = document.getElementById('cardInjected');
+  if (ci.style.display !== 'block'){
+    ci.style.display = 'block';
+    document.getElementById('cardMobile').style.display = 'none';
+  }
+  return true;
+}
+function baseCardShown(){
+  try {
+    const ci = document.getElementById('cardInjected');
+    return !!(ci && ci.style.display === 'block');
+  } catch(_){ return true; }
+}
+function baseAltEn(){
+  if (baseCardShown()) return ' (or use the Base option above)';
+  return IS_CREDIT ? '' : ' (or pay on Base with a plain USDC transfer in the manual card below)';
+}
+window.addEventListener('eip6963:announceProvider', onEvmLate);
+window.addEventListener('ethereum#initialized', onEvmLate);
+window.addEventListener('phantom#initialized', onEvmLate);
 let anyCard = false;
 if (window.ethereum || EIP6963.length) {
   document.getElementById('cardInjected').style.display = 'block';
@@ -32423,6 +32472,14 @@ if (SOL_ACCEPT && !phantomProvider()){
       clearInterval(phantomPoll); onPhantomReady();
     } else if (phantomPolls >= 30) clearInterval(phantomPoll);
   }, 100);
+}
+if (!(window.ethereum || EIP6963.length)){
+  let evmPolls = 0;
+  const evmPoll = setInterval(function(){
+    evmPolls += 1;
+    if (onEvmLate() || evmPolls >= 40) clearInterval(evmPoll);
+    else if (evmPolls % 4 === 0) window.dispatchEvent(new Event('eip6963:requestProvider'));
+  }, 250);
 }
 
 function setStatus(msg, cls){ statusEl.textContent=msg; statusEl.className='status'+(cls?(' '+cls):''); }
@@ -32669,7 +32726,9 @@ function ptSol(code, owner, have, need){
     (sol > 0 ? '3' : '2') + ') Toque de novo no botão roxo "Pay with Phantom · USDC on Solana".\n' +
     (sol > 0 ? 'Para pagar, não precisa de SOL: o facilitador paga a taxa da rede Solana.'
              : 'Não precisa de SOL: o facilitador paga a taxa da rede Solana.') +
-    (IS_CREDIT ? '' : '\nOu pague pela Base, no botão verde "Pay with browser wallet", ou pelo cartão de transferência manual.');
+    (IS_CREDIT ? '' : ((typeof baseCardShown !== 'function' || baseCardShown())
+      ? '\nOu pague pela Base, no botão verde "Pay with browser wallet", ou pelo cartão de transferência manual.'
+      : '\nOu pague pela Base com uma transferência comum de USDC, no cartão de transferência manual mais abaixo.'));
 }
 function ptWalletErr(e, net){
   const code = e && (e.code !== undefined ? e.code : (e.data && e.data.code));
@@ -32943,7 +33002,7 @@ async function paySolana(){
       solPre('sol_no_ata', 'No USDC token account on Solana; no signature requested');
       setS('\u26a0 Phantom account ' + shortAddr(owner.toBase58()) + ' has no USDC token account on Solana. ' +
            'Phantom was not opened (no signature requested) and nothing was charged. Add USDC on Solana or select another account ' +
-           'in Phantom, then retry (or use the Base option above).' + solSwapEn(need), 'err');
+           'in Phantom, then retry' + baseAltEn() + '.' + solSwapEn(need), 'err');
       btnS.disabled = false; return;
     }
     if (have < need){
@@ -33674,12 +33733,12 @@ def x402_bazaar_wellknown():
 
 _AGENT_SKILL_MD = """---
 name: losbeto-x402
-description: How to discover, preview for free, and pay for any of the 86 machine-payable data endpoints on the Losbeto x402 node (api.losbeto.xyz). Use when a task needs crypto/finance/Brasil data, web search, or LLM synthesis paid per-call with USDC via the x402 protocol.
+description: How to discover, preview for free, and pay for any of the machine-payable data endpoints on the Losbeto x402 node (api.losbeto.xyz). Use when a task needs crypto/finance/Brasil data, web search, or LLM synthesis paid per-call with USDC via the x402 protocol.
 ---
 
 # Losbeto x402 node
 
-Losbeto is an autonomous payment node: 86 GET endpoints priced $0.003-$1.00 per call plus 9 plans, payable in USDC (Solana and Base) via x402. No account, no API key negotiation — the 402 response is the contract.
+Losbeto is an autonomous payment node: pay-per-call GET endpoints (exact prices at `GET /get-pricing`) plus prepaid credit plans, payable in USDC (Solana and Base) via x402. No account, no API key negotiation — the 402 response is the contract.
 
 ## Discover the catalog
 
@@ -36320,6 +36379,21 @@ def _bundle_auto_paths(ip, n):
     return out[:n]
 
 
+def _bundle_paid_usd() -> float:
+    """Valor que ESTE pedido pagou pelo bundle (o mesmo critério dos estornos do paywall): recibo,
+    economia e estorno proporcional saem dele, nunca do preço de lista. Crédito pré-pago (sem valor
+    no pagamento) usa o preço que o paywall acabou de debitar."""
+    try:
+        from flask import g as _g
+        v = _settled_amount(getattr(_g, "losbeto_payment", {}) or {})
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    p = _charged_price("/bundle", BUNDLE_PRICE)
+    return round(float(p if p is not None else BUNDLE_PRICE), 6)
+
+
 def _h_bundle():
     from flask import g as _g
     t0 = time.time()
@@ -36428,23 +36502,24 @@ def _h_bundle():
             results.append({"endpoint": p, "ok": True, "status": status or 200,
                             "data": data})
 
+    paid_usd = _bundle_paid_usd()
     resp = {"bundle": True, "mode": mode, "items": len(paths),
             "delivered": delivered,
             "delivery_complete": fails == 0,
-            "price_usdc": f"{BUNDLE_PRICE:.4f}",
+            "price_usdc": f"{paid_usd:.4f}",
             "results": results}
     if rejected:
         resp["rejected"] = rejected
     try:
         alacarte = sum(get_dynamic_price(p) for p in paths)
         resp["value_if_bought_separately_usdc"] = round(alacarte, 4)
-        if alacarte > BUNDLE_PRICE:
-            resp["savings_pct"] = round(100.0 * (alacarte - BUNDLE_PRICE)
+        if alacarte > paid_usd:
+            resp["savings_pct"] = round(100.0 * (alacarte - paid_usd)
                                         / alacarte, 1)
     except Exception:
         pass
     if fails:
-        refund = round(BUNDLE_PRICE * fails / max(1, len(paths)), 6)
+        refund = round(paid_usd * fails / max(1, len(paths)), 6)
         _feps = [r["endpoint"] for r in results if not r.get("ok")]
         log.warning(f"↩️ /bundle: {fails}/{len(paths)} itens falhos → "
                     f"estorno ${refund:.4f} p/ {(payer or '?')[:14]} · "
@@ -36492,7 +36567,7 @@ def _reactive_402(path, ip):
             body["bundle_offer"]["bundle"] = (
                 f"{_public_base()}/bundle — one payment, {BUNDLE_MIN_ITEMS}-"
                 f"{BUNDLE_MAX_ITEMS} endpoints in one response "
-                f"(${BUNDLE_PRICE:.2f}); omit ?paths= and we auto-pick from "
+                f"(${_usd3(_charged_price('/bundle', BUNDLE_PRICE), 2)}); omit ?paths= and we auto-pick from "
                 "your own probes")
             r.set_data(json.dumps(body))
     except Exception:
@@ -41144,7 +41219,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.129.0-ONEPRICE"
+VERSION = "48.130.0-BASECARD"
 
 
 import ipaddress as _ipaddr_w
@@ -48794,4 +48869,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.129.0-ONEPRICE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.130.0-BASECARD — fim do arquivo (se esta linha faltar, a copia foi cortada)
