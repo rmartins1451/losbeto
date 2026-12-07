@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.132.0-PLANPATH.
+Current release: 48.133.0-CLEANSHELF.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -11282,10 +11282,15 @@ def paid_endpoint(path):
             if not ok:
                 if isinstance(info, dict) and info.get("verify_throttled"):
                     retry_after = max(1, int(info.get("retry_after_seconds", 30)))
-                    limited = jsonify({"error": "invalid_payment_rate_limited",
-                                       "charged": False, "new_payment_required": False,
-                                       "retry_after_seconds": retry_after,
-                                       "delivery_complete": False})
+                    _limited_body = {"error": "invalid_payment_rate_limited",
+                                     "charged": False, "new_payment_required": False,
+                                     "retry_after_seconds": retry_after,
+                                     "delivery_complete": False}
+                    if info.get("last_rejection"):
+                        _limited_body["last_rejection"] = info["last_rejection"]
+                        if info.get("hint"):
+                            _limited_body["hint"] = info["hint"]
+                    limited = jsonify(_limited_body)
                     limited.status_code = 429
                     limited.headers["Retry-After"] = str(retry_after)
                     return limited
@@ -12799,7 +12804,7 @@ def _credits_purchase_handler(endpoint: str):
         created, is_new = LEDGER.api_key_create_idempotent(
             key, payer, plan["plan"], plan["balance_usd"], ttl, tx_sig)
         if is_new:
-            _notify_telegram(f"💳 Novo plano {plan['plan']} vendido ({plan['bonus']}) — ${paid_amount:.6f}\nTX: {tx_sig}")
+            _tg_sale(payer, f"💳 Novo plano {plan['plan']} vendido ({plan['bonus']}) — ${paid_amount:.6f}\nTX: {tx_sig}")
         return _credits_payload(endpoint, plan, created["key"],
                                 created["balance_usd"], created["expires"],
                                 idempotent=not is_new)
@@ -26360,7 +26365,7 @@ async function reload(){
       const fraco = d.kind === "weak_signal";
       const tag = ruido
         ? `<span style="color:var(--muted)">🤖 scanner</span><br>`+
-          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : "ruído filtrado — não é demanda"}</span>`
+          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : d.rule==="canary_probe" ? "sonda de teste (caminho inexistente de propósito) — não é demanda" : d.rule==="site_page" ? "página institucional de site — não é produto de dados" : "ruído filtrado — não é demanda"}</span>`
         : resolvido
         ? `<span style="color:var(--neon)">✅ já atendido</span><br>`+
           `<span style="font-size:10px;color:var(--muted)">rota existe hoje</span>`
@@ -32558,6 +32563,32 @@ function xferErrMsg(e){
     ACCEPT.payTo + ' from any wallet or exchange and paste the transaction hash in the card below ' +
     '— nothing has been charged.';
 }
+// etapa da falha -> instrução: conexão e troca de rede falham antes de qualquer assinatura; no envio,
+// a carteira já assinou e só o histórico de USDC da conta diz se houve liquidação.
+function stageErrMsg(stage, e){
+  const known = walletErrMsg(e);
+  if(known.indexOf('Error: ') !== 0) return known;
+  const raw = ((e && e.message) ? e.message : String(e)).slice(0, 120);
+  if(stage === 'connect')
+    return 'Your wallet did not connect (it said: "' + raw + '"). Nothing was signed or charged: unlock the ' +
+           'wallet, approve the connection to ' + location.host + ' and tap Pay again.';
+  if(stage === 'chain')
+    return 'Your wallet did not switch to the Base network (it said: "' + raw + '"). Nothing was signed or ' +
+           'charged: switch the wallet to Base and tap Pay again.';
+  if(stage === 'submit')
+    return 'The wallet signed, but the request to the node did not complete (' + raw + '). Before paying ' +
+           'again, check the USDC history of this account: if the payment was settled it shows there within ' +
+           'a minute; if it does not, nothing was charged.';
+  return known;
+}
+function ownErrMsg(e){
+  const known = walletErrMsg(e);
+  if(known.indexOf('Error: ') !== 0) return known;
+  const raw = ((e && e.message) ? e.message : String(e)).slice(0, 120);
+  return 'Your wallet could not sign the ownership message (it said: "' + raw + '"). No transfer was sent ' +
+         'and nothing was charged. Tap the button to try again, or buy the plan from a regular account ' +
+         '(EOA), which pays by signature with no ETH.';
+}
 function payBeacon(stage, e){
   try{
     const code = e && (e.code !== undefined ? e.code : (e.data && e.data.code));
@@ -32820,6 +32851,30 @@ function ptXferErr(e){
     'A causa mais comum é falta de ETH na Base para a taxa de rede (menos de US$ 0,01): troque uns centavos de USDC ' +
     'por ETH na Base e toque de novo, ou envie exatamente ' + ptNum(Number(BigInt(ACCEPT.amount)) / 1e6, 4) +
     ' USDC na rede Base pelo cartão de transferência manual, mais abaixo, e cole o hash.';
+}
+function ptStageErr(stage, e){
+  const known = ptWalletErr(e);
+  if(known) return known;
+  const raw = ((e && e.message) ? String(e.message) : String(e || '')).slice(0, 120);
+  if(stage === 'connect')
+    return '⚠ A carteira não conectou (ela disse: "' + raw + '"); nada foi assinado nem cobrado.\n' +
+           'Desbloqueie a carteira, aprove a conexão com ' + location.host + ' e toque em Pagar de novo.';
+  if(stage === 'chain')
+    return '⚠ A carteira não trocou para a rede Base (ela disse: "' + raw + '"); nada foi assinado nem cobrado.\n' +
+           'Mude a rede da carteira para Base e toque em Pagar de novo.';
+  if(stage === 'submit')
+    return '⚠ A carteira assinou, mas o pedido ao nó não chegou ao fim (falha de rede).\n' +
+           'Antes de pagar de novo, confira o histórico de USDC desta conta: se o pagamento foi liquidado, ele ' +
+           'aparece em até um minuto; se não aparecer, nada foi cobrado.';
+  return '';
+}
+function ptOwnErr(e){
+  const known = ptWalletErr(e);
+  if(known) return known;
+  const raw = ((e && e.message) ? String(e.message) : String(e || '')).slice(0, 120);
+  return '⚠ A carteira não assinou a prova de posse (ela disse: "' + raw + '"); nenhuma transferência foi ' +
+         'enviada e nada foi cobrado.\nToque no botão de novo, ou compre o plano de uma conta comum (EOA), que ' +
+         'paga só com assinatura e não precisa de ETH.';
 }
 function hex32(){ const b=new Uint8Array(32); crypto.getRandomValues(b);
   return '0x'+Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(''); }
@@ -33391,6 +33446,7 @@ async function payByTransfer(w, from, pre){
   if(b) b.disabled = true;
   btn.disabled = true;
   ptShow('ptBox', '');
+  let xstage = 'xfer';
   try{
     // EIP-3009 de EOA não exige ETH do comprador; plain USDC.transfer exige.
     // Reutiliza apenas o preflight recém-criado pelo fluxo principal. O botão
@@ -33423,7 +33479,9 @@ async function payByTransfer(w, from, pre){
         if(b) b.disabled = false;
         return;
       }
+      xstage = 'own';
       claim = await planOwnershipSign(w, from);
+      xstage = 'xfer';
     }
     const need = (Number(BigInt(ACCEPT.amount)) / 1e6).toFixed(4);
     setStatus((claim ? 'Step 2 of 2 \u2014 confirm' : 'Confirm') + ' in your wallet: send ' + need + ' USDC on Base to ' +
@@ -33450,11 +33508,12 @@ async function payByTransfer(w, from, pre){
       markClaimed(txh);
     }
   }catch(e){
-    setStatus(xferErrMsg(e), 'err');
-    ptShow('ptBox', ptXferErr(e));
-    payBeacon('xfer', e);
+    const own = xstage === 'own';
+    setStatus(own ? ownErrMsg(e) : xferErrMsg(e), 'err');
+    ptShow('ptBox', own ? ptOwnErr(e) : ptXferErr(e));
+    payBeacon(xstage, e);
     const mcX = document.getElementById('manualCard');
-    if(mcX){ mcX.style.border = '2px solid #f59e0b';
+    if(mcX && !own){ mcX.style.border = '2px solid #f59e0b';
              try{ mcX.scrollIntoView({behavior: 'smooth', block: 'center'}); }catch(_){} }
   }
   btn.disabled = false;
@@ -33482,14 +33541,18 @@ async function payAndFetch(retried){
   ptShow('ptBox', '');
   if (!requiredFilled()){ setStatus(PAYGATE_MSG, 'err'); btn.disabled = false; return; }
   if (!(await ensureFresh(setStatus))) return;   // v48.16.5: aba velha nunca mais assina
+  let stage = 'connect';
+  PRE_LAST = null;
   try{
     setStatus('Requesting wallet connection\u2026');
     const accounts = await w.request({method:'eth_requestAccounts'});
     const from = accounts[0];
     const chainId = parseInt(String(ACCEPT.network).split(':')[1],10);
     const chainIdHex = '0x'+chainId.toString(16);
+    stage = 'chain';
     setStatus('Switching to Base network\u2026');
     await ensureBaseChain(chainIdHex, w);
+    stage = 'check';
     setStatus('Connected ' + shortAddr(from) + ' \u2014 checking wallet compatibility and USDC balance on Base\u2026');
     const pre = await preflightWallet(from);
     if (pre && pre.insufficient){
@@ -33550,15 +33613,18 @@ async function payAndFetch(retried){
                     {name:'value',type:'uint256'},{name:'validAfter',type:'uint256'},
                     {name:'validBefore',type:'uint256'},{name:'nonce',type:'bytes32'}]},
       primaryType:'TransferWithAuthorization',domain,message:authorization};
+    stage = 'sign';
     setStatus('Waiting for signature in your wallet\u2026');
     const signature = await w.request({method:'eth_signTypedData_v4',
       params:[from,JSON.stringify(typedData)]});
+    stage = 'submit';
     const paymentPayload = {x402Version:2,scheme:'exact',network:ACCEPT.network,
       payload:{signature,authorization},accepted:ACCEPT};
     const header = btoa(JSON.stringify(paymentPayload));
     setStatus('Signature captured. Settling payment and fetching your data\u2026');
     const resp = await fetch(endpointWithParams(),{headers:{'X-PAYMENT':header,'Accept':'application/json'}});
     const body = await resp.json().catch(()=>({}));
+    stage = 'show';
     if(!resp.ok){
       const reason = String(body.reason||body.error||resp.status);
       let msg = 'Payment not accepted: ' + reason +
@@ -33591,7 +33657,10 @@ async function payAndFetch(retried){
       btn.disabled = false;
       return payAndFetch(true);
     }
-    payBeacon('sign', e); setStatus(walletErrMsg(e),'err'); ptShow('ptBox', ptWalletErr(e)); btn.disabled=false; }
+    payBeacon(stage, e);
+    setStatus(stageErrMsg(stage, e), 'err');
+    ptShow('ptBox', ptStageErr(stage, e));
+    btn.disabled=false; }
 }
 btn.addEventListener('click', function(){ return payAndFetch(false); });
 </script></body></html>"""
@@ -41462,7 +41531,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.132.0-PLANPATH"
+VERSION = "48.133.0-CLEANSHELF"
 
 
 import ipaddress as _ipaddr_w
@@ -50060,6 +50129,753 @@ def _v4132_planner_empty(txt) -> str:
     return "retorno da IA ilegível (não é o JSON pedido) — nada aplicado neste ciclo"
 
 
+def _v4133_env_int(name, default):
+    try:
+        return int(str(os.environ.get(name, "")).strip() or default)
+    except Exception:
+        return default
+
+
+# Produto da fábrica com pagamento: a fonte externa é consultada ANTES da liquidação, pela mesma
+# camada da verdade da entrega, e o produto conferido é o que sai depois de liquidar (mesma
+# requisição, uma vez só). Fonte fora: 503 sem cobrança e nada liquidado. Parâmetro informado pelo
+# comprador e recusado pela fonte (HTTP 400/404/410/422): 400/404 sem cobrança, e o produto segue
+# à venda para os outros compradores. FACTORY_PRESETTLE=0 desliga a conferência.
+_V4133_FACTORY_PRE_ON = os.environ.get("FACTORY_PRESETTLE", "1") != "0"
+_V4133_BUYER_REJECT = {400: 400, 404: 404, 410: 404, 422: 400}
+_V4133_UPSTREAM_HTTP = re.compile(r"^upstream HTTP (\d{3})\b")
+_V4133_DOWN_MAX_S = max(int(_V4120_FACTORY_DOWN_S), _v4133_env_int("FACTORY_DOWN_MAX_S", 3600))
+
+
+def _v4133_factory_owned(path) -> bool:
+    try:
+        return (bool(path) and path in (_FACTORY.get("owned") or ())
+                and callable(ENDPOINT_HANDLERS.get(path)))
+    except Exception:
+        return False
+
+
+def _v4133_buyer_params(path) -> dict:
+    """Parâmetros do produto que o comprador informou neste pedido (não vazios)."""
+    out = {}
+    try:
+        spec = (_FACTORY.get("items") or {}).get(path) or {}
+        for k in (spec.get("params") or {}):
+            v = request.args.get(k)
+            if v is not None and str(v).strip() != "":
+                out[str(k)] = str(v)[:120]
+    except Exception:
+        return {}
+    return out
+
+
+def _v4133_buyer_reject(path, detail) -> int:
+    """400/404 quando a fonte recusou um parâmetro que o comprador informou; 0 nos outros casos."""
+    m_ = _V4133_UPSTREAM_HTTP.match(str(detail or ""))
+    if not m_:
+        return 0
+    code = _V4133_BUYER_REJECT.get(int(m_.group(1)), 0)
+    return code if code and _v4133_buyer_params(path) else 0
+
+
+def _v4133_down_window(n) -> int:
+    """Espera da vitrine depois de n falhas seguidas da fonte: 5 min, 15 min, 45 min e, no máximo,
+    FACTORY_DOWN_MAX_S (1 h), com o padrão FACTORY_DOWN_GATE_S=300. Vencida a espera, um comprador
+    testa a fonte antes da liquidação (sem cobrança se ela ainda falhar)."""
+    try:
+        k = max(1, int(n or 1))
+    except Exception:
+        k = 1
+    return int(min(_V4133_DOWN_MAX_S, int(_V4120_FACTORY_DOWN_S) * (3 ** min(k - 1, 8))))
+
+
+_V4133_DOWN_MARK_PREV = _v4120_factory_down_mark
+
+
+def _v4120_factory_down_mark(path, why):  # noqa: F811
+    """Falha da fonte tira o produto da vitrine; parâmetro do comprador recusado pela fonte não tira
+    (um pedido com data inválida não derruba o produto dos outros). Cada falha seguida, sem sucesso
+    no meio e em até 24 h, soma 1 em n; o primeiro sucesso apaga a marca."""
+    try:
+        if has_request_context() and _v4133_buyer_reject(path, why):
+            return
+    except Exception:
+        pass
+    try:
+        key = f"factory:down:{path}"
+        prev = LEDGER.cache_get(key, 86400)
+        n = 1
+        if isinstance(prev, dict):
+            try:
+                n = min(99, max(1, int(prev.get("n") or 1)) + 1)
+            except Exception:
+                n = 2
+        LEDGER.cache_set(key, {"ts": int(time.time()), "why": _v4119_redact(why)[:120], "n": n})
+    except Exception:
+        _V4133_DOWN_MARK_PREV(path, why)
+
+
+def _v4133_down_rec(path):
+    try:
+        rec = LEDGER.cache_get(f"factory:down:{path}", _V4133_DOWN_MAX_S)
+    except Exception:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+_V4133_GATE_PREV = _v4120_factory_gate
+
+
+def _v4120_factory_gate(path):  # noqa: F811
+    """Fonte da fábrica fora e sem cópia boa para ESTE pedido: 503 grátis antes do 402, pela espera
+    de _v4133_down_window(n). Vencida a espera, o primeiro comprador passa pela conferência antes da
+    liquidação: se a fonte ainda falhar, ele recebe 503 sem cobrança e a espera cresce."""
+    if path not in (_FACTORY.get("owned") or ()):
+        return None
+    rec = _v4133_down_rec(path)
+    if rec is None:
+        return None
+    try:
+        fails = max(1, int(rec.get("n") or 1))
+    except Exception:
+        fails = 1
+    win = _v4133_down_window(fails)
+    age = time.time() - float(rec.get("ts") or 0)
+    if age >= win:
+        return None
+    spec = (_FACTORY.get("items") or {}).get(path) or {}
+    params = dict(spec.get("params") or {})
+    try:
+        for k in list(params):
+            v = request.args.get(k)
+            if v is not None and str(v).strip() != "":
+                params[k] = str(v)[:120]
+    except RuntimeError:
+        pass
+    target = _v4120_factory_target(spec, params)
+    if target is not None and _FACTORY_LG_ON and _v4120_factory_lg_rec(*target) is not None:
+        return None             # há cópia boa para este pedido: vende com a idade declarada
+    left = max(1, int(win - age))
+    body, code = _unavailable_body(
+        "The upstream source of this product failed its last live call and there is no recent "
+        "validated copy for these parameters, so it is not being sold right now; it is retried "
+        "automatically after the wait.", left)
+    body.update(endpoint=path, upstream_down=True, failures_in_a_row=fails)
+    return body, code
+
+
+def _v4133_factory_pre_run(path):
+    """Monta o produto da fábrica uma vez por requisição, pela camada da verdade (a mesma da
+    entrega), e guarda o resultado para a entrega depois da liquidação. Falha que não é recusa de
+    parâmetro do comprador vira 503 'unavailable' (o bônus da 1ª chamada também não é gasto)."""
+    from flask import g as _g
+    q = _v4132_qsig()
+    st = getattr(_g, "_v4132_pre", None)
+    if isinstance(st, dict) and st.get("path") == path and st.get("q") == q and "res" in st:
+        return st["res"]
+    fn = ENDPOINT_HANDLERS.get(path)
+    try:
+        res = _v4104_call(fn, path) if callable(fn) else None
+    except Exception as e:
+        log.warning(f"pré-liquidação {path}: {type(e).__name__}: {str(e)[:120]}")
+        res = {"error": "upstream_failed", "detail": type(e).__name__, "endpoint": path}
+    body, code = _v4132_split(res)
+    if (isinstance(body, dict) and _is_error_result(res) and code < 500
+            and not _v4133_buyer_reject(path, body.get("detail"))):
+        out, code = _unavailable_body(
+            "The source of this product did not deliver while this call was being prepared, so "
+            "nothing was settled or captured. Retry the same request later.",
+            _v4133_down_window((_v4133_down_rec(path) or {}).get("n") or 1))
+        out.update(endpoint=path, upstream_down=True,
+                   detail=str(body.get("detail") or body.get("error") or "")[:160])
+        res = (out, code)
+    _g._v4132_pre = {"path": path, "q": q, "res": res}
+    return res
+
+
+def _v4133_pay_doomed(path) -> bool:
+    """Pagamento que a verificação recusa de qualquer jeito (endereço em espera por pagamentos
+    inválidos, desafio x402 v2 que não existe para este endpoint, oferta alterada): a fonte não é
+    consultada antes; o 402/429 sai como sempre, sem gastar chamada da fonte."""
+    try:
+        ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "").split(",")[0].strip()
+        if ip and _verify_throttle_get(path, ip):
+            return True
+        pdata = _v4133_pay_obj(request.headers.get("X-PAYMENT") or request.headers.get("PAYMENT-SIGNATURE"))
+        try:
+            ver = int(pdata.get("x402Version", 2) or 2)
+        except Exception:
+            ver = 2
+        acc = pdata.get("accepted") if isinstance(pdata.get("accepted"), dict) else None
+        if ver < 2 or acc is None:
+            return False
+        rid = str((acc.get("extra") or {}).get("requestId") or "") if isinstance(acc.get("extra"), dict) else ""
+        if not rid:
+            return False
+        offers = _challenge_recall(path, rid)
+        if offers is None:
+            return True
+        return not any(isinstance(o, dict) and _accepted_matches_requirement(pdata, o) for o in offers)
+    except Exception:
+        return False
+
+
+_V4133_PPC_PREV = _preflight_param_check
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    try:
+        from flask import g as _g
+        _g._v4133_pay_path = path
+    except Exception:
+        pass
+    bad = _V4133_PPC_PREV(path, check_required)
+    if (bad is not None or not check_required or not _V4133_FACTORY_PRE_ON
+            or not _v4133_factory_owned(path)):
+        return bad
+    try:
+        if request.method == "HEAD" or _v4132_pay_header_garbage() or _v4133_pay_doomed(path):
+            return None
+        if _v4120_factory_gate(path) is not None:
+            return None          # vitrine fechada: _preflight_unavailable recusa sem consultar a fonte
+        res = _v4133_factory_pre_run(path)
+    except Exception as e:
+        log.debug(f"pré-liquidação {path}: {e}")
+        return None
+    body, code = _v4132_split(res)
+    if not (isinstance(body, dict) and _is_error_result(res)) or code >= 500:
+        return None
+    rc = _v4133_buyer_reject(path, body.get("detail"))
+    if not rc:
+        return None
+    out = {"status": "bad_request" if rc == 400 else "not_found", "endpoint": path,
+           "error": ("the data source rejected these parameters" if rc == 400
+                     else "the data source has no record for these parameters"),
+           "detail": str(body.get("detail") or "")[:160], "params": _v4133_buyer_params(path),
+           "charged": False, "settlement_attempted": False,
+           "note": ("No payment was captured: this was checked before settlement. "
+                    "Fix the parameters and retry."),
+           "ts": int(time.time()), "version": VERSION}
+    _v4132_pre_log(path, rc, out)
+    return out, rc
+
+
+_V4133_PFU_PREV = _preflight_unavailable
+
+
+def _preflight_unavailable(path: str):  # noqa: F811
+    if _V4133_FACTORY_PRE_ON and _v4133_factory_owned(path):
+        try:
+            from flask import g as _g
+            st = getattr(_g, "_v4132_pre", None)
+            if isinstance(st, dict) and st.get("path") == path and st.get("q") == _v4132_qsig():
+                body, code = _v4132_split(st.get("res"))
+                if isinstance(body, dict) and code >= 500:
+                    out = dict(body)
+                    try:
+                        out["retry_after_seconds"] = max(30, int(out.get("retry_after_seconds") or 120))
+                    except Exception:
+                        out["retry_after_seconds"] = 120
+                    out.update(status="unavailable", charged=False, settlement_attempted=False)
+                    _v4132_pre_log(path, 503, {"error": out.get("detail") or out.get("error")})
+                    return out, 503
+        except Exception as e:
+            log.debug(f"pré-liquidação {path}: {e}")
+    return _V4133_PFU_PREV(path)
+
+
+_V4133_MAKE_FACTORY_PREV = _make_factory_handler
+
+
+def _make_factory_handler(path):  # noqa: F811
+    """O mesmo produto da fábrica; depois da liquidação entrega o produto conferido antes dela."""
+    return _v4132_presettled(path, _V4133_MAKE_FACTORY_PREV(path))
+
+
+# Radar de demanda: caminho montado para dar 404 (sonda de conformidade de scanner, como
+# /xyz-1a2b3c4d-does-not-exist) não é pedido de produto; a varredura da fábrica já tira do catálogo
+# um produto criado num caminho de scanner, e o operador recebe um aviso no Telegram.
+_V4133_CANARY = re.compile(
+    r"(?:^|[/_.-])(?:does[-_]?not[-_]?exists?|doesnt[-_]?exists?|non[-_]?existent|"
+    r"not[-_]?exist(?:ent|ing|s)?|no[-_]such[-_](?:route|path|page|endpoint|resource|file)|"
+    r"should[-_](?:404|not[-_]?exist)|404[-_](?:test|check|probe|canary)|"
+    r"(?:random|fake|bogus)[-_](?:route|path|endpoint|page|url))(?=$|[/_.-])", re.I)
+_V4133_SCAN_PREV = _is_scan_noise
+
+
+def _v4133_canary(path) -> bool:
+    p = str(path or "")
+    return bool(_V4133_CANARY.search(p) or _V4133_CANARY.search(_v4123_path_norm(p)))
+
+
+def _v4133_is_scan_noise(path):
+    p = str(path or "")
+    return bool(_V4133_SCAN_PREV(p) or _v4133_canary(p))
+
+
+_is_scan_noise = _v4133_is_scan_noise
+
+# Páginas institucionais de site (DMCA, copyright, acessibilidade, termos, cookies...): robôs que
+# avaliam sites pedem a lista inteira, e isso não é produto de dados. Nomes ambíguos (/safety,
+# /report, /trust...) só contam como página institucional quando a maioria dos pedidos deles chegou
+# a até 2 min de pedidos de páginas institucionais (a mesma varredura, mesmo com IPs diferentes).
+_V4133_SITE_PAGES = frozenset((
+    "dmca", "copyright", "accessibility", "accessibility-statement", "takedown", "gdpr", "ccpa",
+    "do-not-sell", "do-not-sell-my-info", "cookie-policy", "cookie-settings", "cookies", "legal",
+    "legal-notice", "privacy-policy", "terms-of-service", "terms-of-use", "terms-and-conditions",
+    "tos", "eula", "acceptable-use", "acceptable-use-policy", "aup", "code-of-conduct",
+    "community-guidelines", "modern-slavery", "subprocessors", "responsible-disclosure",
+    "vulnerability-disclosure", "security-policy", "bug-bounty", "disclaimer", "report-abuse", "abuse",
+    "trust-and-safety", "trust-center", "careers", "press", "contact-us", "about-us", "imprint"))
+_V4133_SITE_AMBIG = frozenset((
+    "safety", "report", "transparency", "trust", "security", "policy", "policies", "compliance",
+    "contact", "about", "support", "help", "faq"))
+_V4133_SITE_COHORT = {"at": 0.0, "map": {}}
+_V4133_SITE_LOCK = threading.Lock()
+
+
+def _v4133_slug(path) -> str:
+    segs = [s for s in _v4123_path_norm(str(path or "")).lower().split("/") if s]
+    if len(segs) != 1:
+        return ""
+    s = segs[0]
+    for ext in (".html", ".htm"):
+        if s.endswith(ext):
+            s = s[:-len(ext)]
+    return s
+
+
+def _v4133_site_cohort_map(force: bool = False) -> dict:
+    """{caminho ambíguo: {hits, crawl_hits}} dos 7 dias; cache de 10 min por worker."""
+    import bisect
+    now = time.time()
+    if not force and now - _V4133_SITE_COHORT["at"] < 600:
+        return _V4133_SITE_COHORT["map"]
+    if not _V4133_SITE_LOCK.acquire(blocking=False):
+        return _V4133_SITE_COHORT["map"]
+    try:
+        _V4133_SITE_COHORT["at"] = now
+        names = sorted(_V4133_SITE_PAGES | _V4133_SITE_AMBIG)
+        with LEDGER._conn() as c:
+            rows = c.execute(
+                "SELECT endpoint, ts FROM requests WHERE ts>? AND kind='notfound' AND endpoint IN ("
+                + ",".join("?" * len(names)) + ")",
+                [int(now) - 7 * 86400] + ["/" + s for s in names]).fetchall()
+        site_ts, amb = [], {}
+        for ep, ts in rows:
+            s = str(ep or "").strip("/").lower()
+            if s in _V4133_SITE_PAGES:
+                site_ts.append(int(ts or 0))
+            elif s in _V4133_SITE_AMBIG:
+                amb.setdefault("/" + s, []).append(int(ts or 0))
+        site_ts.sort()
+        out = {}
+        for ep, hits in amb.items():
+            crawl = sum(1 for t in hits
+                        if bisect.bisect_right(site_ts, t + 120) - bisect.bisect_left(site_ts, t - 120) >= 2)
+            if crawl >= 2 and crawl * 2 >= len(hits):
+                out[ep] = {"hits": len(hits), "crawl_hits": crawl}
+        _V4133_SITE_COHORT["map"] = out
+    except Exception as e:
+        log.debug(f"radar de páginas institucionais: {e}")
+    finally:
+        _V4133_SITE_LOCK.release()
+    return _V4133_SITE_COHORT["map"]
+
+
+def _v4133_site_page(path) -> bool:
+    s = _v4133_slug(path)
+    if not s:
+        return False
+    if s in _V4133_SITE_PAGES:
+        return True
+    return s in _V4133_SITE_AMBIG and ("/" + s) in _v4133_site_cohort_map()
+
+
+_V4133_DEMAND_PREV = _demand_classify
+
+
+def _demand_classify(path: str) -> dict:  # noqa: F811
+    p = str(path or "")
+    try:
+        if _v4133_canary(p):
+            return {"kind": "scanner_noise", "rule": "canary_probe", "closest": [],
+                    "action": ("Sonda de teste de scanner: caminho inexistente de propósito "
+                               "(does-not-exist), para conferir o 404 — não é demanda")}
+        if not _V4133_SCAN_PREV(p) and not _route_now_live(p) and _v4133_site_page(p):
+            return {"kind": "scanner_noise", "rule": "site_page", "closest": [],
+                    "action": ("Página institucional de site (DMCA, copyright, acessibilidade, "
+                               "termos...) pedida por robô que avalia sites — não é produto de dados")}
+    except Exception as e:
+        log.debug(f"radar {p[:60]}: {e}")
+    return _V4133_DEMAND_PREV(p)
+
+
+_V4133_OPS_GUARD_PREV = _v4842_ops_path_guard
+
+
+def _v4842_ops_path_guard(action):  # noqa: F811
+    why = _V4133_OPS_GUARD_PREV(action)
+    if why or not isinstance(action, dict):
+        return why
+    k = action.get("action")
+    p = str(action.get("path") or "")
+    if k in ("queue_product", "factory_product") and p and _v4133_site_page(p) and not _route_now_live(p):
+        return "site policy page (DMCA, copyright, accessibility...), not a data product"
+    return None
+
+
+def _v4133_quarantine_notice():
+    """Produto da fábrica que a varredura tirou do catálogo por ser caminho de scanner: um aviso no
+    Telegram, uma vez por caminho (entre workers), enviado em segundo plano."""
+    try:
+        now = time.time()
+        for p, s in list((_FACTORY.get("items") or {}).items()):
+            if not (isinstance(s, dict) and s.get("status") == "quarantined"):
+                continue
+            if now - float(s.get("quarantined_ts") or 0) > 86400:
+                continue
+            if not LEDGER.cache_claim(f"factory:quarantine_tg:{p}", 30 * 86400):
+                continue
+            why = ("o nome é uma sonda de scanner (caminho inexistente de propósito, para testar o 404)"
+                   if _v4133_canary(p) else str(s.get("quarantine_reason") or "caminho de scanner"))
+            log.warning(f"🧹 FACTORY: {p} fora do catálogo — {why}")
+            _v4104_tg_async(f"🧹 FÁBRICA: {p} saiu do catálogo — {why}. Não era demanda de "
+                            f"cliente; já não aparece em get-pricing, openapi nem no manifesto x402. "
+                            f"Nada a fazer.")
+    except Exception as e:
+        log.debug(f"aviso de quarentena da fábrica: {e}")
+
+
+_V4133_RELOAD_PREV = _factory_reload
+_V4133_NOTICE = {"pending": True}
+
+
+def _factory_reload(force=False):  # noqa: F811
+    """Mesma recarga da fábrica; o aviso de quarentena sai dentro de um pedido de worker (nunca no
+    processo mestre durante a importação, antes do fork)."""
+    before = _FACTORY.get("mtime")
+    _V4133_RELOAD_PREV(force=force)
+    if force or _FACTORY.get("mtime") != before:
+        _V4133_NOTICE["pending"] = True
+    if _V4133_NOTICE["pending"] and has_request_context():
+        _V4133_NOTICE["pending"] = False
+        _v4133_quarantine_notice()
+
+
+# Aviso de checkout que falhou no navegador: a página informa a etapa exata (conexão, troca para a
+# rede Base, pré-checagem, assinatura, envio ao nó, exibição, assinatura de posse do plano), e o
+# aviso no Telegram diz em uma linha o que aquela etapa significa.
+_V4104_PAYEV_STAGES.update({"connect", "chain", "check", "submit", "show", "own"})
+_V4133_STAGE_HINT = {
+    "connect": "Parou ao conectar a carteira (eth_requestAccounts), antes de qualquer assinatura: "
+               "nada foi assinado nem cobrado.",
+    "chain": "Parou ao trocar a carteira para a rede Base (wallet_switchEthereumChain), antes de "
+             "qualquer assinatura: nada foi assinado nem cobrado.",
+    "check": "Parou na pré-checagem de conta e saldo no navegador, antes de qualquer assinatura: "
+             "nada foi assinado nem cobrado.",
+    "sign": "A carteira não assinou a autorização de pagamento (EIP-3009): nada foi cobrado.",
+    "submit": "A carteira assinou, mas o envio ao nó não terminou no navegador (rede). Se o nó "
+              "chegou a liquidar, a venda aparece no ledger; se não, nada foi cobrado.",
+    "show": "O nó respondeu; a falha foi ao mostrar o resultado na página.",
+    "own": "A carteira não assinou a prova de posse do plano (personal_sign): nenhuma "
+           "transferência foi enviada e nada foi cobrado.",
+}
+_V4133_STAGE_RE = re.compile(r" · etapa ([a-z]{2,8}) · ")
+_V4133_PAYEV_TG_PREV = _v4104_payev_tg
+
+
+def _v4104_payev_tg(line: str, head: str = "🧾 Checkout falhou no navegador"):  # noqa: F811
+    try:
+        m_ = _V4133_STAGE_RE.search(str(line or ""))
+        hint = _V4133_STAGE_HINT.get(m_.group(1)) if m_ else None
+        if hint:
+            line = f"{line}\nℹ️ {hint}"
+    except Exception:
+        pass
+    return _V4133_PAYEV_TG_PREV(line, head)
+
+
+# Pagamento recusado antes da liquidação: o corpo do 402 diz exatamente o que corrigir. O
+# facilitador hospedado aceita na Solana só 3 instruções (limite, preço, TransferChecked) e nada
+# mais; 'requirement-mismatch' aponta o campo do 'accepted' que difere da oferta DESTE endpoint; a
+# falha de simulação traz o motivo que o facilitador deu (blockhash vencido, conta de token errada).
+_V4133_SVM_LAYOUT = (
+    "instruction 0 must be ComputeBudget SetComputeUnitLimit (data = 0x02 + u32 LE units, exactly 5 "
+    "bytes, no accounts; about 30000 units), instruction 1 SetComputeUnitPrice (0x03 + u64 LE, 9 bytes; "
+    "1000 microlamports works), then one SPL TransferChecked of the quoted amount to the payTo token "
+    "account and nothing else (no Memo, no System transfer, no account creation: hosted x402 "
+    "facilitators accept exactly 3 instructions); the fee payer is the facilitator feePayer from "
+    "accepts[].extra and its signature slot stays empty")
+_V4133_FAC_VERIFY_PREV = FacilitatorClient.verify
+
+
+def _v4133_fac_verify(self, payment_payload, requirements):
+    ok_, reason_, data_ = _V4133_FAC_VERIFY_PREV(self, payment_payload, requirements)
+    if not ok_:
+        try:
+            if has_request_context():
+                from flask import g as _g
+                _g._v4133_fac_msg = str((data_ or {}).get("invalidMessage") or (data_ or {}).get("message")
+                                        or "")[:240]
+        except Exception:
+            pass
+    return ok_, reason_, data_
+
+
+FacilitatorClient.verify = _v4133_fac_verify
+
+
+def _v4133_pay_obj(payment_header):
+    try:
+        raw = str(payment_header or "").strip()
+        obj = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)).decode())
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v4133_requirement_hint(payment_header) -> str:
+    """Campo a campo: o que no pagamento difere da oferta que o nó comparou (a do mesmo requestId)."""
+    pdata = _v4133_pay_obj(payment_header)
+    if not pdata:
+        return ""
+    try:
+        version = int(pdata.get("x402Version", 2) or 2)
+    except Exception:
+        version = 2
+    acc = pdata.get("accepted") if isinstance(pdata.get("accepted"), dict) else {}
+    if version >= 2 and not acc:
+        return ("x402 v2 payments must echo the chosen offer in 'accepted': copy one entry of this "
+                "endpoint's 402 accepts[] verbatim, extra included (nothing was charged).")
+    net = str(pdata.get("network") or acc.get("network") or "")
+    ce = acc.get("extra") if isinstance(acc.get("extra"), dict) else {}
+    rid = str(ce.get("requestId") or "")
+    try:
+        from flask import g as _g
+        endpoint = str(getattr(_g, "_v4133_pay_path", "") or request.path)
+        offers = _challenge_recall(endpoint, rid) if rid else None
+        if offers is None:
+            ch = _build_402(endpoint).get_json() or {}
+            offers = ch.get("acceptsV2") or ch.get("accepts") or []
+    except Exception:
+        return ""
+    same = [o for o in offers if isinstance(o, dict) and _network_matches(o.get("network", ""), net)]
+    inner = pdata.get("payload") if isinstance(pdata.get("payload"), dict) else pdata
+    auth = inner.get("authorization") if isinstance(inner, dict) else None
+    best = None
+    for o in same:
+        diffs = []
+        if version >= 2:
+            for key in ("scheme", "asset", "payTo"):
+                left, right = str(acc.get(key) or ""), str(o.get(key) or "")
+                if key != "scheme" and left.startswith("0x") and right.startswith("0x"):
+                    equal = left.lower() == right.lower()
+                else:
+                    equal = left == right
+                if not equal:
+                    diffs.append((key, left, right))
+            la, ra = _requirement_amount_atomic(acc), _requirement_amount_atomic(o)
+            if la != ra:
+                diffs.append(("amount", str(la) if la else "", str(ra)))
+            oe = o.get("extra") if isinstance(o.get("extra"), dict) else {}
+            for key in ("name", "version", "feePayer", "tag"):
+                if key in oe and key in ce and str(ce[key]) != str(oe[key]):
+                    diffs.append(("extra." + key, str(ce[key]), str(oe[key])))
+            if oe.get("requestId") and ce.get("requestId") != oe.get("requestId"):
+                diffs.append(("extra.requestId", rid, ""))
+        if isinstance(auth, dict) and _chain_for_network(o.get("network", "")) in ("base", "polygon", "arbitrum"):
+            if str(auth.get("to") or "").lower() != str(o.get("payTo") or "").lower():
+                diffs.append(("authorization.to", str(auth.get("to") or ""), str(o.get("payTo") or "")))
+            try:
+                av = int(str(auth.get("value") or "0"))
+            except Exception:
+                av = -1
+            if av != _requirement_amount_atomic(o):
+                diffs.append(("authorization.value", str(auth.get("value") or ""),
+                              str(_requirement_amount_atomic(o))))
+        if diffs and (best is None or len(diffs) < len(best)):
+            best = diffs
+    if not best:
+        return ""
+    parts = []
+    for key, left, right in best[:4]:
+        if key in ("amount", "authorization.value"):
+            try:
+                usd = (f" (this endpoint costs {int(right) / 10 ** USDC_DECIMALS:.6f} USDC; "
+                       f"each endpoint has its own price)")
+            except Exception:
+                usd = ""
+            parts.append(f"{key} {left or '(missing)'} \u2260 {right}{usd}")
+        elif key == "extra.requestId":
+            parts.append("extra.requestId " + ("missing" if not left else f"{left[:24]} is not this endpoint's")
+                         + " (echo the requestId of the 402 you are paying)")
+        else:
+            parts.append(f"{key} {left[:48] or '(missing)'} \u2260 {right[:48]}")
+    return ("Your payment does not match this endpoint's 402 offer for " + (net or "this network") + ": "
+            + "; ".join(parts) + ". Take 'accepted' verbatim (extra included) from a fresh 402 of THIS "
+            "endpoint and sign exactly that; nothing was charged.")
+
+
+def _v4133_svm_sim_hint(msg) -> str:
+    m_ = str(msg or "")
+    low = m_.lower()
+    short = re.sub(r"\s+", " ", m_)[:120]
+    if "blockhashnotfound" in low or "blockhash not found" in low:
+        return ("Solana simulation failed with BlockhashNotFound (nothing was charged): the transaction's "
+                "recent blockhash is too old or from another cluster. Fetch a fresh one from Solana "
+                "mainnet (getLatestBlockhash) right before signing and send the payment within about a "
+                "minute.")
+    ie = re.search(r'InstructionError"?\s*:\s*\[\s*"?(\d+)"?\s*,\s*"?([A-Za-z]+)', m_)
+    if ie or "invalidaccountdata" in low or "accountnotfound" in low:
+        where = f" at instruction {ie.group(1)} ({ie.group(2)})" if ie else ""
+        return ("Solana simulation failed" + where + " (nothing was charged): check the TransferChecked "
+                "accounts — source = your associated token account for the accepts[].asset mint, mint = "
+                "accepts[].asset, destination = the associated token account of accepts[].payTo for that "
+                "mint, authority = your wallet, decimals = 6. The source account must exist and hold "
+                "the amount.")
+    if "insufficient" in low:
+        return ("Solana simulation failed: not enough USDC in the source token account (nothing was "
+                "charged). Top up USDC on Solana and retry.")
+    return ("Solana simulation failed" + (f" ({short})" if short else "") + " (nothing was charged): "
+            "rebuild the transaction with a fresh blockhash and the accounts from the latest 402 accepts[].")
+
+
+_V4133_IX_NAMES = {"ComputeBudget:2": "SetComputeUnitLimit", "ComputeBudget:3": "SetComputeUnitPrice",
+                   "Token:12": "TransferChecked", "Token2022:12": "TransferChecked",
+                   "Token:3": "Transfer (must be TransferChecked)", "System:2": "System transfer",
+                   "ATA:0": "create token account", "ATA:1": "create token account"}
+_V4133_IX_WANT = ["SetComputeUnitLimit", "SetComputeUnitPrice", "TransferChecked"]
+
+
+def _v4133_svm_ix_lead(payment_header, reason) -> str:
+    """Nomeia as instruções que sobram ou faltam na transação que o cliente mandou."""
+    m_ = re.search(r"\btx=\w+\[([^\]]*)\](\+\d+)?", _svm_tx_shape(payment_header, reason) or "")
+    if not m_:
+        return ""
+    names = []
+    for item in m_.group(1).split(","):
+        prog = item.split(":", 1)[0]
+        if not item or prog == "Lighthouse":
+            continue
+        names.append(_V4133_IX_NAMES.get(item) or ("Memo" if prog.startswith("Memo") else prog))
+    more = int(m_.group(2)[1:]) if m_.group(2) else 0
+    if names == _V4133_IX_WANT and not more:
+        return ""
+    rest = list(names)
+    for w in _V4133_IX_WANT:
+        if w in rest:
+            rest.remove(w)
+    missing = [w for w in _V4133_IX_WANT if w not in names]
+    total = len(names) + more
+    out = (f"Your transaction has {total} instruction{'' if total == 1 else 's'} ("
+           + ", ".join(names) + (", \u2026" if more else "") + ")")
+    if rest:
+        out += "; remove " + ", ".join(dict.fromkeys(rest))
+    if missing:
+        out += "; add " + ", ".join(missing)
+    if not rest and not missing:
+        out += "; use this order: " + ", ".join(_V4133_IX_WANT)
+    return out + ". "
+
+
+_V4133_SVM_REASON_HINTS = (
+    ("compute_price", "SetComputeUnitPrice is not accepted: use 0x03 + u64 LE with a low price (this node's "
+                      "/pay page uses 1000 microlamports; the facilitator pays the fee)."),
+    ("amount_mismatch", "The TransferChecked amount must equal accepts[].amount of THIS endpoint (atomic units, "
+                        "6 decimals)."),
+    ("incorrect_ata", "The destination must be the associated token account of accepts[].payTo for the "
+                      "accepts[].asset mint."),
+    ("receiver_ata_not_found", "The destination must be the associated token account of accepts[].payTo for "
+                               "the accepts[].asset mint."),
+    ("sender_ata_not_found", "Your wallet has no token account for accepts[].asset: receive USDC on Solana "
+                             "first, then pay from that account."),
+    ("fee_payer_included", "The facilitator fee payer must not appear in the transfer accounts: the source is "
+                           "your token account and the authority is your wallet."),
+    ("fee_payer_transferring", "The facilitator fee payer must not appear in the transfer accounts: the source "
+                               "is your token account and the authority is your wallet."),
+    ("missing_fee_payer", "Set the transaction fee payer (account 0) to accepts[].extra.feePayer."),
+    ("not_spl_token_transfer_checked", "The third instruction must be an SPL Token TransferChecked "
+                                       "(instruction 12) for accepts[].asset."),
+    ("not_a_transfer_instruction", "The third instruction must be an SPL Token TransferChecked (instruction "
+                                   "12) for accepts[].asset."),
+)
+
+_V4133_HINT_PREV = _invalid_payment_hint
+
+
+def _invalid_payment_hint(reason, payment_header=None) -> str:  # noqa: F811
+    r = str(reason or "").lower()
+    try:
+        if "requirement-mismatch" in r:
+            h = _v4133_requirement_hint(payment_header)
+            if h:
+                return h
+        if "unknown-or-expired-challenge" in r:
+            return ("This payment echoes a requestId from an expired 402 challenge or from another "
+                    "endpoint's challenge: request a fresh 402 for THIS endpoint and sign its offer "
+                    "(nothing was charged).")
+        if "transaction_simulation_failed" in r:
+            from flask import g as _g
+            return _v4133_svm_sim_hint(getattr(_g, "_v4133_fac_msg", "") if has_request_context() else "")
+        if "invalid_exact_svm" not in r:
+            return _V4133_HINT_PREV(reason, payment_header)
+        head = "Solana exact payload rejected before settlement (no charge): "
+        if "compute_limit" in r:
+            return (_svm_cu_limit_lead(payment_header, reason) + _v4133_svm_ix_lead(payment_header, reason)
+                    + head + _V4133_SVM_LAYOUT + ". Build it with an x402 SVM client instead of "
+                    "assembling it by hand.")
+        if "instructions_length" in r or "program_not_allowed" in r:
+            return (_v4133_svm_ix_lead(payment_header, reason) + head + "wrong instruction list; "
+                    + _V4133_SVM_LAYOUT + ".")
+        if "excessive_signers" in r:
+            return (head + "too many signers. Only two are allowed: the facilitator fee payer "
+                    "(accepts[].extra.feePayer, account 0, left unsigned) and your wallet as the owner of "
+                    "the source token account.")
+        if "signature" in r:
+            shape = _svm_tx_shape(payment_header, reason)
+            sg = re.search(r"\bsigs=(\d+)/(\d+)", shape)
+            if sg and int(sg.group(1)) == 0:
+                lead = "Your transaction carries no signature: sign it with your wallet (the token owner). "
+            elif "sig0=preenchida" in shape:
+                lead = ("The fee payer slot (account 0) is signed: account 0 must be accepts[].extra.feePayer "
+                        "and stay unsigned; the facilitator signs it. ")
+            else:
+                lead = ("Your signature does not verify: sign the final message (after setting the recent "
+                        "blockhash and all instructions) with the wallet that owns the source token account. ")
+            ix = _v4133_svm_ix_lead(payment_header, reason)
+            return lead + head + "only the fee payer's signature slot stays empty." + (" " + ix.strip() if ix else "")
+        for key, text in _V4133_SVM_REASON_HINTS:
+            if key in r:
+                return "Solana exact payload rejected before settlement (no charge). " + text
+    except Exception as e:
+        log.debug(f"dica de pagamento: {e}")
+    return _V4133_HINT_PREV(reason, payment_header)
+
+
+# 429 do bloqueio de pagamentos inválidos: quem errou 3 vezes num minuto também lê o porquê e o que corrigir
+# (só o motivo do próprio endereço, nunca o de outro comprador).
+_V4133_VERIFY_PREV = _verify_payment
+
+
+def _verify_payment(endpoint, payment_header):  # noqa: F811
+    ok_, reason_, info_ = _V4133_VERIFY_PREV(endpoint, payment_header)
+    if not ok_ and isinstance(info_, dict) and info_.get("verify_throttled"):
+        try:
+            ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "").split(",")[0].strip()
+            rec = _verify_throttle_get(endpoint, ip) if ip else None
+            last = str(rec.get("reason") or "") if isinstance(rec, dict) else ""
+            if last:
+                info_ = dict(info_, last_rejection=last[:220],
+                             hint=_invalid_payment_hint(last, payment_header))
+        except Exception as e:
+            log.debug(f"motivo do bloqueio de pagamento: {e}")
+    return ok_, reason_, info_
+
+
+_factory_reload(force=True)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -50082,4 +50898,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.132.0-PLANPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.133.0-CLEANSHELF — fim do arquivo (se esta linha faltar, a copia foi cortada)
