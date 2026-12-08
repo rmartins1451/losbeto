@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.134.0-FASTFAIL.
+Current release: 48.135.0-SELFHEAL.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -17127,7 +17127,7 @@ def _mcp_origin_allowed():
 def _mcp_negotiation_headers(resp):
     if request.path in ("/mcp", "/mcp/jsonrpc", "/mcp/v1/message:send",
                         "/mcp/mcp", "/api/mcp", "/api/mcp/mcp",
-                        "/mcp/v1", "/messages"):
+                        "/mcp/v1", "/mcp/v1/mcp", "/messages"):
         resp.headers["MCP-Protocol-Version"] = MCP_PROTOCOL_VERSION
     return resp
 
@@ -26368,7 +26368,7 @@ async function reload(){
       const fraco = d.kind === "weak_signal";
       const tag = ruido
         ? `<span style="color:var(--muted)">🤖 scanner</span><br>`+
-          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : d.rule==="canary_probe" ? "sonda de teste (caminho inexistente de propósito) — não é demanda" : d.rule==="site_page" ? "página institucional de site — não é produto de dados" : "ruído filtrado — não é demanda"}</span>`
+          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : d.rule==="canary_probe" ? "sonda de teste (caminho inexistente de propósito) — não é demanda" : d.rule==="site_page" ? "página institucional de site — não é produto de dados" : d.rule==="ollama_api" ? "API do Ollama (IA local aberta) — não é demanda" : "ruído filtrado — não é demanda"}</span>`
         : resolvido
         ? `<span style="color:var(--neon)">✅ já atendido</span><br>`+
           `<span style="font-size:10px;color:var(--muted)">rota existe hoje</span>`
@@ -41558,7 +41558,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.134.0-FASTFAIL"
+VERSION = "48.135.0-SELFHEAL"
 
 
 import ipaddress as _ipaddr_w
@@ -50935,6 +50935,166 @@ def _v4133_factory_pre_run(path):  # noqa: F811
             pass
 
 
+# Fonte da fábrica morta há horas: o produto sai da vitrine sozinho (pausa automática do control plane,
+# sem trava do operador) quando a fonte falha FACTORY_DEAD_FAILS vezes seguidas (padrão 3), espalhadas
+# por pelo menos FACTORY_DEAD_SPAN_S (padrão 1 h), sem nenhum sucesso no meio. A sonda do control
+# plane testa a fonte com espera crescente e devolve o produto no primeiro sucesso: comprador, monitor
+# de uptime e indexador não esbarram num produto que não entrega.
+_V4135_DEAD_FAILS = max(2, _v4133_env_int("FACTORY_DEAD_FAILS", 3))
+_V4135_DEAD_SPAN_S = max(0, _v4133_env_int("FACTORY_DEAD_SPAN_S", 3600))
+_V4135_DOWN_MARK_PREV = _v4120_factory_down_mark
+
+
+def _v4135_dead_check(path, rec) -> bool:
+    """True quando esta chamada tirou o produto da vitrine. Registro sem 'since' (gravado antes desta
+    regra) conta como sequência longa a partir de uma falha a mais: a espera escalonada entre as
+    tentativas já separa a primeira da quarta falha em mais de 1 h."""
+    try:
+        n = int(rec.get("n") or 0)
+        last = int(rec.get("ts") or 0)
+        since = rec.get("since")
+    except Exception:
+        return False
+    if since is None:
+        if n < _V4135_DEAD_FAILS + 1:
+            return False
+        span_txt = ""
+    else:
+        span = max(0, last - int(since))
+        if n < _V4135_DEAD_FAILS or span < _V4135_DEAD_SPAN_S:
+            return False
+        span_txt = f" em {span / 3600.0:.1f} h"
+    if path not in BASE_PRICES or path in _ops_paused():
+        return False
+    reason = (f"a fonte falhou {n} vezes seguidas{span_txt}, sem nenhum sucesso no meio "
+              f"(última: {str(rec.get('why') or '')[:90]}) — nada foi cobrado")
+    applied, _msg = _ops_pause(path, reason, "factory-watch")
+    if not applied:
+        return False
+    if TG_BOT and TG_CHAT:
+        txt = (f"⏸ *AUTO-PAUSA (fonte da fábrica)*\n\n`{path}` saiu da vitrine: "
+               f"{TelegramBot.esc(reason)}.\nCompradores, monitores e indexadores deixam de esbarrar "
+               f"nele. Sonda automática em {OPS_PAUSE_COOLDOWN_S // 60} min; volta sozinho quando a "
+               f"fonte responder.")
+        try:
+            threading.Thread(target=TG_BOT.send, args=(TG_CHAT, txt),
+                             kwargs={"buttons": [[{"text": "▶ Retomar agora",
+                                                   "callback_data": f"/ops resume {path}"}]]},
+                             daemon=True).start()
+        except Exception:
+            pass
+    return True
+
+
+def _v4120_factory_down_mark(path, why):  # noqa: F811
+    key = f"factory:down:{path}"
+    try:
+        before = LEDGER.cache_get(key, 86400)
+    except Exception:
+        before = None
+    _V4135_DOWN_MARK_PREV(path, why)
+    try:
+        rec = LEDGER.cache_get(key, 86400)
+        if not isinstance(rec, dict):
+            return
+        if isinstance(before, dict) and (rec.get("ts"), rec.get("n")) == (before.get("ts"), before.get("n")):
+            return
+        if int(rec.get("n") or 1) > 1 and isinstance(before, dict):
+            rec["since"] = int(before.get("since") or before.get("ts") or rec.get("ts") or time.time())
+        else:
+            rec["since"] = int(rec.get("ts") or time.time())
+        LEDGER.cache_set(key, rec)
+        _v4135_dead_check(path, rec)
+    except Exception as e:
+        log.debug(f"fábrica: marca de fonte fora {path}: {e}")
+
+
+_V4135_GATE_PREV = _v4120_factory_gate
+
+
+def _v4120_factory_gate(path):  # noqa: F811
+    """O primeiro pedido (até um GET sem pagamento) a um produto cuja fonte já está morta pela regra
+    acima tira o produto da vitrine e recebe o 503, sem pagar nem esperar a fonte."""
+    try:
+        if path in (_FACTORY.get("owned") or ()) and path not in _ops_paused():
+            rec = _v4133_down_rec(path)
+            if rec and _v4135_dead_check(path, rec):
+                body, code = _unavailable_body(
+                    "The upstream source of this product has failed every live call for hours, so it is "
+                    "out of the catalog until an automatic check sees it answer again; nothing is charged.",
+                    OPS_PAUSE_COOLDOWN_S)
+                body.update(endpoint=path, upstream_down=True, paused=True)
+                return body, code
+    except Exception as e:
+        log.debug(f"fábrica: portão {path}: {e}")
+    return _V4135_GATE_PREV(path)
+
+
+# Clientes de protocolo com a URL base errada: MCP em /mcp/v1/mcp (base ".../mcp/v1" + "/mcp") é
+# servido como o /mcp; o binding HTTP+JSON do A2A (".../v1/message:send") recebe a mesma resposta 501
+# com o caminho certo que o /mcp/v1/message:send já dá, em vez de um 404 que o radar contava como
+# "produto novo".
+app.add_url_rule("/mcp/v1/mcp", endpoint="mcp_streamable", methods=["POST", "GET", "DELETE", "OPTIONS"])
+_V4135_A2A_PATHS = frozenset({"/mcp/v1/v1/message:send", "/mcp/v1/v1/message:stream",
+                              "/v1/message:send", "/v1/message:stream"})
+
+
+@app.before_request
+def _v4135_a2a_paths():
+    try:
+        if request.path not in _V4135_A2A_PATHS:
+            return None
+        if request.method == "OPTIONS":
+            return ("", 204)
+        resp = jsonify({
+            "error": {"code": 501, "status": "UNSUPPORTED_OPERATION",
+                      "message": ("A2A message:send is not implemented on this node; it sells data over "
+                                  "plain HTTP with x402 and serves MCP (JSON-RPC 2.0) at /mcp."),
+                      "try": {"mcp": "POST /mcp  (JSON-RPC 2.0: initialize, tools/list, tools/call)",
+                              "catalog": "GET /.well-known/x402.json",
+                              "openapi": "GET /openapi.json",
+                              "free_samples": "GET /try"}},
+            "provider": f"Losbeto/{VERSION}"})
+        resp.status_code = 501
+        return resp
+    except Exception as e:
+        log.debug(f"a2a paths: {e}")
+        return None
+
+
+# API do Ollama (servidor de IA local: /api/generate, /api/tags...): quem pede procura um Ollama aberto
+# na internet, não compra por x402 — fica fora do radar de demanda e do backlog do CORTEX.
+_V4135_OLLAMA = re.compile(r"^/api/(generate|tags|version|ps|pull|push|show|embeddings|embed|create|copy|"
+                           r"delete|blobs)(/|$)")
+_V4135_DEMAND_PREV = _demand_classify
+
+
+def _demand_classify(path: str) -> dict:  # noqa: F811
+    p = str(path or "")
+    try:
+        if _V4135_OLLAMA.match(p) and not _route_now_live(p):
+            return {"kind": "scanner_noise", "rule": "ollama_api", "closest": [],
+                    "action": ("API do Ollama (servidor de IA local): quem pede procura um Ollama aberto, "
+                               "não compra por x402 — não é demanda")}
+    except Exception as e:
+        log.debug(f"radar {p[:60]}: {e}")
+    return _V4135_DEMAND_PREV(p)
+
+
+_V4135_OPS_GUARD_PREV = _v4842_ops_path_guard
+
+
+def _v4842_ops_path_guard(action):  # noqa: F811
+    why = _V4135_OPS_GUARD_PREV(action)
+    if why or not isinstance(action, dict):
+        return why
+    p = str(action.get("path") or "")
+    if (action.get("action") in ("queue_product", "factory_product") and p and _V4135_OLLAMA.match(p)
+            and not _route_now_live(p)):
+        return "Ollama API path (a local LLM server's API), not a data product"
+    return None
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -50957,4 +51117,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.134.0-FASTFAIL — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.135.0-SELFHEAL — fim do arquivo (se esta linha faltar, a copia foi cortada)
