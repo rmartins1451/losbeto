@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.133.0-CLEANSHELF.
+Current release: 48.134.0-FASTFAIL.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -13973,7 +13973,10 @@ def bootstrap_trust():
     base = _public_base()
     ts = int(time.time())
 
-    if request.method == "GET":
+    if request.method == "HEAD" and (request.headers.get("X-PAYMENT")
+                                     or request.headers.get("PAYMENT-SIGNATURE")):
+        return _build_402("/bootstrap-trust")   # HEAD nunca processa pagamento: só o desafio
+    if request.method in ("GET", "HEAD"):
         return jsonify({
             "service":        "Losbeto — Trust Bootstrap",
             "version":        VERSION,
@@ -14070,7 +14073,7 @@ def bootstrap_trust():
 @app.route("/referral", methods=["POST", "GET"])
 def referral():
     """Sistema de afiliados."""
-    if request.method == "GET":
+    if request.method in ("GET", "HEAD"):
         code = request.args.get("code", "").strip()
         if code:
             ref = LEDGER.get_referral(code)
@@ -37009,11 +37012,35 @@ def _factory_upstream_ok(url):
         return False, str(e)[:80]
 
 
+def _v4134_deadline_left():
+    """Segundos que restam do prazo do comprador que espera antes de pagar (None fora desse caso)."""
+    try:
+        dl = getattr(globals().get("_FACTORY_CTX"), "deadline", None)
+        return None if not dl else float(dl) - time.time()
+    except Exception:
+        return None
+
+
+def _v4134_factory_timeout():
+    """Espera de uma chamada à fonte: FACTORY_TIMEOUT_S, limitada ao que resta do prazo do comprador
+    quando a fonte é conferida antes da liquidação."""
+    t = float(globals().get("FACTORY_TIMEOUT_S") or 20)
+    left = _v4134_deadline_left()
+    return t if left is None else max(1.0, min(t, left))
+
+
+def _v4134_no_retry(slow) -> bool:
+    """Sem segunda tentativa quando o comprador espera antes de pagar e o que sobra do prazo não
+    comporta a pausa e outra chamada útil (um timeout já consome o prazo inteiro)."""
+    left = _v4134_deadline_left()
+    return left is not None and left < 5.0
+
+
 def _factory_http_get(url):
     from urllib.parse import urljoin as _uj
     hops = 0
     while True:
-        r = requests.get(url, timeout=FACTORY_TIMEOUT_S, allow_redirects=False,
+        r = requests.get(url, timeout=_v4134_factory_timeout(), allow_redirects=False,
                          headers={"User-Agent": "Losbeto-Factory/1.0 "
                                   "(+https://api.losbeto.xyz)",
                                   "Accept": "application/json"})
@@ -41531,7 +41558,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.133.0-CLEANSHELF"
+VERSION = "48.134.0-FASTFAIL"
 
 
 import ipaddress as _ipaddr_w
@@ -46491,6 +46518,8 @@ def _factory_fetch(spec, params, _allow_cache=True):  # noqa: F811
         if tentativa == 0:
             if slow and _use_cache and _v4120_factory_lg_rec(url, pick) is not None:
                 break           # já esperou um timeout inteiro: a cópia boa sai agora
+            if _v4134_no_retry(slow):
+                break           # comprador esperando antes de pagar: o 503 sai dentro do prazo
             time.sleep(2)       # respiro — transitório de fonte free costuma passar
 
     if _use_cache:
@@ -50876,6 +50905,36 @@ def _verify_payment(endpoint, payment_header):  # noqa: F811
 _factory_reload(force=True)
 
 
+# Conferência da fonte antes da liquidação com prazo: o comprador espera no máximo
+# FACTORY_PRESETTLE_BUDGET_S (padrão 15 s) pela fonte do produto. Uma tentativa que estoura o tempo não
+# é repetida e o 503 sem cobrança chega antes do timeout do cliente; falha rápida (conexão recusada,
+# 5xx imediato) ainda ganha a segunda tentativa se couber no prazo.
+def _v4134_env_float(name, default):
+    try:
+        return float(str(os.environ.get(name, "") or "").strip() or default)
+    except Exception:
+        return float(default)
+
+
+_V4134_PRESETTLE_BUDGET_S = min(60.0, max(3.0, _v4134_env_float("FACTORY_PRESETTLE_BUDGET_S", 15)))
+_V4134_PRE_RUN_PREV = _v4133_factory_pre_run
+
+
+def _v4133_factory_pre_run(path):  # noqa: F811
+    prev_dl = getattr(_FACTORY_CTX, "deadline", None)
+    try:
+        _FACTORY_CTX.deadline = time.time() + _V4134_PRESETTLE_BUDGET_S
+    except Exception:
+        pass
+    try:
+        return _V4134_PRE_RUN_PREV(path)
+    finally:
+        try:
+            _FACTORY_CTX.deadline = prev_dl
+        except Exception:
+            pass
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -50898,4 +50957,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.133.0-CLEANSHELF — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.134.0-FASTFAIL — fim do arquivo (se esta linha faltar, a copia foi cortada)
