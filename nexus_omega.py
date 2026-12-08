@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.135.0-SELFHEAL.
+Current release: 48.136.0-REALDATA.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -35855,7 +35855,9 @@ def _ops_llm_planner():
         "endpoints that already share the requested name, so that demand is already served by them: "
         "never describe such an item as unserved or without a substitute, and an alias to a similar "
         "endpoint goes to the operator for approval) and ONLY with a real, well-known, KEYLESS public JSON "
-        "upstream you are confident exists — it is probe-tested before it reaches the operator and a "
+        "upstream you are confident exists that returns real-world data (never a random, mock or test-data "
+        "generator such as randomuser.me, jsonplaceholder, reqres or dummyjson: those are vetoed) — it "
+        "is probe-tested before it reaches the operator and a "
         "failing source is vetoed; notes must be strictly entailed by the telemetry and "
         "must never call an endpoint unpriced when price_usdc is present; "
         "notes must not recommend raising or lowering any price (only adjust_price, "
@@ -38532,7 +38534,8 @@ a{color:#7dd3fc}
         body.append(
             f'<div class="card"><div class="pid">⏸ PAUSADO · há {mins} min · '
             f'{esc(kind)}</div><div class="txt">{esc(ep_)} — '
-            f'{esc(str(p_.get("reason", ""))[:160])}</div>'
+            f'{esc(str(p_.get("reason", ""))[:160])}'
+            f'{esc(_v4136_panel_probe_line(p_))}</div>'
             f'<a class="btn ok" href="/ops/panel?token={esc(token)}&resume='
             f'{esc(urllib.parse.quote(str(ep_), safe="/"))}">▶ Retomar</a></div>')
     if decisions:
@@ -38561,7 +38564,7 @@ def ops_panel():
     if not _dash_token_ok(token):
         return jsonify({"error": "forbidden",
                         "hint": "GET /ops/panel?token=<DASH_TOKEN>"}), 403
-    flash = request.args.get("flash", "").strip()[:240]
+    flash = request.args.get("flash", "").strip()[:320]
     pid = request.args.get("pid", "").strip()
     decide = request.args.get("decide", "").strip()
     resume_ep = request.args.get("resume", "").strip()[:80]
@@ -38570,7 +38573,7 @@ def ops_panel():
         log.info(f"🌐 ops-panel: resume {resume_ep} → ok={ok} {msgout}")
         return redirect("/ops/panel?" + urllib.parse.urlencode({
             "token": token,
-            "flash": (("✅ " if ok else "⚠ ") + f"{resume_ep}: {msgout}")[:200]}),
+            "flash": (("✅ " if ok else "⚠ ") + f"{resume_ep}: {msgout}")[:320]}),
             code=303)
     if pid.isdigit() and decide in ("ok", "no"):
         ok, msgout = _ops_decide(int(pid), decide == "ok", actor="web-panel")
@@ -41558,7 +41561,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.135.0-SELFHEAL"
+VERSION = "48.136.0-REALDATA"
 
 
 import ipaddress as _ipaddr_w
@@ -51095,6 +51098,418 @@ def _v4842_ops_path_guard(action):  # noqa: F811
     return None
 
 
+# Fonte que gera dados fictícios para teste de software (perfis inventados, JSON de exemplo, eco de
+# requisição, imagem de preenchimento) não vira produto: a validação recusa a proposta da fábrica, a
+# aplicação recusa a aprovação, e um produto vivo com fonte desse tipo sai do catálogo com um aviso
+# único no Telegram. Vender dado inventado como dado real engana o comprador.
+_V4136_SYNTHETIC_HOSTS = (
+    "randomuser.me", "typicode.com", "reqres.in", "dummyjson.com", "fakerapi.it",
+    "fakestoreapi.com", "random-data-api.com", "namefake.com", "mockapi.io", "mocky.io",
+    "beeceptor.com", "httpbin.org", "postman-echo.com", "dummyapi.io", "api.escuelajs.co",
+    "randomapi.com", "mockaroo.com", "fakejson.com", "json-generator.com",
+    "dummy.restapiexample.com", "picsum.photos", "loripsum.net", "baconipsum.com",
+    "thispersondoesnotexist.com", "uinames.com", "pravatar.cc")
+
+
+def _v4136_synthetic_source(url) -> str:
+    """Motivo curto quando a fonte é um gerador de dados fictícios; '' para fonte de dado real."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(url or "").strip()).hostname or "").lower().rstrip(".")
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    for h in _V4136_SYNTHETIC_HOSTS:
+        if host == h or host.endswith("." + h):
+            return (f"a fonte {host} gera dados fictícios para teste de software (registros "
+                    f"inventados a cada chamada), não dado real para vender")
+    return ""
+
+
+_V4136_OPS_GUARD_PREV = _v4842_ops_path_guard
+
+
+def _v4842_ops_path_guard(action):  # noqa: F811
+    why = _V4136_OPS_GUARD_PREV(action)
+    if why or not isinstance(action, dict):
+        return why
+    if action.get("action") == "factory_product":
+        return _v4136_synthetic_source(action.get("upstream")) or None
+    return None
+
+
+_V4136_SWEPT = set()
+_V4136_RELOAD_PREV = _factory_reload
+
+
+def _v4136_quarantine_file(paths) -> bool:
+    """Marca no arquivo da fábrica os produtos vivos com fonte fictícia. True quando gravou."""
+    try:
+        disk = _ops_read_json(_FACTORY_FILE, {})
+    except Exception:
+        return False
+    if not isinstance(disk, dict):
+        return False
+    changed = False
+    for p in paths:
+        s = disk.get(p)
+        if not isinstance(s, dict) or s.get("status") != "live":
+            continue
+        why = _v4136_synthetic_source(s.get("upstream"))
+        if not why:
+            continue
+        s.update({"status": "quarantined", "quarantine_reason": why,
+                  "quarantine_kind": "synthetic_source", "quarantined_ts": int(time.time())})
+        changed = True
+        log.warning(f"🧹 FACTORY QUARANTINE: {p} removido do catálogo — {why}")
+    if changed:
+        _ops_write_json(_FACTORY_FILE, disk)
+    return changed
+
+
+def _factory_reload(force=False):  # noqa: F811
+    """Mesma recarga da fábrica; produto vivo com fonte fictícia sai da vitrine (arquivo e memória)."""
+    _V4136_RELOAD_PREV(force=force)
+    try:
+        items = _FACTORY.get("items") or {}
+        bad = [p for p, s in items.items()
+               if isinstance(s, dict) and s.get("status") == "live"
+               and _v4136_synthetic_source(s.get("upstream"))]
+        if not bad:
+            return
+        fresh = [p for p in bad if p not in _V4136_SWEPT]
+        _V4136_SWEPT.update(bad)
+        if fresh and _v4136_quarantine_file(fresh):
+            _V4136_RELOAD_PREV(force=True)
+        popped = False
+        for p in bad:
+            s = (_FACTORY.get("items") or {}).get(p)
+            if isinstance(s, dict) and s.get("status") == "live":
+                s["status"] = "quarantined"
+            if p in (_FACTORY.get("owned") or set()):
+                for d in (BASE_PRICES, ENDPOINT_DESC, ENDPOINT_HANDLERS, ENDPOINT_PARAM_HINTS):
+                    d.pop(p, None)
+                _FACTORY["owned"].discard(p)
+                popped = True
+        if popped:
+            try:
+                _SPEC_CACHE.clear()
+            except Exception:
+                pass
+    except Exception as e:
+        log.debug(f"fábrica: varredura de fonte fictícia: {e}")
+
+
+_V4136_QNOTICE_PREV = _v4133_quarantine_notice
+
+
+def _v4133_quarantine_notice():  # noqa: F811
+    """Produto tirado do catálogo por fonte fictícia: aviso próprio (uma vez por caminho, entre
+    workers); os demais casos seguem o aviso da varredura de scanner."""
+    try:
+        now = time.time()
+        for p, s in list((_FACTORY.get("items") or {}).items()):
+            if not (isinstance(s, dict) and s.get("status") == "quarantined"
+                    and s.get("quarantine_kind") == "synthetic_source"):
+                continue
+            if now - float(s.get("quarantined_ts") or 0) > 86400:
+                continue
+            if not LEDGER.cache_claim(f"factory:quarantine_tg:{p}", 30 * 86400):
+                continue
+            why = str(s.get("quarantine_reason") or "fonte de dados fictícios")
+            extra = (" Quem pede /agents recebe o cartão do agente (A2A), grátis, com o caminho do "
+                     "MCP e do catálogo." if p == "/agents" and _route_now_live("/agents") else "")
+            log.warning(f"🧹 FACTORY: {p} fora do catálogo — {why}")
+            _v4104_tg_async(f"🧹 FÁBRICA: {p} saiu do catálogo — {why}. Vender dado inventado como "
+                            f"se fosse real engana o comprador e pesa contra o nó nos diretórios. "
+                            f"Proposta com fonte desse tipo é recusada na validação. Já não aparece "
+                            f"em get-pricing, openapi nem no manifesto x402.{extra}")
+    except Exception as e:
+        log.debug(f"aviso de quarentena (fonte fictícia): {e}")
+    return _V4136_QNOTICE_PREV()
+
+
+@app.route("/agents", methods=["GET", "HEAD"])
+def _v4136_agents_card():
+    """Listagem de agentes pedida por clientes de protocolo de agente: o cartão A2A deste nó, que
+    aponta o MCP, o catálogo e os preços."""
+    from flask import redirect as _r
+    return _r("/.well-known/agent.json", code=308)
+
+
+# Caminhos A2A que o nó responde com a orientação 501 (MCP, catálogo, amostras) contam como rota
+# atendida: saem do backlog do planejador, do resumo do CORTEX e do radar de demanda.
+_V4136_ROUTE_LIVE_PREV = _route_now_live
+
+
+def _route_now_live(path: str) -> bool:  # noqa: F811
+    try:
+        rp = str(path or "").strip().split("#", 1)[0].split("?", 1)[0]
+        if rp in _V4135_A2A_PATHS:
+            return True
+    except Exception:
+        pass
+    return _V4136_ROUTE_LIVE_PREV(path)
+
+
+# Sonda de retomada: prazo curto (OPS_PROBE_BUDGET_S, padrão 12 s) para produto da fábrica, uma sonda
+# por produto de cada vez entre workers, falha recente reaproveitada por OPS_PROBE_REUSE_S (padrão
+# 15 s) e o motivo da falha em palavras (fonte que não respondeu, recusou a conexão ou devolveu HTTP
+# de erro). Cliques repetidos no painel não prendem os workers do gunicorn esperando a fonte.
+_V4136_PROBE_BUDGET_S = max(3, min(30, _v4133_env_int("OPS_PROBE_BUDGET_S", 12)))
+_V4136_PROBE_REUSE_S = max(0, min(300, _v4133_env_int("OPS_PROBE_REUSE_S", 15)))
+_V4136_HOST_RE = re.compile(r"host='([^']+)'")
+_V4136_HTTP_RE = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def _v4136_probe_reason(endpoint, status, data) -> str:
+    body = data if isinstance(data, dict) else {}
+    err = body.get("error")
+    if isinstance(err, dict):
+        err = err.get("message") or err.get("status") or ""
+    err = str(err or body.get("status") or "").strip()
+    det = " ".join(str(body.get(k) or "").strip()
+                   for k in ("detail", "reason", "message", "upstream_error")).strip()
+    host = ""
+    mh = _V4136_HOST_RE.search(det)
+    if mh:
+        host = mh.group(1)
+    else:
+        try:
+            from urllib.parse import urlparse
+            spec = (_FACTORY.get("items") or {}).get(endpoint) or {}
+            host = (urlparse(str(spec.get("upstream") or "")).hostname or "").lower()
+        except Exception:
+            host = ""
+    src = f"a fonte {host}" if host else "a fonte"
+    low = det.lower()
+    if "timed out" in low or "timeout" in low:
+        return f"{src} não respondeu a tempo (timeout)"
+    if ("connection" in low or "max retries" in low or "name or service" in low
+            or "failed to resolve" in low or "refused" in low):
+        return f"{src} recusou ou derrubou a conexão"
+    mc = _V4136_HTTP_RE.search(det)
+    if mc:
+        return f"{src} respondeu HTTP {mc.group(1)}"
+    if "sem json" in low or ("json" in low and "upstream" in low):
+        return f"{src} respondeu sem JSON"
+    if det:
+        return det[:110]
+    if err:
+        return err[:110]
+    return f"HTTP {status}" if status else "sem resposta"
+
+
+def _v4136_probe_run(endpoint):
+    h = ENDPOINT_HANDLERS.get(endpoint)
+    if not h:
+        return False, "sem handler registrado"
+    params = dict(ENDPOINT_PARAM_HINTS.get(endpoint, {}))
+    try:
+        raw = _batch_exec(h, params)
+        status, data = _batch_unpack(raw)
+        if _is_error_result(raw) or (status and status >= 500):
+            return False, _v4136_probe_reason(endpoint, status, data)
+        return True, f"status {status or 200}"
+    except Exception as e:
+        return False, _v4136_probe_reason(endpoint, None, {"detail": _v4119_redact(e)})
+
+
+def _ops_probe(endpoint):  # noqa: F811
+    """Sonda de retomada: executa o handler real com os parâmetros de exemplo. Sucesso = entregou,
+    sem erro sinalizado; falha = o motivo em palavras."""
+    res_key, lock_key = f"ops:probe_res:{endpoint}", f"ops:probe_lock:{endpoint}"
+    last = None
+    if _V4136_PROBE_REUSE_S:
+        try:
+            last = LEDGER.cache_get(res_key, _V4136_PROBE_REUSE_S)
+        except Exception:
+            last = None
+    if isinstance(last, dict) and last.get("ok") is False and last.get("msg"):
+        age = max(0, int(time.time() - float(last.get("ts") or 0)))
+        return False, f"{last.get('msg')} (sonda feita há {age} s)"
+    try:
+        mine = LEDGER.cache_claim(lock_key, _V4136_PROBE_BUDGET_S + 10)
+    except Exception:
+        mine = True
+    if not mine:
+        return False, "outra sonda deste produto está em andamento; o resultado sai em segundos"
+    ctx = globals().get("_FACTORY_CTX")
+    factory = ctx is not None and endpoint in (_FACTORY.get("owned") or ())
+    prev_dl = getattr(ctx, "deadline", None) if ctx is not None else None
+    prev_probe = getattr(ctx, "probe", False) if ctx is not None else False
+    try:
+        if factory:
+            # sonda honesta: a fonte precisa responder agora (a cópia guardada não conta como entrega)
+            ctx.deadline = time.time() + _V4136_PROBE_BUDGET_S
+            ctx.probe = True
+        ok, msg = _v4136_probe_run(endpoint)
+    finally:
+        if ctx is not None:
+            ctx.deadline = prev_dl
+            ctx.probe = prev_probe
+        try:
+            with LEDGER.lock, LEDGER._conn() as cn:
+                cn.execute("DELETE FROM cache WHERE key=?", (lock_key,))
+        except Exception:
+            pass
+    if ok and factory:
+        try:
+            _v4120_factory_down_clear(endpoint)
+        except Exception:
+            pass
+    try:
+        LEDGER.cache_set(res_key, {"ok": bool(ok), "msg": str(msg)[:160], "ts": int(time.time())})
+    except Exception:
+        pass
+    return ok, msg
+
+
+_V4136_RESUME_PREV = _ops_resume
+
+
+def _ops_resume(endpoint, actor, probe=True):  # noqa: F811
+    """Mesma retomada; quando a sonda falha, a resposta diz o que acontece em seguida e a pausa
+    guarda o motivo da última sonda (painel e /ops/status)."""
+    ok, msg = _V4136_RESUME_PREV(endpoint, actor, probe=probe)
+    if ok or not str(msg).startswith("sonda falhou"):
+        return ok, msg
+    try:
+        _ops_control_reload()
+        rec = (_OPS_CONTROL.get("paused") or {}).get(endpoint)
+        if not isinstance(rec, dict):
+            return ok, msg
+        why = str(msg).split(":", 1)[-1].strip()
+        if why and not why.startswith("outra sonda"):
+            rec["last_probe"] = why[:120]
+            _OPS_CONTROL["paused"][endpoint] = rec
+            _ops_control_save()
+        if rec.get("hold"):
+            tail = "segue fora da vitrine (pausa do operador); nada é cobrado"
+        else:
+            left = int(float(rec.get("probe_after") or 0) - time.time())
+            nxt = (f"nova sonda automática em ~{max(1, (left + 59) // 60)} min" if left > 0
+                   else "nova sonda automática no próximo ciclo")
+            tail = f"segue fora da vitrine, nada é cobrado; {nxt} e volta sozinho quando a fonte responder"
+        return ok, f"{msg} — {tail}"
+    except Exception as e:
+        log.debug(f"ops resume (mensagem): {e}")
+        return ok, msg
+
+
+def _v4136_panel_probe_line(rec) -> str:
+    """Linha extra do cartão PAUSADO do painel: última sonda e quando sai a próxima."""
+    try:
+        parts = []
+        lp = str((rec or {}).get("last_probe") or "").strip()
+        if lp:
+            parts.append(f"última sonda: {lp[:110]}")
+        if not (rec or {}).get("hold"):
+            left = int(float((rec or {}).get("probe_after") or 0) - time.time())
+            parts.append(f"próxima sonda automática em ~{max(1, (left + 59) // 60)} min" if left > 0
+                         else "próxima sonda automática no próximo ciclo")
+        return ("\n" + " · ".join(parts)) if parts else ""
+    except Exception:
+        return ""
+
+
+# Reply ao aviso de pausa no Telegram: "retomar" testa a fonte agora e devolve o produto à vitrine se
+# ela responder; "manter" deixa fora até o operador retomar; outro texto recebe as duas opções. O
+# caminho sai do botão "▶ Retomar agora" do próprio aviso ou do texto "<caminho> saiu da vitrine".
+_V4136_TG_RESUME_RE = re.compile(
+    r"^\W*(?:(?:pode|ok|sim|por favor|pfv|pls|please)[\s,!.]+)?"
+    r"(?:retom\w*|volt\w*|relig\w*|reativ\w*|despaus\w*|resume|unpause|libera\w*)\b", re.I)
+_V4136_TG_KEEP_RE = re.compile(r"^\W*(?:mant[eé]\w*|segur\w*|hold|keep)\b", re.I)
+_V4136_TG_PATH_RE = re.compile(r"(?m)^[^\w/]*?(/[A-Za-z0-9][A-Za-z0-9_./:-]{0,100})`?\s+saiu da vitrine")
+_V4136_TG_BTN_RE = re.compile(r"^/ops resume (/\S{1,100})$")
+
+
+def _v4136_pause_notice_path(rt):
+    """Caminho do produto citado num aviso de pausa do bot (None se a mensagem não é um)."""
+    if not isinstance(rt, dict):
+        return None
+    frm = rt.get("from")
+    if isinstance(frm, dict) and frm.get("is_bot") is False:
+        return None
+    cand = None
+    try:
+        for row in ((rt.get("reply_markup") or {}).get("inline_keyboard") or []):
+            for b in (row or []):
+                mm = _V4136_TG_BTN_RE.match(str((b or {}).get("callback_data") or "").strip())
+                if mm:
+                    cand = mm.group(1)
+                    break
+            if cand:
+                break
+    except Exception:
+        cand = None
+    if not cand:
+        txt = str(rt.get("text") or rt.get("caption") or "")
+        if "PAUSA" not in txt.upper():
+            return None
+        mm = _V4136_TG_PATH_RE.search(txt)
+        cand = mm.group(1) if mm else None
+    if not cand:
+        return None
+    cand = cand.rstrip(".,;:`")
+    if cand in _ops_paused() or cand in BASE_PRICES:
+        return cand
+    return None
+
+
+def _v4136_tg_pause_reply(bot, msg, text, path, reply_to):
+    chat_id = msg["chat"]["id"]
+    log.info(f"📨 TG in: chat={chat_id} text=\"{text[:60]}\" reply_to={reply_to} via=pause:{path}")
+    _tg_inbox_record({"ts": int(time.time()), "chat": str(chat_id), "text": text[:80],
+                      "reply_to": reply_to, "via": f"pause:{path}"})
+    p = TelegramBot.esc(path)
+    if _V4136_TG_RESUME_RE.match(text):
+        ok, out = _ops_resume(path, "operator", probe=True)
+        if ok:
+            bot.send(chat_id, f"▶ `{p}` de volta à vitrine — a sonda testou a fonte agora e ela entregou.")
+        elif out == "não está pausado":
+            bot.send(chat_id, f"ℹ️ `{p}` não está pausado: já está à venda.")
+        else:
+            bot.send(chat_id, f"⏸ `{p}`: {TelegramBot.esc(out)}")
+        return
+    if _V4136_TG_KEEP_RE.match(text):
+        if path not in _ops_paused():
+            bot.send(chat_id, f"ℹ️ `{p}` já voltou à vitrine. Para tirar de novo: `/ops pause {p}`.")
+            return
+        ok, out = _ops_pause(path, "mantido fora pelo operador (reply no Telegram)", "operator")
+        bot.send(chat_id, (f"⏸ `{p}` fica fora da vitrine até você retomar (`/ops resume {p}` ou o "
+                           f"painel)." if ok else f"ℹ️ `{p}`: {TelegramBot.esc(out)}"))
+        return
+    bot.send(chat_id, f"ℹ️ Este é o aviso de pausa de `{p}`. Responda *retomar* para testar a fonte "
+                      f"agora (volta à vitrine se ela responder) ou *manter* para deixar fora até "
+                      f"você decidir. Sem resposta, a sonda automática cuida disso sozinha.")
+
+
+_V4136_TG_HANDLE_PREV = TelegramBot._handle
+
+
+def _v4136_tg_handle(self, msg):
+    try:
+        if isinstance(msg, dict) and _v4126_tg_owner(msg.get("chat")):
+            text = str(msg.get("text") or "").strip()
+            rt = msg.get("reply_to_message")
+            if text and not text.startswith("/") and isinstance(rt, dict):
+                reply_to = rt.get("message_id")
+                if (reply_to is not None and not _chat_sid_from_tg(reply_to)
+                        and _ops_pid_by_tgmsg(reply_to) is None):
+                    path = _v4136_pause_notice_path(rt)
+                    if path:
+                        _v4136_tg_pause_reply(self, msg, text, path, reply_to)
+                        return None
+    except Exception as e:
+        log.warning(f"tg reply ao aviso de pausa: {e}")
+    return _V4136_TG_HANDLE_PREV(self, msg)
+
+
+TelegramBot._handle = _v4136_tg_handle
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -51117,4 +51532,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.135.0-SELFHEAL — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.136.0-REALDATA — fim do arquivo (se esta linha faltar, a copia foi cortada)
