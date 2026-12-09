@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.136.0-REALDATA.
+Current release: 48.137.0-FINALITY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -19745,12 +19745,12 @@ def _ml_score_current_hour() -> dict:
             last = getattr(_ml_score_current_hour, "_last_alert", 0)
             if sev == "buyer" and time.time() - last > 6 * 3600:
                 _ml_score_current_hour._last_alert = time.time()
-                _notify_telegram(
+                _notify_telegram(_v4137_anomaly_text(
                     f"🧠 *ANOMALIA OPERACIONAL*\n\n"
                     f"Última hora fora do padrão (score {score}):\n"
                     f"• requests: {cur[0]} · IPs: {cur[1]}\n"
                     f"• vendas: {cur[2]} · receita: ${cur[3]:.4f} · pagadores: {cur[4]}\n\n"
-                    f"IsolationForest treinado em {_ML_IF['n']}h do próprio node.")
+                    f"IsolationForest treinado em {_ML_IF['n']}h do próprio node.", _hs))
             (log.info if sev == "house" else log.warning)(f"🧠 ANOMALIA: {out}")
         return out
     except Exception as e:
@@ -38549,6 +38549,7 @@ a{color:#7dd3fc}
                         f"{esc(d_.get('action'))} {esc(d_.get('target'))} "
                         f"· há {age}h · {esc(d_.get('by'))}"
                         + (" · já retomado (à venda)" if ended else "")
+                        + esc(_v4137_decision_note(d_))
                         + (f" · {esc(str(d_.get('why'))[:110])}" if d_.get("why") else "")
                         + "</div>")
         body.append("</div>")
@@ -41561,7 +41562,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.136.0-REALDATA"
+VERSION = "48.137.0-FINALITY"
 
 
 import ipaddress as _ipaddr_w
@@ -51380,7 +51381,7 @@ def _ops_resume(endpoint, actor, probe=True):  # noqa: F811
         rec = (_OPS_CONTROL.get("paused") or {}).get(endpoint)
         if not isinstance(rec, dict):
             return ok, msg
-        why = str(msg).split(":", 1)[-1].strip()
+        why = re.sub(r"\s*\(sonda feita há \d+ s\)\s*$", "", str(msg).split(":", 1)[-1].strip())
         if why and not why.startswith("outra sonda"):
             rec["last_probe"] = why[:120]
             _OPS_CONTROL["paused"][endpoint] = rec
@@ -51402,7 +51403,7 @@ def _v4136_panel_probe_line(rec) -> str:
     """Linha extra do cartão PAUSADO do painel: última sonda e quando sai a próxima."""
     try:
         parts = []
-        lp = str((rec or {}).get("last_probe") or "").strip()
+        lp = re.sub(r"\s*\(sonda feita há \d+ s\)", "", str((rec or {}).get("last_probe") or "")).strip()
         if lp:
             parts.append(f"última sonda: {lp[:110]}")
         if not (rec or {}).get("hold"):
@@ -51510,6 +51511,246 @@ def _v4136_tg_handle(self, msg):
 TelegramBot._handle = _v4136_tg_handle
 
 
+# Algorand: a prova do settle consulta o algod (/v2/transactions/pending/{txid}) quando o Indexer
+# ainda não enxerga a transação. A Algorand tem finalidade imediata e o algod responde por qualquer
+# transação confirmada nas últimas ~1000 rodadas; o Indexer chega segundos depois. Só a confirmação
+# conta: transferência única de USDC (ASA do desafio) para o payTo, no valor exato, sem close-to nem
+# clawback, rodada recente. Resposta negativa ou ilegível do algod não decide nada: vale o Indexer,
+# como sempre (o pagamento fica pendente e o reconciliador conclui).
+_V4137_ALGO_ROUND_S = 2.8
+_V4137_ALGOD_TIMEOUT_S = 3
+_V4137_TXID_RE = re.compile(r"^[A-Z2-7]{52}$")
+_V4137_ADDR_RE = re.compile(r"^[A-Z2-7]{58}$")
+
+
+def _v4137_algo_pk(addr):
+    """Chave pública (32 bytes) de um endereço Algorand com checksum válido; None se inválido."""
+    a = str(addr or "").strip()
+    if not _V4137_ADDR_RE.match(a):
+        return None
+    try:
+        raw = base64.b32decode(a + "======")
+    except Exception:
+        return None
+    if len(raw) != 36:
+        return None
+    pk = raw[:32]
+    try:
+        if hashlib.new("sha512_256", pk).digest()[-4:] != raw[32:]:
+            return None
+    except ValueError:
+        pass
+    return pk
+
+
+def _v4137_algo_addr(pk):
+    """Endereço Algorand (base32 com checksum) de uma chave pública; '' se não der para montar."""
+    if not isinstance(pk, (bytes, bytearray)) or len(pk) != 32:
+        return ""
+    try:
+        chk = hashlib.new("sha512_256", bytes(pk)).digest()[-4:]
+    except ValueError:
+        return ""
+    return base64.b32encode(bytes(pk) + chk).decode().rstrip("=")
+
+
+def _v4137_algo_bytes(value):
+    """Endereço como vem no JSON do algod (base64 dos 32 bytes) ou como endereço de 58 caracteres."""
+    s = str(value or "").strip()
+    if not s:
+        return b""
+    if _V4137_ADDR_RE.match(s):
+        return _v4137_algo_pk(s) or b""
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except Exception:
+        return b""
+    return raw if len(raw) == 32 else b""
+
+
+def _v4137_algod_verify(txid, requirement, max_age=0):
+    """Prova do settle Algorand pelo algod. (True, 'ok', prova) só com confirmação e transferência exata."""
+    txid = str(txid or "").strip()
+    if not _V4137_TXID_RE.match(txid):
+        return False, "bad-txid", {}
+    req = requirement or {}
+    want_atomic = _requirement_amount_atomic(req)
+    try:
+        want_asset = int(str(req.get("asset") or "0"))
+    except Exception:
+        return False, "invalid-requirement", {}
+    want_pk = _v4137_algo_pk(req.get("payTo"))
+    if want_atomic <= 0 or want_asset <= 0 or not want_pk:
+        return False, "invalid-requirement", {}
+    base = str(ALGOD_URL or "").rstrip("/")
+    if not base:
+        return False, "rpc-error", {}
+    try:
+        r = requests.get(f"{base}/v2/transactions/pending/{txid}", timeout=_V4137_ALGOD_TIMEOUT_S)
+    except Exception:
+        return False, "rpc-error", {}
+    if r.status_code == 404:
+        return False, "tx-not-found", {}
+    if not r.ok:
+        return False, "rpc-error", {}
+    try:
+        data = r.json()
+    except Exception:
+        return False, "rpc-error", {}
+    if not isinstance(data, dict):
+        return False, "rpc-error", {}
+    if str(data.get("pool-error") or "").strip():
+        return False, "tx-failed", {"settlement_seen": True}
+    try:
+        confirmed = int(data.get("confirmed-round") or 0)
+    except Exception:
+        confirmed = 0
+    if confirmed <= 0:
+        return False, "tx-not-found", {}
+    matches = []
+
+    def visit(node, depth=0):
+        if depth > 8 or not isinstance(node, dict):
+            return
+        stx = node.get("txn")
+        t = stx.get("txn") if isinstance(stx, dict) else None
+        if isinstance(t, dict) and t.get("type") == "axfer":
+            amt = t.get("aamt")
+            try:
+                aid = int(t.get("xaid") or 0)
+            except Exception:
+                aid = 0
+            if (isinstance(amt, int) and not isinstance(amt, bool) and amt == want_atomic
+                    and aid == want_asset and _v4137_algo_bytes(t.get("arcv")) == want_pk):
+                matches.append(t)
+        for inner in (node.get("inner-txns") or []):
+            visit(inner, depth + 1)
+
+    visit(data)
+    if len(matches) != 1:
+        return False, "transfer-proof-count", {"matching_transfers": len(matches),
+                                               "required_atomic": want_atomic, "settlement_seen": True}
+    t = matches[0]
+    if t.get("aclose") or t.get("asnd") or int(data.get("asset-closing-amount") or 0) > 0:
+        return False, "asset-close", {"settlement_seen": True}
+    payer = _v4137_algo_addr(_v4137_algo_bytes(t.get("snd")))
+    if not payer:
+        return False, "rpc-error", {}
+    if max_age:
+        try:
+            st = requests.get(f"{base}/v2/status", timeout=_V4137_ALGOD_TIMEOUT_S).json() or {}
+            last = int(st.get("last-round") or 0)
+        except Exception:
+            last = 0
+        if last <= 0:
+            return False, "rpc-error", {}
+        if (last - confirmed) * _V4137_ALGO_ROUND_S > float(max_age):
+            return False, "tx-too-old", {"settlement_seen": True}
+    return True, "ok", {"payer": payer, "received_atomic": want_atomic,
+                        "received_usd": want_atomic / 1_000_000, "block_number": confirmed,
+                        "proof": "algorand-algod"}
+
+
+_V4137_CHAIN_VERIFY_PREV = _v4842_chain_verify
+
+
+def _v4842_chain_verify(tx_sig, requirement, max_age):  # noqa: F811
+    out = _V4137_CHAIN_VERIFY_PREV(tx_sig, requirement, max_age)
+    try:
+        if (isinstance(out, tuple) and len(out) >= 2 and not out[0] and out[1] == "tx-not-found"
+                and _chain_for_network((requirement or {}).get("network", "")) == "algorand"):
+            alt = _v4137_algod_verify(tx_sig, requirement, max_age)
+            if alt[0]:
+                try:
+                    loud = LEDGER.cache_claim("algod:proof:log", 3600)
+                except Exception:
+                    loud = False
+                (log.info if loud else log.debug)(
+                    f"⚡ algorand: settle {str(tx_sig)[:12]}… confirmado pelo algod (rodada "
+                    f"{alt[2].get('block_number')}) antes do Indexer — entrega na mesma chamada "
+                    f"(as próximas desta hora ficam em DEBUG)")
+                return alt
+    except Exception as e:
+        log.debug(f"algorand algod (prova do settle): {e}")
+    return out
+
+
+def _v4137_decision_note(d) -> str:
+    """Nota do histórico do painel: produto da fábrica aplicado que hoje está fora do catálogo."""
+    try:
+        if not isinstance(d, dict) or d.get("action") != "factory_product" or d.get("status") != "applied":
+            return ""
+        spec = (_FACTORY.get("items") or {}).get(str(d.get("target") or ""))
+        if not isinstance(spec, dict):
+            return ""
+        st = str(spec.get("status") or "")
+        if st == "live":
+            return ""
+        if st == "quarantined":
+            why = str(spec.get("quarantine_reason") or "")
+            if spec.get("quarantine_kind") == "synthetic_source":
+                label = "fonte de dados fictícios"
+            elif "scanner" in why or "protocol" in why:
+                label = "caminho de scanner, não é produto"
+            elif "static public page" in why:
+                label = "página pública, não é produto"
+            else:
+                label = "quarentena"
+            return f" · fora do catálogo ({label})"
+        if st == "retired":
+            return " · fora do catálogo (licença da fonte)"
+        return f" · fora do catálogo ({st or 'sem status'})"
+    except Exception:
+        return ""
+
+
+def _v4137_hour_outside(hour_epoch=0):
+    """Pagadores de fora da casa na hora fechada: [(pagador, vendas, usd)], maior receita primeiro."""
+    h = hour_epoch or (int(time.time()) // 3600 - 1) * 3600
+    with LEDGER._conn() as c:
+        rows = c.execute("SELECT amount, payer, source, tx_sig FROM revenue WHERE ts>=? AND ts<?",
+                         (h, h + 3600)).fetchall()
+    agg = {}
+    for amount, payer, source, tx in rows:
+        if classify_payer(payer or "", source or "", tx or "") in ("operator-test", "self-sweep"):
+            continue
+        p = str(payer or "").strip()
+        n, usd = agg.get(p, (0, 0.0))
+        agg[p] = (n + 1, usd + float(amount or 0.0))
+    return sorted(((p, n, round(u, 6)) for p, (n, u) in agg.items()), key=lambda x: (-x[2], x[0]))
+
+
+def _v4137_anomaly_text(text, hs=None):
+    """Alerta de ANOMALIA com a conta da hora: quanto foi da casa e quem pagou de fora (com o /casa
+    pronto quando é uma carteira só), para o operador reconhecer na hora as próprias compras."""
+    try:
+        out = _v4137_hour_outside()
+        hs = hs if isinstance(hs, dict) else {}
+        lines = []
+        if int(hs.get("sales") or 0) > 0:
+            lines.append(f"• da casa: {int(hs.get('house_sales') or 0)}/{int(hs['sales'])} vendas · "
+                         f"${float(hs.get('house_revenue') or 0.0):.4f}")
+        if out:
+            def ab(p):
+                return f"{p[:6]}…{p[-4:]}" if len(p) > 14 else (p or "?")
+            lines.append("• fora da casa: " + ", ".join(f"{ab(p)} ({n}× · ${u:.4f})" for p, n, u in out[:3])
+                         + (f" e mais {len(out) - 3}" if len(out) > 3 else ""))
+            if len(out) == 1 and out[0][0]:
+                lines.append(f"Se essa carteira é sua, envie /casa {out[0][0]} — ela sai da receita "
+                             f"orgânica e as compras dela param de disparar este alerta.")
+            elif any(p for p, _n, _u in out[:3]):
+                lines.append("Alguma dessas carteiras é sua? /casa <endereço> tira da receita orgânica.")
+        if not lines:
+            return text
+        marker = "\n\nIsolationForest"
+        if marker in text:
+            return text.replace(marker, "\n" + "\n".join(lines) + marker, 1)
+        return text + "\n" + "\n".join(lines)
+    except Exception as e:
+        log.debug(f"anomalia (conta da hora): {e}")
+        return text
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -51532,4 +51773,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.136.0-REALDATA — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.137.0-FINALITY — fim do arquivo (se esta linha faltar, a copia foi cortada)
