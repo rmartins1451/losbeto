@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.137.0-FINALITY.
+Current release: 48.138.0-CLEARPATH.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -23195,7 +23195,7 @@ def _chat_ai_worker(sid: str, texto: str, curto: str, hist_n: int, ua: str):
             c.close()
         if ultimo_op and (time.time() - ultimo_op) < 12 * 3600:
             tag = "👤 *você já estava na thread* — IA em silêncio"
-            _tg_send_capture(f"💬 `[{curto}]` {texto[:600]}\n\n{tag}")
+            _tg_send_capture(f"💬 `[{curto}]` {TelegramBot.esc(texto[:600])}\n\n{tag}")
             return
         resposta, escalou = _chat_ai_reply(texto, _v4126_chat_context(hist, texto))
     except Exception:
@@ -23203,14 +23203,14 @@ def _chat_ai_worker(sid: str, texto: str, curto: str, hist_n: int, ua: str):
     if resposta and not escalou:
         _chat_add(sid, "ai", resposta)
         tag = "🤖 *IA respondeu*"
-        extra = f"\n\n🤖 {resposta[:600]}"
+        extra = f"\n\n🤖 {TelegramBot.esc(resposta[:600])}"
     else:
         _v4126_chat_handoff(sid, texto)
     _tg_id = _tg_send_capture(
         f"💬 *Visitante no site* `[{curto}]` — {tag}\n\n"
-        f"{texto[:700]}{extra}\n\n"
+        f"{TelegramBot.esc(texto[:700])}{extra}\n\n"
         f"— mensagem #{hist_n} desta sessão\n"
-        f"— {('agente/SDK' if _is_bot(ua) else 'navegador')} · {ua[:44]}\n\n"
+        f"— {('agente/SDK' if _is_bot(ua) else 'navegador')} · {TelegramBot.esc(ua[:44])}\n\n"
         f"*Para assumir:* dê REPLY nesta mensagem (ou `/r {curto} ...`)")
     if _tg_id:
         _chat_tg_map(_tg_id, sid)
@@ -23371,7 +23371,7 @@ def chat_send():
     except Exception:
         _tg_id = _tg_send_capture(
             f"💬 *Visitante no site* `[{curto}]`\n\n"
-            f"{texto[:700]}\n\n— mensagem #{hist} desta sessão\n\n"
+            f"{TelegramBot.esc(texto[:700])}\n\n— mensagem #{hist} desta sessão\n\n"
             f"*Para responder:* dê REPLY nesta mensagem "
             f"(ou `/r {curto} sua resposta`)")
         if _tg_id:
@@ -33529,6 +33529,10 @@ async function payByTransfer(w, from, pre){
 
 
 async function ensureBaseChain(chainIdHex, w){
+  try{ const cur = await Promise.race([w.request({method:'eth_chainId'}),
+         new Promise(function(r){ setTimeout(function(){ r(null); }, 1500); })]);
+       const cs = String(cur == null ? '' : cur).toLowerCase();
+       if(cs && parseInt(cs, cs.indexOf('0x') === 0 ? 16 : 10) === parseInt(chainIdHex, 16)) return; }catch(_){}
   try{ await w.request({method:'wallet_switchEthereumChain',params:[{chainId:chainIdHex}]}); }
   catch(e){ if(e && e.code===4902){
     await w.request({method:'wallet_addEthereumChain',params:[{chainId:chainIdHex,
@@ -35822,7 +35826,7 @@ def _ops_llm_planner():
                  "quarantined_now") or [],
              "paused_now": {e: (str(p.get("reason") or "")
                                 + (" [operator hold: never propose resume]"
-                                   if p.get("hold") else ""))
+                                   if p.get("hold") else _v4138_paused_tag(p)))
                             for e, p in paused.items()}}
     prompt = (
         "You are the autonomous operations planner of a pay-per-call API node "
@@ -39972,7 +39976,8 @@ def _chat_ai_worker(sid, texto, curto, hist_n, ua):  # noqa: F811
                 quem = cc["name"] or "visitante"
                 meio = cc["email"] or cc["phone"]
                 _tg_send_capture(f"📇 *Contato capturado* `[{curto}]`\n\n"
-                                 f"{quem} — {meio}\n\nAgora sua resposta também sai por email.")
+                                 f"{TelegramBot.esc(quem)} — {TelegramBot.esc(meio)}\n\n"
+                                 f"Agora sua resposta também sai por email.")
         except Exception:
             pass
     _CHAT_AI_WORKER_ORIG_CONTACT(sid, texto, curto, hist_n, ua)
@@ -40011,9 +40016,9 @@ def _chat_add(sid, who, text, ip="", ua=""):  # noqa: F811
                         if sent:
                             _CHAT_ADD_ORIG_CONTACT(sid, "system",
                                 "📧 This reply was also sent to your email.")
-                            _tg_send_capture(f"📧 Resposta também enviada por email para {cc['email']} `[{curto}]`")
+                            _tg_send_capture(f"📧 Resposta também enviada por email para {TelegramBot.esc(cc['email'])} `[{curto}]`")
                         else:
-                            _tg_send_capture(f"⚠️ Email NÃO enviado para {cc['email']} `[{curto}]` — "
+                            _tg_send_capture(f"⚠️ Email NÃO enviado para {TelegramBot.esc(cc['email'])} `[{curto}]` — "
                                              f"confira SMTP_HOST/USER/PASS nas Variables.")
                     except Exception:
                         pass
@@ -41562,7 +41567,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.137.0-FINALITY"
+VERSION = "48.138.0-CLEARPATH"
 
 
 import ipaddress as _ipaddr_w
@@ -51751,6 +51756,39 @@ def _v4137_anomaly_text(text, hs=None):
         return text
 
 
+# Planejador: pausa automática (error-watch, fábrica, pré-gate) cuja última sonda de retomada falhou
+# não vira proposta de "retomar". A varredura devolve o endpoint à vitrine sozinha quando a sonda
+# entrega; retomar por proposta só repetiria a mesma sonda (e tomaria o tempo do operador). Sem sonda
+# feita ainda, a proposta continua possível; pausa do operador segue fora do alcance do planejador.
+def _v4138_auto_pause_note(rec) -> str:
+    """Última sonda falha de uma pausa automática (texto curto); '' quando não se aplica."""
+    if not isinstance(rec, dict) or rec.get("hold"):
+        return ""
+    lp = re.sub(r"\s*\(sonda feita há \d+ s\)", "", str(rec.get("last_probe") or "")).strip()
+    return lp[:110]
+
+
+def _v4138_paused_tag(rec) -> str:
+    lp = _v4138_auto_pause_note(rec)
+    return (f" [automatic pause; last resume probe failed: {lp}; the probe brings it back by itself "
+            f"when the source answers - never propose resume]" if lp else "")
+
+
+_V4138_OPS_VALIDATE_PREV = _ops_validate
+
+
+def _ops_validate(action, candidates):  # noqa: F811
+    try:
+        if isinstance(action, dict) and action.get("action") == "resume_endpoint":
+            lp = _v4138_auto_pause_note(_ops_paused().get(str(action.get("endpoint") or "")))
+            if lp:
+                return False, (f"pausa automática com a sonda falhando (última: {lp}) — volta sozinha "
+                               f"quando a fonte responder; retomar agora só repetiria a sonda")
+    except Exception as e:
+        log.debug(f"ops validate (retomada): {e}")
+    return _V4138_OPS_VALIDATE_PREV(action, candidates)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -51773,4 +51811,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.137.0-FINALITY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.138.0-CLEARPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
