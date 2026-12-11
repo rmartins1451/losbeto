@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.138.0-CLEARPATH.
+Current release: 48.139.0-TRUEMINT.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -503,7 +503,7 @@ ENDPOINT_DESC = {
     "/global-macro":    "One-shot global macro snapshot: market regime, forex and crypto sentiment combined for cross-asset agents.",
 
     "/jupiter-swap":    "Jupiter swap quote with the best DEX route and expected slippage for a given pair and size, so an agent can price execution before committing.",
-    "/rugcheck":        "Solana token rug-pull screening: mint and freeze authority, liquidity lock, holder concentration and the specific red flags found.",
+    "/rugcheck":        "Solana token rug-pull screening: mint and freeze authority read from the mint account itself, Token-2022 red flags (permanent delegate, transfer hook, transfer fee), metadata mutability and the share of supply in the 10 largest token accounts, with each red flag found and what was not checked.",
     "/pump-monitor":    "Freshest token launches across DEXs with initial triage. Memecoin radar for sniper agents.",
     "/defi-yield":      "Top DeFi yield pools ranked by APY and TVL across Solana DEXs, refreshed live, with the pool address for each row.",
     "/swarm-vote":      "Consensus vote across the peer node swarm: how independent nodes read the same market right now, and how wide the disagreement is.",
@@ -537,7 +537,7 @@ ENDPOINT_DESC = {
     "/insider-track":   "Insider tracking on new launches: which wallets entered before the crowd, how early, and what that pattern historically preceded.",
     "/mev-flow":        "Jito bundle flow, tip floor and MEV pressure on Solana: what it currently costs to get included, and where the extraction is concentrated.",
     "/portfolio-copilot": "AI portfolio copilot: best DeFi yields, market regime, credit profile and allocation mode in one premium response.",
-    "/launch-risk":     "FLAGSHIP: real-time token launch risk brief — on-chain checks (mint authority, holder concentration), DEX liquidity and an AI verdict (AVOID / WATCH / SIZE).",
+    "/launch-risk":     "FLAGSHIP: real-time token launch risk brief — on-chain checks (mint and freeze authority, holder concentration), DEX liquidity and an AI verdict (AVOID / WATCH / SIZE).",
     "/forex-arbitrage": "Triangular FX arbitrage scanner across major crosses, flagging spreads above 0.01% with the exact leg sequence to execute.",
 
     "/council":         "Council of Five: five specialised AI agents (risk, regime, launches, liquidity, contrarian) vote in parallel, then a chairman synthesises the consensus. Multi-agent market view in one call.",
@@ -5817,7 +5817,7 @@ class Brain:
     @staticmethod
     def launch_risk():
         ts = int(time.time())
-        target = request.args.get("token", "").strip()
+        target = _v4139_launch_target()
 
         candidates = []
         if not target:
@@ -5835,18 +5835,9 @@ class Brain:
         checks, score = {}, 50  # 0 = seguro, 100 = fuja
 
         try:
-            if HELIUS_KEY:
-                r = requests.post(
-                    f"https://mainnet.helius-rpc.com/?api-key={HELIUS_KEY}",
-                    json={"jsonrpc": "2.0", "id": 1, "method": "getAsset",
-                          "params": {"id": target}}, timeout=8)
-                if r.ok:
-                    asset = r.json().get("result", {}) or {}
-                    renounced = not bool(asset.get("authorities", []))
-                    mutable = asset.get("mutable", True)
-                    checks["mint_authority_renounced"] = renounced
-                    checks["metadata_mutable"] = mutable
-                    score += (-15 if renounced else 20) + (10 if mutable else -5)
+            _auth = _v4139_launch_authority(target)
+            checks.update(_auth["checks"])
+            score += _auth["score_delta"]
         except Exception as e:
             log.warning(f"launch_risk helius: {e}")
 
@@ -5917,6 +5908,7 @@ class Brain:
         if not brief:
             brief = (f"Risk {score}/100 ({verdict}). "
                      + ("Mint authority NOT renounced. " if checks.get("mint_authority_renounced") is False else "")
+                     + ("Freeze authority active. " if checks.get("freeze_authority_renounced") is False else "")
                      + (f"Liquidity ${(checks.get('liquidity_usd') or 0):,}. " if "liquidity_usd" in checks else "")
                      + ("No socials found. " if checks.get("has_socials") is False else "")
                      + ("Recommendation: AVOID." if score >= 55 else
@@ -6567,7 +6559,7 @@ ENDPOINT_PARAM_HINTS.update({
     "/deep-think":        {"topic": "BTC outlook 30 days"},
     "/geo-alpha":         {"market": "BR"},
     "/trust-hash":        {"endpoint": "/fear-greed"},
-    "/launch-risk":       {"token": "SOL"},
+    "/launch-risk":       {"token": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"},
     "/launch-sniper":     {"token": "SOL"},
     "/portfolio-copilot": {"wallet": "GEhr9HCFTRDjanMg435frSgCVwVZYpNoPrEkmNBnFHFE"},
     "/starter-pack":      {"wallet": "GEhr9HCFTRDjanMg435frSgCVwVZYpNoPrEkmNBnFHFE"},
@@ -6588,6 +6580,15 @@ _PARAM_DESC = {
     "address": "Wallet address — Solana base58 or EVM 0x",
     "format": "Response format (json)",
 }
+
+_V4139_PARAM_DESC_EP = {
+    ("/launch-risk", "token"): ("Solana token mint address (base58); omit it to analyze the freshest "
+                                "Solana launch"),
+}
+
+
+def _v4139_param_desc(endpoint, k):
+    return _V4139_PARAM_DESC_EP.get((endpoint, k)) or _PARAM_DESC.get(k, f"{k} parameter")
 
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "Losbeto Market Intelligence")[:32]
 
@@ -6679,7 +6680,7 @@ def _bazaar_blob(endpoint: str) -> dict:
             "tags": _service_tags(endpoint),
             "provider": {"name": SERVICE_NAME, "url": _public_base()},
         }
-    props = {k: {"type": "string", "description": _PARAM_DESC.get(k, f"{k} parameter")}
+    props = {k: {"type": "string", "description": _v4139_param_desc(endpoint, k)}
              for k in params}
     _req_params = sorted(k for k in params if k != "format")
     return {
@@ -8750,7 +8751,7 @@ def _build_402(endpoint: str, price_override: float = None):
         }
     _hints = ENDPOINT_PARAM_HINTS.get(endpoint, {})
     _props = {k: {"type": "string",
-                  "description": _PARAM_DESC.get(k, f"{k} parameter"),
+                  "description": _v4139_param_desc(endpoint, k),
                   "example": v}
               for k, v in _hints.items() if k != "format"}
     _bs402 = ENDPOINT_BODY_SCHEMAS.get(endpoint) if "ENDPOINT_BODY_SCHEMAS" in globals() else None
@@ -16379,7 +16380,7 @@ def manifest_x402_alias():
         "updated":      full.get("updated"),
         "openapi":      f"{base}/openapi.json",
         "docs":         f"{base}/llms-full.txt",
-        "contact":      "roberto.martins622@gmail.com",
+        "contact":      "__CONTACT_EMAIL__",
         "ownershipProofs": full.get("ownershipProofs"),
         "node":         full.get("node"),
     }
@@ -16501,7 +16502,7 @@ def manifest_x402():
         "updated":         datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "openapi":         f"{base}/openapi.json",
         "docs":            f"{base}/llms-full.txt",
-        "contact":         "roberto.martins622@gmail.com",
+        "contact":         "__CONTACT_EMAIL__",
         "version":         2,
         "ownershipProofs": [WALLET.solana_address],
         "resources":       resources,
@@ -16550,7 +16551,7 @@ def _mcp_legacy_tools_list() -> list:
             if k == "format":
                 continue
             props[k] = {"type": "string",
-                        "description": _PARAM_DESC.get(k, f"{k} parameter"),
+                        "description": _v4139_param_desc(p, k),
                         "examples": [example]}
         price = get_dynamic_price(p)
         tools.append({
@@ -18547,7 +18548,7 @@ def manifest_sig_directory():
 def legal_terms():
     return jsonify({
         "service": "Losbeto — pay-per-call machine API (x402). No accounts, no API keys to manage: the payment is the auth.",
-        "operator": "Roberto Martins — roberto.martins622@gmail.com",
+        "operator": "Roberto Martins — __CONTACT_EMAIL__",
         "pricing": "Fixed public list prices advertised in each 402 body; incentives are post-payment only, never pre-payment discounts.",
         "data_disclaimer": "Market data and AI output are informational; not financial advice.",
         "transparency": {"receipts": "https://api.losbeto.xyz/receipts",
@@ -18559,7 +18560,7 @@ def legal_terms():
 @app.route("/support")
 def support_info():
     return jsonify({
-        "contact": "roberto.martins622@gmail.com",
+        "contact": "__CONTACT_EMAIL__",
         "issues": "https://github.com/rmartins1451/losbeto/issues",
         "docs": {"agents": "https://api.losbeto.xyz/agents.json",
                   "llms_txt": "https://api.losbeto.xyz/llms.txt",
@@ -18601,7 +18602,7 @@ def acp_discovery():
                         "mcp":  "https://api.losbeto.xyz/mcp"},
         "free_tier": {"llm": "https://api.losbeto.xyz/llm/free?q=... (5 calls/day per IP)",
                        "samples": "https://api.losbeto.xyz/try"},
-        "contact": "roberto.martins622@gmail.com",
+        "contact": "__CONTACT_EMAIL__",
         "ts": int(time.time())})
 
 _INTEGRATE_SYSTEM = (
@@ -24029,8 +24030,9 @@ def _build_openapi():
                             "description": "Proposal ID",
                             "schema": {"type": "string", "example": "prop-001"}}],
         "/rugcheck":      [{"name": "token", "in": "query", "required": False,
-                            "description": "Token address to check",
-                            "schema": {"type": "string", "example": "4k3D..."}}],
+                            "description": "Token mint address to check (alias of mint)",
+                            "schema": {"type": "string",
+                                       "example": "So11111111111111111111111111111111111111112"}}],
         "/sinais":        [{"name": "timeframe", "in": "query", "required": False,
                             "description": "Signal timeframe",
                             "schema": {"type": "string", "enum": ["1h","4h","1d"], "example": "1h"}}],
@@ -24762,7 +24764,7 @@ def launch_risk_preview():
         "fresh_solana_launches": fresh[:5],
         "what_you_get_in_full": [
             "risk_score 0-100 + verdict (LOW/MEDIUM/HIGH/EXTREME)",
-            "on-chain checks: mint authority, mutability, holder concentration",
+            "on-chain checks: mint and freeze authority (read from the mint account), metadata mutability, holder concentration",
             "DEX: liquidity USD, volume, pair age, socials",
             "AI brief (4 frases) com recomendação AVOID/WATCH/SMALL-SIZE-ONLY",
         ],
@@ -29770,7 +29772,7 @@ def build_transparency() -> dict:
             "with its age.",
             "Operator test purchases are labelled 'operator-test' in /receipts.",
         ],
-        "contact": "roberto.martins622@gmail.com",
+        "contact": "__CONTACT_EMAIL__",
     }
     blob = json.dumps(doc, sort_keys=True, separators=(",", ":"), default=str)
     doc["sha256"] = hashlib.sha256(blob.encode()).hexdigest()
@@ -29858,7 +29860,7 @@ def fidelity_json():
                     "required_response_fields. No guessing, no false negatives."),
         "free_probes_never_charge": True,
         "rate_limit_rpm_per_ip": RL_RPM_IP,
-        "contact_on_failure": "roberto.martins622@gmail.com",
+        "contact_on_failure": "__CONTACT_EMAIL__",
         "scorecard": f"{base}/scorecard.json",
         "endpoints": specs,
         "generated_at": datetime.now(timezone.utc).isoformat(
@@ -30212,7 +30214,7 @@ def challenge_entry_json():
         },
         "source": "https://github.com/rmartins1451/losbeto",
         "operator": {"name": "Roberto Martins",
-                     "email": "roberto.martins622@gmail.com"},
+                     "email": "__CONTACT_EMAIL__"},
         "generated_at": datetime.now(timezone.utc).isoformat(
             timespec="seconds").replace("+00:00", "Z"),
         "version": VERSION,
@@ -30326,7 +30328,7 @@ def agents_json():
         "info": {"title": f"{BRAND_NAME} — market intelligence for autonomous agents",
                  "description": V45_POSITIONING,
                  "version": VERSION},
-        "contact": {"email": "roberto.martins622@gmail.com", "url": base},
+        "contact": {"email": "__CONTACT_EMAIL__", "url": base},
         "sources": [{"id": "losbeto-api", "path": f"{base}/openapi.json"}],
         "payment": {
             "protocol": "x402 (HTTP 402 payment challenge)",
@@ -34228,7 +34230,7 @@ app.add_url_rule("/signup", "signup_paid",
 @app.route("/.well-known/security.txt")
 @app.route("/security.txt")
 def security_txt():
-    txt = ("Contact: mailto:roberto.martins622@gmail.com\n"
+    txt = ("Contact: mailto:__CONTACT_EMAIL__\n"
            f"Contact: {_public_base()}/support\n"
            "Expires: " + time.strftime("%Y-%m-%dT%H:%M:%SZ",
                time.gmtime(time.time() + 180 * 86400)) + "\n"
@@ -34307,7 +34309,7 @@ def _losbeto_config_dict() -> dict:
             "samples": f"{base}/try",
             "preview_param": "?preview=1 where free_preview is advertised",
         },
-        "contact": "roberto.martins622@gmail.com",
+        "contact": "__CONTACT_EMAIL__",
         "ts": int(time.time()),
     }
 
@@ -38752,7 +38754,7 @@ def _v48330_render(kind: str) -> str:
              f"<a href='{base}/.well-known/honest-revenue.json'>honest-revenue</a> "
              f"separates organic from operator-funded · "
              f"<a href='{base}/scorecard.json'>scorecard.json</a>"),
-            ("Contact", "Roberto Martins — roberto.martins622@gmail.com"),
+            ("Contact", "Roberto Martins — __CONTACT_EMAIL__"),
         ]
         trs = "".join(
             f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
@@ -41567,7 +41569,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.138.0-CLEARPATH"
+VERSION = "48.139.0-TRUEMINT"
 
 
 import ipaddress as _ipaddr_w
@@ -51789,6 +51791,407 @@ def _ops_validate(action, candidates):  # noqa: F811
     return _V4138_OPS_VALIDATE_PREV(action, candidates)
 
 
+# /rugcheck e /launch-risk: a autoridade de mint e a de freeze vêm da conta do mint (getAccountInfo
+# jsonParsed), a fonte canônica. A lista 'authorities' do getAsset (Helius DAS) é a autoridade de
+# atualização dos metadados — outra coisa: um token do pump.fun tem essa lista preenchida e mint/freeze
+# revogados. Metadado mutável é sinal de risco, nunca ponto a favor. Mint inválido é recusado na
+# pré-checagem, sem emitir o 402, em vez de virar a análise de outro token.
+_V4139_MINT_PARAMS = {
+    "/rugcheck": ("mint", "token", "token_address", "contract", "ca", "address"),
+    "/launch-risk": ("token", "mint", "token_address", "contract", "ca", "address"),
+}
+_V4139_WSOL_MINT = "So11111111111111111111111111111111111111112"
+_V4139_EXAMPLE_LAUNCH_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+_V4139_ISSUERS = {USDC_MINT: "Circle", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "Tether"}
+_V4139_PENALTY = {"mint_authority_active": 35, "freeze_authority_active": 25, "permanent_delegate": 35,
+                  "non_transferable": 40, "transfers_paused": 40, "transfer_hook": 15, "transfer_fee": 10,
+                  "default_frozen_accounts": 10, "pausable": 10, "metadata_mutable": 10}
+
+
+def _v4139_rpc_urls() -> list:
+    urls = [str(u) for u in SOLANA_RPCS if u]
+    if HELIUS_KEY and not any("helius-rpc.com" in u for u in urls):
+        urls.insert(0, f"https://mainnet.helius-rpc.com/?api-key={HELIUS_KEY}")
+    out = []
+    for u in urls:
+        if u not in out:
+            out.append(u)
+    return out[:3]
+
+
+def _v4139_host(url) -> str:
+    try:
+        return (urllib.parse.urlsplit(str(url)).hostname or "?").lower()
+    except Exception:
+        return "?"
+
+
+def _v4139_mint_facts(mint: str) -> dict:
+    """Mint/freeze authority, supply, decimals e extensões Token-2022 lidos da conta do mint."""
+    errors = []
+    for url in _v4139_rpc_urls()[:2]:
+        host = _v4139_host(url)
+        try:
+            res = _sol_rpc_call(url, "getAccountInfo",
+                                [mint, {"encoding": "jsonParsed", "commitment": "confirmed"}], timeout=5)
+        except Exception as e:
+            errors.append(f"{host}:{type(e).__name__}")
+            continue
+        if not isinstance(res, dict) or "value" not in res:
+            errors.append(f"{host}:schema")
+            continue
+        val = res.get("value")
+        if val is None:
+            return {"ok": False, "reason": "not_found", "rpc_host": host}
+        data = val.get("data") if isinstance(val, dict) else None
+        if not isinstance(data, dict):
+            return {"ok": False, "reason": "not_a_mint", "rpc_host": host}
+        program, parsed = data.get("program"), data.get("parsed")
+        if (program not in ("spl-token", "spl-token-2022") or not isinstance(parsed, dict)
+                or parsed.get("type") != "mint"):
+            return {"ok": False, "reason": "not_a_mint", "rpc_host": host,
+                    "program": str(program or "")[:40]}
+        info = parsed.get("info") if isinstance(parsed.get("info"), dict) else {}
+        try:
+            ma, fa = info["mintAuthority"], info["freezeAuthority"]
+            if isinstance(info["decimals"], bool) or isinstance(info["supply"], bool):
+                raise ValueError("bool")
+            supply, dec = int(str(info["supply"])), int(info["decimals"])
+        except Exception:
+            errors.append(f"{host}:schema")
+            continue
+        if ((ma is not None and not _is_valid_solana_address(str(ma)))
+                or (fa is not None and not _is_valid_solana_address(str(fa)))
+                or supply < 0 or not 0 <= dec <= 18):
+            errors.append(f"{host}:schema")
+            continue
+        exts = [{"extension": e["extension"][:40],
+                 "state": e.get("state") if isinstance(e.get("state"), dict) else {}}
+                for e in (info.get("extensions") or [])
+                if isinstance(e, dict) and isinstance(e.get("extension"), str)]
+        return {"ok": True, "rpc_host": host, "program": program, "mint_authority": ma,
+                "freeze_authority": fa, "supply_atomic": supply, "decimals": dec, "extensions": exts,
+                "source": "mint account (getAccountInfo, jsonParsed)"}
+    return {"ok": False, "reason": "rpc_unavailable", "errors": errors[:4]}
+
+
+def _v4139_asset_meta(mint: str):
+    """Metadados do Helius DAS: mutabilidade, autoridade de atualização e token_info."""
+    if not HELIUS_KEY:
+        return None
+    try:
+        r = requests.post(f"https://mainnet.helius-rpc.com/?api-key={HELIUS_KEY}",
+                          json={"jsonrpc": "2.0", "id": 1, "method": "getAsset",
+                                "params": {"id": mint}}, timeout=6)
+        if not r.ok:
+            return None
+        res = (r.json() or {}).get("result")
+        if not isinstance(res, dict):
+            return None
+        ti = res.get("token_info") if isinstance(res.get("token_info"), dict) else {}
+        meta = ((res.get("content") or {}).get("metadata") or {}) if isinstance(res.get("content"), dict) else {}
+        auths = [a.get("address") for a in (res.get("authorities") or [])
+                 if isinstance(a, dict) and isinstance(a.get("address"), str)]
+        mut = res.get("mutable")
+        return {"mutable": mut if isinstance(mut, bool) else None, "update_authorities": auths[:3],
+                "token_info": ti,
+                "symbol": str(ti.get("symbol") or (meta.get("symbol") if isinstance(meta, dict) else "")
+                              or "")[:16]}
+    except Exception:
+        return None
+
+
+def _v4139_facts_from_asset(meta):
+    """Reserva quando a conta do mint não pôde ser lida: token_info do DAS, só com as duas chaves."""
+    ti = (meta or {}).get("token_info") or {}
+    if not ("mint_authority" in ti and "freeze_authority" in ti and "decimals" in ti):
+        return None
+    ma, fa = ti.get("mint_authority") or None, ti.get("freeze_authority") or None
+    if ((ma is not None and not _is_valid_solana_address(str(ma)))
+            or (fa is not None and not _is_valid_solana_address(str(fa)))):
+        return None
+    try:
+        supply = int(ti.get("supply")) if not isinstance(ti.get("supply"), bool) else -1
+        dec = int(ti.get("decimals"))
+    except Exception:
+        return None
+    prog = str(ti.get("token_program") or "")
+    return {"ok": True, "rpc_host": "mainnet.helius-rpc.com", "mint_authority": ma, "freeze_authority": fa,
+            "supply_atomic": supply, "decimals": dec, "extensions": [],
+            "program": "spl-token-2022" if prog.startswith("TokenzQd") else "spl-token",
+            "source": "Helius DAS token_info (the mint account itself could not be read)"}
+
+
+def _v4139_largest_raw(mint: str):
+    """Saldos atômicos das maiores contas do token; ([], motivo) quando a RPC recusa ou falha."""
+    errs = []
+    for url in _v4139_rpc_urls()[:2]:
+        host = _v4139_host(url)
+        try:
+            res = _sol_rpc_call(url, "getTokenLargestAccounts", [mint, {"commitment": "confirmed"}],
+                                timeout=6)
+        except Exception as e:
+            if "Too many accounts" in str(e):
+                return [], "the RPC refuses to scan the token accounts of a mint this large"
+            errs.append(f"{host}:{type(e).__name__}")
+            continue
+        vals = res.get("value") if isinstance(res, dict) else None
+        if not isinstance(vals, list) or not vals:
+            errs.append(f"{host}:schema")
+            continue
+        amounts = []
+        for v in vals[:20]:
+            a = v.get("amount") if isinstance(v, dict) else None
+            if isinstance(a, bool) or not re.fullmatch(r"\d+", str(a if a is not None else "")):
+                amounts = []
+                break
+            amounts.append(int(str(a)))
+        if amounts:
+            return sorted(amounts, reverse=True), ""
+        errs.append(f"{host}:schema")
+    why = "largest token accounts unavailable"
+    if errs:
+        why += " (" + ", ".join(errs)[:120] + ")"
+    return [], why
+
+
+def _v4139_share(amounts, facts):
+    supply = int((facts or {}).get("supply_atomic") or 0)
+    if not amounts or supply <= 0:
+        return None
+    top1, top10 = amounts[0], sum(amounts[:10])
+    if top10 > supply:
+        return None
+    return {"top1_account_pct_of_supply": round(top1 * 100.0 / supply, 2),
+            "top10_accounts_pct_of_supply": round(top10 * 100.0 / supply, 2),
+            "accounts_considered": min(10, len(amounts))}
+
+
+def _v4139_t22_flags(exts) -> list:
+    out = []
+    for e in exts or []:
+        name, st = e.get("extension"), e.get("state") or {}
+        if name == "permanentDelegate" and st.get("delegate"):
+            out.append(("permanent_delegate", "critical",
+                        f"{str(st.get('delegate'))[:44]} can transfer or burn tokens from any holder"))
+        elif name == "nonTransferable":
+            out.append(("non_transferable", "critical", "the token cannot be transferred, so it cannot be sold"))
+        elif name == "transferHook" and st.get("programId"):
+            out.append(("transfer_hook", "warning",
+                        f"every transfer runs program {str(st.get('programId'))[:44]}, chosen by the issuer"))
+        elif name == "transferFeeConfig":
+            bps = 0
+            for k in ("newerTransferFee", "olderTransferFee"):
+                v = (st.get(k) or {}).get("transferFeeBasisPoints") if isinstance(st.get(k), dict) else None
+                if isinstance(v, int) and not isinstance(v, bool):
+                    bps = max(bps, v)
+            if bps > 0:
+                out.append(("transfer_fee", "warning", f"transfers pay a {bps / 100:.2f}% fee set by the issuer"))
+        elif name == "defaultAccountState" and str(st.get("accountState") or "").lower() == "frozen":
+            out.append(("default_frozen_accounts", "warning", "new token accounts start frozen"))
+        elif name == "pausableConfig":
+            if st.get("paused") is True:
+                out.append(("transfers_paused", "critical", "transfers of this token are paused right now"))
+            elif st.get("authority"):
+                out.append(("pausable", "warning", "the issuer can pause all transfers"))
+    return out
+
+
+def _v4139_assess(mint, facts, meta, share, share_note) -> dict:
+    issuer = _V4139_ISSUERS.get(mint)
+    flags = []
+
+    def add(flag, sev, detail):
+        flags.append({"flag": flag, "severity": sev, "detail": detail})
+
+    note_issuer = (f" — held by the regulated issuer ({issuer}), expected for a fiat-backed stablecoin"
+                   if issuer else "")
+    ma, fa = facts.get("mint_authority"), facts.get("freeze_authority")
+    if ma:
+        add("mint_authority_active", "info" if issuer else "critical",
+            f"{ma} can mint new supply at any time{note_issuer}")
+    if fa:
+        add("freeze_authority_active", "info" if issuer else "critical",
+            f"{fa} can freeze any holder's token account{note_issuer}")
+    for flag, sev, detail in _v4139_t22_flags(facts.get("extensions")):
+        add(flag, sev, detail)
+    mut = (meta or {}).get("mutable")
+    if mut is True:
+        add("metadata_mutable", "warning", "name, symbol and image can still be changed by the update authority")
+    if share:
+        t10 = share["top10_accounts_pct_of_supply"]
+        if t10 >= 50:
+            add("top10_concentration", "warning",
+                f"the 10 largest token accounts hold {t10}% of supply — pools, bonding curves and "
+                "exchanges count as accounts, so inspect who they are")
+    score = 100
+    for f in flags:
+        if f["severity"] == "info":
+            continue
+        if f["flag"] == "top10_concentration":
+            score -= 20 if share["top10_accounts_pct_of_supply"] >= 80 else 10
+        else:
+            score -= _V4139_PENALTY.get(f["flag"], 10)
+    score = max(0, min(100, score))
+    sev = {f["severity"] for f in flags}
+    level = "high" if "critical" in sev else ("medium" if "warning" in sev else "low")
+    checks = {"mint_authority_renounced": ma is None, "freeze_authority_renounced": fa is None,
+              "token_program": facts.get("program")}
+    if isinstance(mut, bool):
+        checks["mutable"] = mut
+    if share:
+        checks.update(share)
+    exts = [e.get("extension") for e in facts.get("extensions") or []]
+    if exts:
+        checks["token2022_extensions"] = exts[:12]
+    not_checked = []
+    if not isinstance(mut, bool):
+        not_checked.append({"check": "metadata_mutability", "why": "token metadata could not be read right now"})
+    if not share:
+        not_checked.append({"check": "holder_concentration", "why": share_note or "unavailable"})
+    not_checked.append({"check": "liquidity_lock",
+                        "why": "not checked here — /launch-risk reports live DEX liquidity"})
+    out = {"mint": mint, "checks": checks, "red_flags": flags, "risk_level": level, "score": score,
+           "score_scale": "0-100, higher is safer",
+           "verdict_basis": "complete" if len(not_checked) == 1 else "partial (see not_checked)",
+           "not_checked": not_checked,
+           "authority_source": facts.get("source"), "rpc_host": facts.get("rpc_host"),
+           "method": ("Mint and freeze authority come from the mint account itself; metadata mutability "
+                      "from Helius DAS; holder share is the 10 largest token accounts against the mint's "
+                      "supply. Token accounts are not unique owners."),
+           "hint": "pass ?mint=<token_address> to audit any token", "version": VERSION}
+    sym = (meta or {}).get("symbol")
+    if sym:
+        out["symbol"] = sym
+    if issuer:
+        out["issuer"] = issuer
+    return out
+
+
+def _v4139_rug_target():
+    for k in _V4139_MINT_PARAMS["/rugcheck"]:
+        v = (request.args.get(k) or "").strip()
+        if v:
+            return v, True
+    try:
+        fresh = [t for t in (Market.pump_new() or [])
+                 if t.get("chainId") == "solana" and len(t.get("tokenAddress", "")) >= 32]
+        return (fresh[0]["tokenAddress"] if fresh else USDC_MINT), False
+    except Exception:
+        return USDC_MINT, False
+
+
+def _v4139_gather(mint: str):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f1 = ex.submit(_v4139_mint_facts, mint)
+        f2 = ex.submit(_v4139_asset_meta, mint)
+        f3 = ex.submit(_v4139_largest_raw, mint)
+        return f1.result(), f2.result(), f3.result()
+
+
+def _v4139_rugcheck():
+    mint, _explicit = _v4139_rug_target()
+    ts = int(time.time())
+    if not _is_valid_solana_address(mint):
+        return ({"status": "invalid_param", "error": "invalid_param", "param": "mint",
+                 "received": mint[:48],
+                 "detail": "expects a Solana SPL token mint address (base58, 32-44 characters)",
+                 "valid_examples": [_V4139_WSOL_MINT], "ts": ts,
+                 "provider": f"Losbeto/{VERSION}"}, 400)
+    facts, meta, (amounts, share_note) = _v4139_gather(mint)
+    if not facts.get("ok") and facts.get("reason") in ("not_found", "not_a_mint"):
+        return ({"status": "invalid_param", "error": "not_a_token_mint", "mint": mint,
+                 "detail": ("This address is not an SPL token mint (no mint account found at it), so "
+                            "there is nothing to screen."),
+                 "ts": ts, "provider": f"Losbeto/{VERSION}"}, 400)
+    if not facts.get("ok"):
+        facts = _v4139_facts_from_asset(meta) or facts
+    if not facts.get("ok"):
+        return ({"status": "unavailable", "error": "rugcheck_unavailable", "mint": mint,
+                 "detail": ("The mint account could not be read right now, so its mint and freeze "
+                            "authority are unknown. No risk verdict is issued without evidence."),
+                 "retry_after_seconds": 300, "ts": ts, "provider": f"Losbeto/{VERSION}"}, 503)
+    return _v4139_assess(mint, facts, meta, _v4139_share(amounts, facts), share_note)
+
+
+Brain.rugcheck = staticmethod(_v4139_rugcheck)
+_v4104_rebind("/rugcheck", _v4139_rugcheck)
+
+
+def _v4139_launch_target() -> str:
+    for k in _V4139_MINT_PARAMS["/launch-risk"]:
+        v = (request.args.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _v4139_launch_authority(mint: str) -> dict:
+    """Checagens on-chain do /launch-risk: mint/freeze authority da conta do mint, mutabilidade
+    dos metadados só quando o DAS respondeu com o campo."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(_v4139_mint_facts, mint)
+        f2 = ex.submit(_v4139_asset_meta, mint)
+        facts, meta = f1.result(), f2.result()
+    if not facts.get("ok"):
+        facts = _v4139_facts_from_asset(meta) or facts
+    checks, delta = {}, 0
+    if facts.get("ok"):
+        ren, frz = facts.get("mint_authority") is None, facts.get("freeze_authority") is None
+        checks["mint_authority_renounced"] = ren
+        checks["freeze_authority_renounced"] = frz
+        delta += (-15 if ren else 20) + (0 if frz else 15)
+    mut = (meta or {}).get("mutable")
+    if isinstance(mut, bool):
+        checks["metadata_mutable"] = mut
+        delta += 10 if mut else -5
+    return {"checks": checks, "score_delta": delta}
+
+
+def _v4139_mint_param_problem(path):
+    names = _V4139_MINT_PARAMS.get(path)
+    if not names:
+        return None
+    for k in names:
+        raw = request.args.get(k)
+        if raw is None or not str(raw).strip():
+            continue
+        val = str(raw).strip()
+        if _is_valid_solana_address(val):
+            return None
+        base = _public_base()
+        ex = _V4139_WSOL_MINT if path == "/rugcheck" else _V4139_EXAMPLE_LAUNCH_MINT
+        pname = "mint" if path == "/rugcheck" else "token"
+        return ({"error": "invalid_param", "param": k, "received": val[:48],
+                 "detail": ("expects a Solana SPL token mint address (base58, 32-44 characters); a "
+                            "ticker such as SOL is not a mint"
+                            + ("; omit it to analyze the freshest Solana launch"
+                               if path == "/launch-risk" else "")),
+                 "valid_examples": [ex],
+                 "how_to_call": f"GET {base}{path}?{pname}={ex}",
+                 "free_preview": f"{base}{path}?preview=1",
+                 "charged": False,
+                 "note": ("No payment challenge was issued. Fix the parameter and retry — this call "
+                          f"costs ${_usd3(get_dynamic_price(path))} once the parameter is valid."),
+                 "ts": int(time.time())}, 400)
+    return None
+
+
+_V4139_PPC_PREV = _preflight_param_check
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    try:
+        bad = _v4139_mint_param_problem(path)
+        if bad is not None:
+            return bad
+    except Exception as e:
+        log.debug(f"mint param {path}: {e}")
+    return _V4139_PPC_PREV(path, check_required)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -51811,4 +52214,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.138.0-CLEARPATH — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.139.0-TRUEMINT — fim do arquivo (se esta linha faltar, a copia foi cortada)
