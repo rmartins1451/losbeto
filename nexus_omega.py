@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.139.0-TRUEMINT.
+Current release: 48.140.0-CLEANEXIT.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -35862,7 +35862,10 @@ def _ops_llm_planner():
         "never describe such an item as unserved or without a substitute, and an alias to a similar "
         "endpoint goes to the operator for approval) and ONLY with a real, well-known, KEYLESS public JSON "
         "upstream you are confident exists that returns real-world data (never a random, mock or test-data "
-        "generator such as randomuser.me, jsonplaceholder, reqres or dummyjson: those are vetoed) — it "
+        "generator such as randomuser.me, jsonplaceholder, reqres or dummyjson, and never a what-is-my-IP "
+        "echo service such as ipify or ifconfig.me, which called by this node returns this node's own IP: "
+        "those are vetoed; website page names such as /links, /friend or /kontakt are crawler noise, "
+        "never a product) — it "
         "is probe-tested before it reaches the operator and a "
         "failing source is vetoed; notes must be strictly entailed by the telemetry and "
         "must never call an endpoint unpriced when price_usdc is present; "
@@ -37732,6 +37735,7 @@ _start_background_once = _start_background_once
 
 _TG_BOOT_FILE = HOME_DIR / "tg_boot.json"
 _TG_BOOT_LOCK_FILE = HOME_DIR / "tg_boot.lock"
+_V4140_BOOT_ID = f"{int(time.time())}-{os.getpid()}"
 
 _TG_PING_WORDS = {"ok", "ping", "pong", "teste", "test", "oi", "ola", "olá",
                   "testando", "sim", "funciona", "no ar", "no-ar"}
@@ -37754,6 +37758,10 @@ def _tg_boot_ping():
                     and time.time() - float(_prev.get("ts", 0) or 0) < 900):
                 log.info("🏓 boot-ping já enviado para esta versão há menos de 15 min — não repete")
                 return
+            if _prev.get("version") == VERSION and _prev.get("boot") == _V4140_BOOT_ID:
+                log.info("🏓 boot-ping já enviado nesta subida do servidor (worker reciclado assumiu os "
+                         "laços) — não repete")
+                return
             pend = _ops_pending()
             linhas = [f"✅ *v{VERSION} online* — canal de comando no ar.", ""]
             if pend:
@@ -37770,7 +37778,8 @@ def _tg_boot_ping():
                 log.warning("🏓 boot-ping NÃO confirmado pelo Telegram; dedupe não gravado")
                 return
             _ops_write_json(_TG_BOOT_FILE, {"ts": int(time.time()),
-                                            "msg_id": mid, "version": VERSION})
+                                            "msg_id": mid, "version": VERSION,
+                                            "boot": _V4140_BOOT_ID})
             log.info(f"🏓 boot-ping enviado (msg_id={mid}) — canal auto-testável")
     except Exception as e:
         log.warning(f"boot ping: {e}")
@@ -41569,7 +41578,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.139.0-TRUEMINT"
+VERSION = "48.140.0-CLEANEXIT"
 
 
 import ipaddress as _ipaddr_w
@@ -48653,7 +48662,7 @@ def _v4127_ai_digest(window_s=86400) -> dict:
         if _V4127_DIGEST["v"] is not None and now - _V4127_DIGEST["at"] < 60:
             return _V4127_DIGEST["v"]
     ops = {"auto_applied": 0, "operator_applied": 0, "proposed": 0, "vetoed": 0, "failed": 0,
-           "notes": 0, "other": 0}
+           "notes": 0, "other": 0, "resume_probes_failed": 0}
     by_actor, latest = {}, []
     try:
         with LEDGER.lock, LEDGER._conn() as c:
@@ -48666,6 +48675,9 @@ def _v4127_ai_digest(window_s=86400) -> dict:
         kind = _v4127_audit_kind(status, detail)
         actor = str(actor or "")
         by_actor[actor] = by_actor.get(actor, 0) + 1
+        if str(action or "") == "resume_probe_failed":
+            ops["resume_probes_failed"] += 1
+            continue
         if str(action or "") == "note":
             ops["notes"] += 1
             continue
@@ -48731,7 +48743,10 @@ def _v4127_ai_digest_line(d=None) -> str:
         modo = "automático" if (d.get("pricing") or {}).get("mode") == "auto" else "consultivo"
         return (f"🧠 IA/ML 24h: aplicadas automaticamente: {o.get('auto_applied', 0)} · "
                 f"propostas para você: {o.get('proposed', 0)} · vetadas pelas travas: {o.get('vetoed', 0)} · "
-                f"falhas de execução: {o.get('failed', 0)} · anomalias: {an.get('total', 0)}"
+                f"falhas de execução: {o.get('failed', 0)}"
+                + (f" · sondas automáticas de retomada sem resposta da fonte: {o['resume_probes_failed']}"
+                   if o.get("resume_probes_failed") else "")
+                + f" · anomalias: {an.get('total', 0)}"
                 + (f" ({sev})" if sev else "") + f" · rota de IA: {rota} · "
                 f"preços decididos em vigor: {pr.get('count', 0)} (modo {modo})")
     except Exception as e:
@@ -52192,6 +52207,255 @@ def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F8
     return _V4139_PPC_PREV(path, check_required)
 
 
+# Worker do gunicorn que termina o laço normalmente (reciclagem por --max-requests, deploy) sai do
+# processo na hora em que o Python começa a encerrar as threads: sem esperar thread nenhuma, sem os
+# ganchos de encerramento de threads e sem os destrutores das bibliotecas nativas (o onnxruntime do
+# fastembed carrega estado de threads herdado do fork). Esse encerramento derruba o worker com SIGABRT
+# ou SIGSEGV, ou o prende até o WORKER TIMEOUT. O gunicorn já registrou a saída e chamou os ganchos
+# dele; o mestre e qualquer saída com erro seguem o caminho padrão do Python, com o código de saída
+# preservado.
+_V4140_PID0 = os.getpid()
+_V4140_RUN_DONE = {"ok": False}
+
+
+def _v4140_wrap_worker_run(cls) -> bool:
+    orig = cls.__dict__.get("run")
+    if orig is None or getattr(orig, "_v4140", False):
+        return False
+
+    def run(self, *a, **k):
+        try:
+            r = orig(self, *a, **k)
+        except SystemExit as e:
+            if e.code in (0, None):
+                _V4140_RUN_DONE["ok"] = True
+            raise
+        _V4140_RUN_DONE["ok"] = True
+        return r
+
+    run._v4140 = True
+    run.__wrapped__ = orig
+    cls.run = run
+    return True
+
+
+for _v4140_mod, _v4140_cls in (("gunicorn.workers.sync", "SyncWorker"),
+                               ("gunicorn.workers.gthread", "ThreadWorker")):
+    try:
+        import importlib as _v4140_il
+        _v4140_wrap_worker_run(getattr(_v4140_il.import_module(_v4140_mod), _v4140_cls))
+    except Exception:
+        pass
+
+
+def _v4140_worker_fast_exit():
+    if os.getpid() == _V4140_PID0 or not _V4140_RUN_DONE["ok"]:
+        return
+    try:
+        for h in list(logging.getLogger().handlers) + list(log.handlers):
+            try:
+                h.flush()
+            except Exception:
+                pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+_V4140_THREADING_SHUTDOWN = getattr(threading, "_shutdown", None)
+
+
+def _v4140_threading_shutdown():
+    _v4140_worker_fast_exit()
+    if _V4140_THREADING_SHUTDOWN is not None:
+        return _V4140_THREADING_SHUTDOWN()
+    return None
+
+
+_v4140_threading_shutdown._v4140 = True
+if _V4140_THREADING_SHUTDOWN is not None and not getattr(_V4140_THREADING_SHUTDOWN, "_v4140", False):
+    threading._shutdown = _v4140_threading_shutdown
+
+
+# Nomes de página de site (links, amigos, contato e institucionais em outras línguas): quem pede são
+# robôs que varrem sites atrás de páginas, não agentes comprando dado. Não entram no radar de demanda,
+# a fábrica não cria produto com esses nomes e produto vivo com esse caminho sai do catálogo.
+_V4140_SITE_EXTRA = frozenset((
+    "links", "link", "linkpartner", "linkpartners", "friend", "friends", "friendlinks",
+    "friend-links", "kontakt", "impressum", "datenschutz", "agb", "contato", "contacto", "contatti",
+    "mentions-legales", "aviso-legal", "ueber-uns", "uber-uns", "about-me", "aboutus", "contactus",
+    "guestbook", "gaestebuch", "partners", "sponsors"))
+_V4133_SITE_PAGES = frozenset(_V4133_SITE_PAGES | _V4140_SITE_EXTRA)
+
+# Fonte que só devolve o IP de quem chama (serviços "qual é o meu IP"): chamada pelo nó, responde o IP
+# do próprio servidor, o mesmo para todo comprador. Serviços de geolocalização de IP contam assim só
+# quando a URL não leva o IP do comprador.
+_V4140_ECHO_HOSTS = (
+    "ipify.org", "ifconfig.me", "ifconfig.co", "ifconfig.io", "icanhazip.com", "ipecho.net",
+    "checkip.amazonaws.com", "ident.me", "wtfismyip.com", "my-ip.io", "myip.com", "seeip.org",
+    "myexternalip.com", "ipaddress.sh", "whatismyip.akamai.com", "ip.me")
+_V4140_ECHO_NOINPUT_HOSTS = (
+    "ip-api.com", "ipinfo.io", "ipapi.co", "ipwho.is", "ipwhois.app", "freeipapi.com", "ipapi.is",
+    "geojs.io", "ipgeolocation.io", "extreme-ip-lookup.com", "ip-api.io", "ipdata.co")
+
+
+def _v4140_host_in(host: str, hosts) -> bool:
+    return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def _v4140_echo_source(url) -> str:
+    """Motivo curto quando a fonte só devolve o IP de quem chama; '' para as demais."""
+    try:
+        from urllib.parse import urlparse
+        raw = str(url or "").strip()
+        host = (urlparse(raw).hostname or "").lower().rstrip(".")
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    if _v4140_host_in(host, _V4140_ECHO_HOSTS) or (
+            _v4140_host_in(host, _V4140_ECHO_NOINPUT_HOSTS) and "{" not in raw):
+        return (f"a fonte {host} devolve o IP de quem chama: chamada pelo nó, responde o IP do próprio "
+                f"servidor, o mesmo para todo comprador, e não um dado do comprador nem do mundo")
+    return ""
+
+
+def _v4140_junk(path, spec):
+    """(tipo, motivo) de produto da fábrica que não deve ficar à venda; (None, '') quando pode."""
+    why = _v4140_echo_source((spec or {}).get("upstream")) if isinstance(spec, dict) else ""
+    if why:
+        return "echo_source", why
+    try:
+        if _v4133_site_page(path):
+            return "site_page", (f"{path} é nome de página de site (links, amigos, contato...): quem "
+                                 f"pede são robôs que varrem sites atrás de páginas, não agentes "
+                                 f"comprando dado")
+    except Exception:
+        pass
+    return None, ""
+
+
+_V4140_OPS_GUARD_PREV = _v4842_ops_path_guard
+
+
+def _v4842_ops_path_guard(action):  # noqa: F811
+    why = _V4140_OPS_GUARD_PREV(action)
+    if why or not isinstance(action, dict):
+        return why
+    if action.get("action") == "factory_product":
+        return _v4140_echo_source(action.get("upstream")) or None
+    return None
+
+
+_V4140_SWEPT = set()
+_V4140_RELOAD_PREV = _factory_reload
+
+
+def _v4140_quarantine_file(paths) -> bool:
+    try:
+        disk = _ops_read_json(_FACTORY_FILE, {})
+    except Exception:
+        return False
+    if not isinstance(disk, dict):
+        return False
+    changed = False
+    for p in paths:
+        s = disk.get(p)
+        if not isinstance(s, dict) or s.get("status") != "live":
+            continue
+        kind, why = _v4140_junk(p, s)
+        if not kind:
+            continue
+        s.update({"status": "quarantined", "quarantine_reason": why, "quarantine_kind": kind,
+                  "quarantined_ts": int(time.time())})
+        changed = True
+        log.warning(f"🧹 FACTORY QUARANTINE: {p} removido do catálogo — {why}")
+    if changed:
+        _ops_write_json(_FACTORY_FILE, disk)
+    return changed
+
+
+def _factory_reload(force=False):  # noqa: F811
+    """Mesma recarga da fábrica; produto vivo com caminho de página de site ou fonte que devolve o IP
+    de quem chama sai da vitrine (arquivo e memória)."""
+    _V4140_RELOAD_PREV(force=force)
+    try:
+        items = _FACTORY.get("items") or {}
+        bad = [p for p, s in items.items()
+               if isinstance(s, dict) and s.get("status") == "live" and _v4140_junk(p, s)[0]]
+        if not bad:
+            return
+        fresh = [p for p in bad if p not in _V4140_SWEPT]
+        _V4140_SWEPT.update(bad)
+        if fresh and _v4140_quarantine_file(fresh):
+            _V4140_RELOAD_PREV(force=True)
+        popped = False
+        for p in bad:
+            s = (_FACTORY.get("items") or {}).get(p)
+            if isinstance(s, dict) and s.get("status") == "live":
+                s["status"] = "quarantined"
+            if p in (_FACTORY.get("owned") or set()):
+                for d in (BASE_PRICES, ENDPOINT_DESC, ENDPOINT_HANDLERS, ENDPOINT_PARAM_HINTS):
+                    d.pop(p, None)
+                _FACTORY["owned"].discard(p)
+                popped = True
+        if popped:
+            try:
+                _SPEC_CACHE.clear()
+            except Exception:
+                pass
+    except Exception as e:
+        log.debug(f"fábrica: varredura de página de site / fonte de IP: {e}")
+
+
+_V4140_QNOTICE_PREV = _v4133_quarantine_notice
+
+
+def _v4133_quarantine_notice():  # noqa: F811
+    """Aviso próprio, uma vez por caminho entre workers, para produto tirado do catálogo por ser
+    página de site ou por vender o IP do servidor; os demais casos seguem os avisos anteriores."""
+    try:
+        now = time.time()
+        for p, s in list((_FACTORY.get("items") or {}).items()):
+            if not (isinstance(s, dict) and s.get("status") == "quarantined"
+                    and s.get("quarantine_kind") in ("site_page", "echo_source")):
+                continue
+            if now - float(s.get("quarantined_ts") or 0) > 86400:
+                continue
+            if not LEDGER.cache_claim(f"factory:quarantine_tg:{p}", 30 * 86400):
+                continue
+            why = str(s.get("quarantine_reason") or "não é produto de dados")
+            fim = ("Vender o IP do servidor como se fosse um dado engana o comprador. "
+                   if s.get("quarantine_kind") == "echo_source" else "Não era demanda de agente. ")
+            log.warning(f"🧹 FACTORY: {p} fora do catálogo — {why}")
+            _v4104_tg_async(f"🧹 FÁBRICA: {p} saiu do catálogo — {why}. {fim}Proposta assim é "
+                            f"recusada na validação. Já não aparece em get-pricing, openapi nem no "
+                            f"manifesto x402. Nada a fazer.")
+    except Exception as e:
+        log.debug(f"aviso de quarentena (página de site / fonte de IP): {e}")
+    return _V4140_QNOTICE_PREV()
+
+
+_V4140_DNOTE_PREV = _v4137_decision_note
+
+
+def _v4137_decision_note(d) -> str:  # noqa: F811
+    try:
+        if isinstance(d, dict) and d.get("action") == "factory_product" and d.get("status") == "applied":
+            spec = (_FACTORY.get("items") or {}).get(str(d.get("target") or ""))
+            if isinstance(spec, dict) and spec.get("status") == "quarantined":
+                k = spec.get("quarantine_kind")
+                if k == "site_page":
+                    return " · fora do catálogo (página de site, não é produto)"
+                if k == "echo_source":
+                    return " · fora do catálogo (fonte devolve o IP do servidor)"
+    except Exception:
+        pass
+    return _V4140_DNOTE_PREV(d)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -52214,4 +52478,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.139.0-TRUEMINT — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.140.0-CLEANEXIT — fim do arquivo (se esta linha faltar, a copia foi cortada)
