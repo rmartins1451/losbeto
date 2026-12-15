@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.140.0-CLEANEXIT.
+Current release: 48.141.0-ONETAP.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -36008,7 +36008,8 @@ def _ops_tg_command(bot, msg, text):
         ok, m = _ops_resume(ep, "operator", probe=True)
         bot.send(chat_id, (f"▶ `{TelegramBot.esc(ep)}` de volta à vitrine "
                            f"(sonda passou)." if ok
-                           else f"⚠ Retomada recusada: {TelegramBot.esc(m)}"))
+                           else (f"⏳ `{TelegramBot.esc(ep)}`: {TelegramBot.esc(m)}" if m == _V4141_BUSY
+                                 else f"⚠ Retomada recusada: {TelegramBot.esc(m)}")))
         return
     if verb == "price" and len(cmd) >= 3:
         ep = cmd[1] if cmd[1].startswith("/") else "/" + cmd[1]
@@ -38511,7 +38512,7 @@ def _ops_panel_html(flash, rows, decisions, token, paused=None):
                       .replace(">", "&gt;").replace('"', "&quot;"))
     body = ["""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="60">
+""" + _v4141_panel_head(token, flash) + """
 <title>losbeto · ops panel</title>
 <style>
 body{background:#0b0e14;color:#e6e9ef;font-family:-apple-system,system-ui,sans-serif;margin:0;padding:16px;max-width:640px}
@@ -38524,6 +38525,8 @@ h1{font-size:20px;margin:8px 0 4px}
 .ok{background:#16a34a;color:#fff}
 .no{background:#dc2626;color:#fff}
 .flash{background:#14532d;border:1px solid #16a34a;border-radius:10px;padding:12px;margin:12px 0;font-size:14px}
+.flash.warn{background:#3b2306;border-color:#d97706}
+.flash.wait{background:#0c2a43;border-color:#38bdf8}
 .hist{color:#8b93a7;font-size:13px;margin-top:20px}
 .hist div{padding:4px 0;border-bottom:1px solid #1c2331}
 a{color:#7dd3fc}
@@ -38531,7 +38534,7 @@ a{color:#7dd3fc}
 <h1>🤖 losbeto · painel de decisões</h1>
 <div class="sub">Um toque decide — direto no servidor, sem Telegram. Atualiza sozinho a cada 60s.</div>"""]
     if flash:
-        body.append(f'<div class="flash">{esc(flash)}</div>')
+        body.append(f'<div class="flash{_v4141_flash_kind(flash)}">{esc(flash)}</div>')
     if not rows:
         body.append('<div class="card"><div class="txt">✅ Nenhuma proposta '
                     'pendente. O node está governado.</div></div>')
@@ -38539,20 +38542,24 @@ a{color:#7dd3fc}
         body.append(
             f'<div class="card"><div class="pid">PROPOSTA #{pid_} · há '
             f'{age_h}h</div><div class="txt">{esc(desc)}</div>'
-            f'<a class="btn ok" href="/ops/panel?token={esc(token)}&decide=ok&pid={pid_}">✅ Aplicar</a>'
-            f'<a class="btn no" href="/ops/panel?token={esc(token)}&decide=no&pid={pid_}">❌ Recusar</a>'
+            f'<a class="btn ok" href="/ops/panel?token={esc(token)}&decide=ok&pid={pid_}" '
+            f'data-busy="⏳ aplicando…" onclick="return _v4141Tap(this)">✅ Aplicar</a>'
+            f'<a class="btn no" href="/ops/panel?token={esc(token)}&decide=no&pid={pid_}" '
+            f'data-busy="⏳ recusando…" onclick="return _v4141Tap(this)">❌ Recusar</a>'
             f'</div>')
     for ep_, p_ in sorted((paused or {}).items()):
         mins = int((time.time() - float(p_.get("ts", 0) or 0)) // 60)
         kind = ("pausa do operador — só volta quando você retomar" if p_.get("hold")
                 else "pausa automática — a sonda retoma sozinha quando entregar")
         body.append(
-            f'<div class="card"><div class="pid">⏸ PAUSADO · há {mins} min · '
+            f'<div class="card"><div class="pid">⏸ PAUSADO · há {_v4141_dur(mins)} · '
             f'{esc(kind)}</div><div class="txt">{esc(ep_)} — '
             f'{esc(str(p_.get("reason", ""))[:160])}'
             f'{esc(_v4136_panel_probe_line(p_))}</div>'
             f'<a class="btn ok" href="/ops/panel?token={esc(token)}&resume='
-            f'{esc(urllib.parse.quote(str(ep_), safe="/"))}">▶ Retomar</a></div>')
+            f'{esc(urllib.parse.quote(str(ep_), safe="/"))}" '
+            f'data-busy="⏳ testando a fonte agora… pode levar até ~20 s" '
+            f'onclick="return _v4141Tap(this)">▶ Retomar</a></div>')
     if decisions:
         body.append('<div class="hist"><b>Últimas decisões:</b>')
         for d_ in decisions[-8:][::-1]:
@@ -38589,7 +38596,8 @@ def ops_panel():
         log.info(f"🌐 ops-panel: resume {resume_ep} → ok={ok} {msgout}")
         return redirect("/ops/panel?" + urllib.parse.urlencode({
             "token": token,
-            "flash": (("✅ " if ok else "⚠ ") + f"{resume_ep}: {msgout}")[:320]}),
+            "flash": (("✅ " if ok else ("⏳ " if str(msgout) == _V4141_BUSY else "⚠ "))
+                      + f"{resume_ep}: {msgout}")[:320]}),
             code=303)
     if pid.isdigit() and decide in ("ok", "no"):
         ok, msgout = _ops_decide(int(pid), decide == "ok", actor="web-panel")
@@ -41578,7 +41586,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.140.0-CLEANEXIT"
+VERSION = "48.141.0-ONETAP"
 
 
 import ipaddress as _ipaddr_w
@@ -48662,7 +48670,7 @@ def _v4127_ai_digest(window_s=86400) -> dict:
         if _V4127_DIGEST["v"] is not None and now - _V4127_DIGEST["at"] < 60:
             return _V4127_DIGEST["v"]
     ops = {"auto_applied": 0, "operator_applied": 0, "proposed": 0, "vetoed": 0, "failed": 0,
-           "notes": 0, "other": 0, "resume_probes_failed": 0}
+           "notes": 0, "other": 0, "resume_probes_failed": 0, "resume_refused": 0}
     by_actor, latest = {}, []
     try:
         with LEDGER.lock, LEDGER._conn() as c:
@@ -48677,6 +48685,11 @@ def _v4127_ai_digest(window_s=86400) -> dict:
         by_actor[actor] = by_actor.get(actor, 0) + 1
         if str(action or "") == "resume_probe_failed":
             ops["resume_probes_failed"] += 1
+            continue
+        _rk = _v4141_digest_resume_kind(action, kind, detail)
+        if _rk:
+            if _rk == "refused":
+                ops["resume_refused"] += 1
             continue
         if str(action or "") == "note":
             ops["notes"] += 1
@@ -48746,6 +48759,8 @@ def _v4127_ai_digest_line(d=None) -> str:
                 f"falhas de execução: {o.get('failed', 0)}"
                 + (f" · sondas automáticas de retomada sem resposta da fonte: {o['resume_probes_failed']}"
                    if o.get("resume_probes_failed") else "")
+                + (f" · pedidos de retomada recusados pela sonda (fonte ainda fora): {o['resume_refused']}"
+                   if o.get("resume_refused") else "")
                 + f" · anomalias: {an.get('total', 0)}"
                 + (f" ({sev})" if sev else "") + f" · rota de IA: {rota} · "
                 f"preços decididos em vigor: {pr.get('count', 0)} (modo {modo})")
@@ -52456,6 +52471,116 @@ def _v4137_decision_note(d) -> str:  # noqa: F811
     return _V4140_DNOTE_PREV(d)
 
 
+# Painel de decisões: o toque em "▶ Retomar" sonda a fonte na hora e a página só volta quando a sonda
+# termina. Sem retorno visual o operador tocava de novo; os toques repetidos encontravam a sonda do
+# primeiro rodando, a página final mostrava "sonda falhou: outra sonda deste produto está em andamento"
+# no lugar do resultado real e cada toque repetido entrava no relatório diário como falha de execução.
+# Pedido de retomada com outra sonda do mesmo produto rodando responde que ela está em andamento, sem
+# registrar recusa e sem rodar outra sonda; cada botão do painel aceita um toque só e mostra o que está
+# acontecendo; a atualização automática volta ao painel limpo, sem o aviso da ação anterior.
+_V4141_BUSY = ("já há uma sonda deste produto rodando agora (pedido anterior ou sonda automática); "
+               "o resultado sai em instantes — não precisa pedir de novo")
+_V4141_BUSY_MARK = "uma sonda deste produto rodando agora"
+_V4141_BUSY_OLD = "outra sonda deste produto"
+
+
+def _v4141_probe_busy(endpoint) -> bool:
+    """A trava da sonda de retomada deste produto está tomada (outro toque, outro worker ou a sonda
+    automática)? Só lê; quem toma e solta a trava é _ops_probe."""
+    try:
+        return LEDGER.cache_get(f"ops:probe_lock:{endpoint}", _V4136_PROBE_BUDGET_S + 10) is not None
+    except Exception:
+        return False
+
+
+_V4141_RESUME_PREV = _ops_resume
+
+
+def _ops_resume(endpoint, actor, probe=True):  # noqa: F811
+    """Retomada pedida enquanto outra sonda do mesmo produto roda: a resposta diz que a sonda está em
+    andamento; nenhuma sonda nova, nenhuma recusa registrada. Os demais casos seguem a retomada de
+    sempre (pausa inexistente, pausa do operador, sonda que passa ou falha)."""
+    if probe and _v4141_probe_busy(endpoint):
+        try:
+            _ops_control_reload()
+            rec = (_OPS_CONTROL.get("paused") or {}).get(endpoint)
+        except Exception:
+            rec = None
+        if isinstance(rec, dict) and not (rec.get("hold") and str(actor) not in _OPS_HUMAN_ACTORS):
+            log.info(f"⏳ retomada de {endpoint} pedida por {actor} com outra sonda do produto rodando — "
+                     f"nenhuma sonda nova, nenhuma recusa registrada")
+            return False, _V4141_BUSY
+    ok, msg = _V4141_RESUME_PREV(endpoint, actor, probe=probe)
+    if not ok and _V4141_BUSY_OLD in str(msg):
+        return False, _V4141_BUSY
+    return ok, msg
+
+
+def _v4141_dur(mins) -> str:
+    """Duração legível no cartão de pausa: minutos até 2 h, horas até 2 dias, depois dias e horas."""
+    try:
+        mm = max(0, int(mins))
+    except Exception:
+        return f"{mins} min"
+    if mm < 120:
+        return f"{mm} min"
+    hh = mm // 60
+    if hh < 48:
+        return f"{hh} h"
+    dd, hh = divmod(hh, 24)
+    return f"{dd} d {hh} h" if hh else f"{dd} d"
+
+
+def _v4141_flash_kind(flash) -> str:
+    """Cor do aviso do painel: verde para o que deu certo, âmbar para recusa ou falha (⚠), azul para o
+    que ainda está rodando (⏳)."""
+    s = str(flash or "").lstrip()
+    if s.startswith("⚠"):
+        return " warn"
+    if s.startswith("⏳"):
+        return " wait"
+    return ""
+
+
+def _v4141_panel_head(token, flash="") -> str:
+    """Cabeçalho do painel: atualização automática para o endereço limpo (só o token), sem disparar no
+    meio de um toque; depois do aviso de sonda em andamento a atualização vem em 15 s, para o resultado
+    aparecer no cartão. Cada botão aceita um toque só e troca o texto pelo que está acontecendo."""
+    clean = "/ops/panel?" + urllib.parse.urlencode({"token": str(token or "")})
+    secs = 15 if _V4141_BUSY_MARK in str(flash or "") else 60
+    attr = clean.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+    js_url = json.dumps(clean).replace("<", "\\u003c")
+    return (f'<noscript><meta http-equiv="refresh" content="{secs};url={attr}"></noscript>\n'
+            "<script>\n"
+            "var _v4141Busy=false;\n"
+            "function _v4141Tap(a){if(_v4141Busy){return false;}_v4141Busy=true;"
+            "a.textContent=a.getAttribute('data-busy')||'\\u23f3';a.style.opacity='0.6';"
+            "a.style.pointerEvents='none';return true;}\n"
+            f"setTimeout(function(){{if(!_v4141Busy){{location.replace({js_url});}}}},{secs * 1000});\n"
+            f"setTimeout(function(){{location.replace({js_url});}},{secs * 1000 + 120000});\n"
+            "window.addEventListener('pageshow',function(e){if(e.persisted){"
+            f"location.replace({js_url});}}}});\n"
+            "</script>")
+
+
+def _v4141_digest_resume_kind(action, kind, detail) -> str:
+    """Classifica uma linha do ops_audit para o relatório diário: '' conta como sempre; 'refused' é um
+    pedido de retomada que a sonda recusou (a fonte ainda não responde); 'skip' não conta: eco do painel
+    (a mesma decisão já está na linha approve:/reject:), toque com outra sonda rodando, ou a linha do
+    pedido aprovado cuja recusa já está na linha resume_refused."""
+    a = str(action or "")
+    d = str(detail or "")
+    if a.startswith("decide:"):
+        return "skip"
+    busy = _V4141_BUSY_OLD in d or _V4141_BUSY_MARK in d
+    if a == "resume_refused":
+        return "skip" if busy else "refused"
+    if a in ("resume_endpoint", "approve:resume_endpoint") and kind == "failed" and (
+            busy or "sonda falhou" in d):
+        return "skip"
+    return ""
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -52478,4 +52603,4 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.140.0-CLEANEXIT — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.141.0-ONETAP — fim do arquivo (se esta linha faltar, a copia foi cortada)
