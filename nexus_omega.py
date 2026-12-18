@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.141.0-ONETAP.
+Current release: 48.142.0-LEAN.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -3047,6 +3047,7 @@ def groq_model() -> str:
                          timeout=12)
         if r.ok:
             ids = [m.get("id", "") for m in (r.json().get("data") or [])]
+            _v142_groq_ids_seen(ids)
             escolhido = _groq_pick(ids)
             if escolhido:
                 with _GROQ_LOCK:
@@ -3438,6 +3439,10 @@ class LLM:
                     log.warning(f"Groq: modelo '{_gm}' descomissionado — redescobrindo")
                     _groq_esquece()
                     continue
+                if r.status_code == 429:
+                    _alt_out = _v142_groq_after_429(_gm, r, prompt, max_tokens, temperature)
+                    if _alt_out:
+                        return _alt_out
                 return None, f"HTTP {r.status_code}: {r.text[:160]}"
             return None, "modelo descomissionado e redescoberta falhou"
 
@@ -4991,12 +4996,7 @@ class Brain:
 
     @staticmethod
     def trust_hash():
-        import hashlib
-        endpoint = request.args.get("endpoint", "/fear-greed")
-        ts = int(time.time())
-        payload = {"endpoint": endpoint, "ts": ts, "node": WALLET.node_id}
-        h = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        return {"hash": h, "payload": payload, "algorithm": "SHA-256", "verifiable": True, "ts": ts, "provider": "Losbeto"}
+        return _v142_trust_hash()
 
     @staticmethod
     def _geo_alpha_upstream(exchange):
@@ -5396,34 +5396,11 @@ class Brain:
 
     @staticmethod
     def forex_rate():
-        symbol = request.args.get("pair", "EUR/USD").upper()
-        ts = int(time.time())
-        try:
-            r = requests.get("https://api.exchangerate-api.com/v4/latest/USD", timeout=8)
-            if r.ok:
-                data = r.json()
-                rates = data.get("rates", {})
-                base = symbol.split("/")[0] if "/" in symbol else "USD"
-                quote = symbol.split("/")[1] if "/" in symbol else "EUR"
-                if base == "USD":
-                    rate = rates.get(quote, 0)
-                elif quote == "USD":
-                    rate = 1.0 / rates.get(base, 1) if rates.get(base) else 0
-                else:
-                    rate = rates.get(quote, 0) / rates.get(base, 1) if rates.get(base) else 0
-                return {"pair": symbol, "rate": round(rate, 6), "base": base, "quote": quote,
-                        "timestamp": data.get("date"), "source": "exchangerate-api",
-                        "ts": ts, "provider": "Losbeto/Forex", "version": VERSION}
-        except Exception as e:
-            log.warning(f"forex_rate: {e}")
-        fallback = {"EUR/USD": 1.0845, "GBP/USD": 1.2730, "USD/JPY": 157.80,
-                    "USD/CHF": 0.8960, "AUD/USD": 0.6640, "USD/CAD": 1.3680}
-        return {"pair": symbol, "rate": fallback.get(symbol, 1.0), "source": "fallback-static",
-                "ts": ts, "provider": "Losbeto/Forex", "version": VERSION}
+        return _v142_forex_rate()
 
     @staticmethod
     def commodity_price():
-        symbol = request.args.get("symbol", "GOLD").upper()
+        symbol = _v142_commodity_symbol(request.args.get("symbol", "GOLD"))
         ts = int(time.time())
         futures = {"GOLD": ("GC=F", "Gold", "USD/oz"),
                    "SILVER": ("SI=F", "Silver", "USD/oz"),
@@ -6682,7 +6659,7 @@ def _bazaar_blob(endpoint: str) -> dict:
         }
     props = {k: {"type": "string", "description": _v4139_param_desc(endpoint, k)}
              for k in params}
-    _req_params = sorted(k for k in params if k != "format")
+    _req_params = _v142_required_params(endpoint, list(params))
     return {
         "info": {
             "input": {"type": "http", "method": "GET", "queryParams": params},
@@ -8764,7 +8741,7 @@ def _build_402(endpoint: str, price_override: float = None):
         payload["inputSchema"] = {
             "type": "object",
             "properties": _props,
-            "required": sorted(_props.keys()),
+            "required": _v142_required_params(endpoint, list(_props.keys())),
             "additionalProperties": False,
         }
     payload["outputSchema"] = dict(_response_schema_for_endpoint(endpoint), mimeType="application/json")
@@ -16380,7 +16357,7 @@ def manifest_x402_alias():
         "updated":      full.get("updated"),
         "openapi":      f"{base}/openapi.json",
         "docs":         f"{base}/llms-full.txt",
-        "contact":      "__CONTACT_EMAIL__",
+        "contact":      _v142_contact(),
         "ownershipProofs": full.get("ownershipProofs"),
         "node":         full.get("node"),
     }
@@ -16502,7 +16479,7 @@ def manifest_x402():
         "updated":         datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "openapi":         f"{base}/openapi.json",
         "docs":            f"{base}/llms-full.txt",
-        "contact":         "__CONTACT_EMAIL__",
+        "contact":         _v142_contact(),
         "version":         2,
         "ownershipProofs": [WALLET.solana_address],
         "resources":       resources,
@@ -18548,7 +18525,7 @@ def manifest_sig_directory():
 def legal_terms():
     return jsonify({
         "service": "Losbeto — pay-per-call machine API (x402). No accounts, no API keys to manage: the payment is the auth.",
-        "operator": "Roberto Martins — __CONTACT_EMAIL__",
+        "operator": f"Roberto Martins — {_v142_contact()}",
         "pricing": "Fixed public list prices advertised in each 402 body; incentives are post-payment only, never pre-payment discounts.",
         "data_disclaimer": "Market data and AI output are informational; not financial advice.",
         "transparency": {"receipts": "https://api.losbeto.xyz/receipts",
@@ -18560,7 +18537,7 @@ def legal_terms():
 @app.route("/support")
 def support_info():
     return jsonify({
-        "contact": "__CONTACT_EMAIL__",
+        "contact": _v142_contact(),
         "issues": "https://github.com/rmartins1451/losbeto/issues",
         "docs": {"agents": "https://api.losbeto.xyz/agents.json",
                   "llms_txt": "https://api.losbeto.xyz/llms.txt",
@@ -18602,7 +18579,7 @@ def acp_discovery():
                         "mcp":  "https://api.losbeto.xyz/mcp"},
         "free_tier": {"llm": "https://api.losbeto.xyz/llm/free?q=... (5 calls/day per IP)",
                        "samples": "https://api.losbeto.xyz/try"},
-        "contact": "__CONTACT_EMAIL__",
+        "contact": _v142_contact(),
         "ts": int(time.time())})
 
 _INTEGRATE_SYSTEM = (
@@ -29772,7 +29749,7 @@ def build_transparency() -> dict:
             "with its age.",
             "Operator test purchases are labelled 'operator-test' in /receipts.",
         ],
-        "contact": "__CONTACT_EMAIL__",
+        "contact": _v142_contact(),
     }
     blob = json.dumps(doc, sort_keys=True, separators=(",", ":"), default=str)
     doc["sha256"] = hashlib.sha256(blob.encode()).hexdigest()
@@ -29860,7 +29837,7 @@ def fidelity_json():
                     "required_response_fields. No guessing, no false negatives."),
         "free_probes_never_charge": True,
         "rate_limit_rpm_per_ip": RL_RPM_IP,
-        "contact_on_failure": "__CONTACT_EMAIL__",
+        "contact_on_failure": _v142_contact(),
         "scorecard": f"{base}/scorecard.json",
         "endpoints": specs,
         "generated_at": datetime.now(timezone.utc).isoformat(
@@ -30213,8 +30190,7 @@ def challenge_entry_json():
             "why_not_to_buy_some_endpoints": f"{base}/why-buy",
         },
         "source": "https://github.com/rmartins1451/losbeto",
-        "operator": {"name": "Roberto Martins",
-                     "email": "__CONTACT_EMAIL__"},
+        "operator": _v142_operator_block(),
         "generated_at": datetime.now(timezone.utc).isoformat(
             timespec="seconds").replace("+00:00", "Z"),
         "version": VERSION,
@@ -30328,7 +30304,7 @@ def agents_json():
         "info": {"title": f"{BRAND_NAME} — market intelligence for autonomous agents",
                  "description": V45_POSITIONING,
                  "version": VERSION},
-        "contact": {"email": "__CONTACT_EMAIL__", "url": base},
+        "contact": _v142_openapi_contact(base),
         "sources": [{"id": "losbeto-api", "path": f"{base}/openapi.json"}],
         "payment": {
             "protocol": "x402 (HTTP 402 payment challenge)",
@@ -34230,7 +34206,7 @@ app.add_url_rule("/signup", "signup_paid",
 @app.route("/.well-known/security.txt")
 @app.route("/security.txt")
 def security_txt():
-    txt = ("Contact: mailto:__CONTACT_EMAIL__\n"
+    txt = (_v142_security_contacts() +
            f"Contact: {_public_base()}/support\n"
            "Expires: " + time.strftime("%Y-%m-%dT%H:%M:%SZ",
                time.gmtime(time.time() + 180 * 86400)) + "\n"
@@ -34309,7 +34285,7 @@ def _losbeto_config_dict() -> dict:
             "samples": f"{base}/try",
             "preview_param": "?preview=1 where free_preview is advertised",
         },
-        "contact": "__CONTACT_EMAIL__",
+        "contact": _v142_contact(),
         "ts": int(time.time()),
     }
 
@@ -36465,10 +36441,8 @@ def _ops_proposals_expire():
                      f"canceladas: {superseded}")
             _notify_telegram(
                 "🧹 *OPS — propostas obsoletas canceladas*\n\n"
-                + "\n".join(f"• `{TelegramBot.esc(t)}` — a rota já está no ar"
-                            for t in superseded[:8])
-                + "\n\n_O backlog olhava o histórico de 7d; corrigido na "
-                  "48.29.1 — não duplica mais._")
+                + "\n".join(f"• `{TelegramBot.esc(t)}` — {_v142_supersede_reason(t)}"
+                            for t in superseded[:8]))
     except Exception as e:
         log.debug(f"ops supersede: {e}")
     return _OPS_PROPOSALS_EXPIRE_ORIG()
@@ -38624,7 +38598,7 @@ def ops_panel():
                                 key=lambda kv: kv[1].get("ts", 0)):
             a = rec.get("action") or {}
             age_h = int((time.time() - float(rec.get("ts", 0) or 0)) // 3600)
-            desc = re.sub(r"[*_`\\]", "", _ops_describe(a))
+            desc = _tg_plain_text(_ops_describe(a))
             rows.append((pid_, desc, age_h))
     except Exception as e:
         flash = flash or f"⚠ erro lendo propostas: {e}"
@@ -38771,7 +38745,7 @@ def _v48330_render(kind: str) -> str:
              f"<a href='{base}/.well-known/honest-revenue.json'>honest-revenue</a> "
              f"separates organic from operator-funded · "
              f"<a href='{base}/scorecard.json'>scorecard.json</a>"),
-            ("Contact", "Roberto Martins — __CONTACT_EMAIL__"),
+            ("Contact", f"Roberto Martins — {_v142_contact()}"),
         ]
         trs = "".join(
             f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
@@ -41586,7 +41560,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.141.0-ONETAP"
+VERSION = "48.142.0-LEAN"
 
 
 import ipaddress as _ipaddr_w
@@ -52581,6 +52555,1873 @@ def _v4141_digest_resume_kind(action, kind, detail) -> str:
     return ""
 
 
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# Memória do contêiner, liquidações vencidas, varredura de arquivos sensíveis, contato público,
+# chamadas POST em rotas GET e descoberta MCP/skills.
+#
+# Memória: o Railway cobra a memória do contêiner inteiro, e ela inclui a cache de arquivos do
+# kernel (bancos em /data, log em disco, bibliotecas). Aqui ficam: objetos da importação
+# congelados no mestre (gc.freeze) para os workers compartilharem as páginas, limite de arenas
+# do malloc com devolução periódica ao sistema, log em disco com teto, faxina das tabelas que só
+# cresciam (cache de entregas, contadores diários por IP), liberação periódica da cache de
+# arquivos frios e um único listener do ACP, que só roda o drain quando há evento no arquivo.
+# A telemetria fica em /ops/mem (token do painel) e numa linha do relatório diário.
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+
+import stat as _v142_stat
+import ctypes as _v142_ctypes
+from werkzeug.datastructures import ImmutableMultiDict as _V142_IMD
+from werkzeug.exceptions import MethodNotAllowed as _V142_MethodNotAllowed
+
+# ─── contato público ─────────────────────────────────────────────────────────────────────────
+# O e-mail vem de CONTACT_EMAIL (variável do Railway) ou deste marcador, trocado no arquivo.
+# Sem e-mail válido, todo campo de contato aponta para as issues do repositório: nenhum
+# documento público mostra o marcador cru.
+CONTACT_EMAIL_RAW = (os.environ.get("CONTACT_EMAIL") or "__CONTACT_EMAIL__").strip()
+_V142_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
+
+
+def _v142_contact_email() -> str:
+    e = str(CONTACT_EMAIL_RAW or "").strip()
+    return e if _V142_EMAIL_RE.match(e) else ""
+
+
+def _v142_contact_url() -> str:
+    u = str(globals().get("FEEDBACK_GITHUB") or "").strip()
+    return u if u.startswith("https://") else "https://github.com/rmartins1451/losbeto/issues"
+
+
+def _v142_contact() -> str:
+    return _v142_contact_email() or _v142_contact_url()
+
+
+def _v142_openapi_contact(base: str) -> dict:
+    e = _v142_contact_email()
+    out = {"name": "Losbeto support", "url": base}
+    if e:
+        out["email"] = e
+    return out
+
+
+def _v142_operator_block() -> dict:
+    e = _v142_contact_email()
+    out = {"name": "Roberto Martins"}
+    if e:
+        out["email"] = e
+    else:
+        out["contact"] = _v142_contact_url()
+    return out
+
+
+def _v142_security_contacts() -> str:
+    e = _v142_contact_email()
+    return f"Contact: mailto:{e}\n" if e else f"Contact: {_v142_contact_url()}\n"
+
+
+# ─── memória: contadores e libc ──────────────────────────────────────────────────────────────
+_V142_MEM = {"freeze": 0, "arena_max": 0, "trim_runs": 0, "trim_last": 0.0,
+             "trim_pids": set(), "log_trimmed_bytes": 0, "sqlite_cache_kib": 0}
+_V142_LIBC = {"lib": None, "tried": False}
+
+
+def _v142_libc():
+    if not _V142_LIBC["tried"]:
+        _V142_LIBC["tried"] = True
+        if sys.platform.startswith("linux"):
+            try:
+                lib = _v142_ctypes.CDLL("libc.so.6", use_errno=True)
+                lib.mmap.restype = _v142_ctypes.c_void_p
+                lib.mmap.argtypes = [_v142_ctypes.c_void_p, _v142_ctypes.c_size_t,
+                                     _v142_ctypes.c_int, _v142_ctypes.c_int,
+                                     _v142_ctypes.c_int, _v142_ctypes.c_long]
+                lib.munmap.restype = _v142_ctypes.c_int
+                lib.munmap.argtypes = [_v142_ctypes.c_void_p, _v142_ctypes.c_size_t]
+                lib.mincore.restype = _v142_ctypes.c_int
+                lib.mincore.argtypes = [_v142_ctypes.c_void_p, _v142_ctypes.c_size_t,
+                                        _v142_ctypes.POINTER(_v142_ctypes.c_ubyte)]
+                lib.malloc_trim.restype = _v142_ctypes.c_int
+                lib.malloc_trim.argtypes = [_v142_ctypes.c_size_t]
+                lib.mallopt.restype = _v142_ctypes.c_int
+                lib.mallopt.argtypes = [_v142_ctypes.c_int, _v142_ctypes.c_int]
+                _V142_LIBC["lib"] = lib
+            except Exception:
+                _V142_LIBC["lib"] = None
+    return _V142_LIBC["lib"]
+
+
+def _v142_env_int(name, default, lo=None, hi=None):
+    try:
+        v = int(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        v = int(default)
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def _v142_arena_limit() -> int:
+    """M_ARENA_MAX no mestre: os workers herdam o limite. 0 = sem mudança."""
+    n = _v142_env_int("MALLOC_ARENA_LIMIT", 2, 0, 64)
+    lib = _v142_libc()
+    if n <= 0 or lib is None:
+        return 0
+    try:
+        return n if lib.mallopt(-8, n) == 1 else 0
+    except Exception:
+        return 0
+
+
+_V142_MEM["arena_max"] = _v142_arena_limit()
+_V142_TRIM_S = _v142_env_int("MALLOC_TRIM_S", 600, 0, 86400)
+
+
+def _v142_trim_once() -> bool:
+    lib = _v142_libc()
+    if lib is None:
+        return False
+    try:
+        lib.malloc_trim(0)
+        _V142_MEM["trim_runs"] += 1
+        _V142_MEM["trim_last"] = time.time()
+        return True
+    except Exception:
+        return False
+
+
+def _v142_trim_loop():
+    while True:
+        time.sleep(max(60, _V142_TRIM_S))
+        if not _v142_trim_once():
+            return
+
+
+# ─── SQLite: cache por conexão menor e conexões novas em cada worker ─────────────────────────
+# Cada thread tem a própria conexão; com escrita a cada request, a cache interna do SQLite é
+# invalidada o tempo todo e só ocupa memória anônima. A cache de arquivos do kernel continua
+# servindo as leituras (uma cópia para todos os processos).
+_V142_SQLITE_CACHE_KIB = _v142_env_int("SQLITE_CACHE_KIB", 512, 64, 65536)
+_V142_MEM["sqlite_cache_kib"] = _V142_SQLITE_CACHE_KIB
+_V142_LEDGER_CONN_PREV = LedgerV10._conn
+
+
+def _v142_ledger_conn(self):
+    c = getattr(self._local, "conn", None)
+    if c is not None:
+        return c
+    c = _V142_LEDGER_CONN_PREV(self)
+    try:
+        c.execute(f"PRAGMA cache_size=-{_V142_SQLITE_CACHE_KIB}")
+    except Exception:
+        pass
+    return c
+
+
+LedgerV10._conn = _v142_ledger_conn
+
+
+def _v142_fresh_db_handles():
+    """Chamado logo após o fork: cada worker abre as próprias conexões SQLite em vez de usar a
+    conexão que o mestre abriu durante a importação."""
+    for obj in (globals().get("LEDGER"), globals().get("RAG_STORE")):
+        try:
+            if obj is not None and hasattr(obj, "_local"):
+                obj._local = threading.local()
+        except Exception:
+            pass
+
+
+# ─── log em disco com teto ───────────────────────────────────────────────────────────────────
+# O stdout continua indo inteiro para o Railway. O arquivo em /data guarda só o trecho recente:
+# passou de LOG_FILE_MAX_MB, a cauda (1 MB) vai para .1 e o arquivo recomeça. LOG_FILE=0 desliga.
+_V142_LOG_MAX = _v142_env_int("LOG_FILE_MAX_MB", 8, 1, 1024) * 1024 * 1024
+
+
+def _v142_log_trim(path, max_bytes=None, keep=1024 * 1024) -> int:
+    lim = int(max_bytes or _V142_LOG_MAX)
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        return 0
+    if size <= lim:
+        return 0
+    try:
+        import fcntl
+        with open(str(path) + ".trim.lock", "w") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return 0
+            size = os.stat(path).st_size
+            if size <= lim:
+                return 0
+            with open(path, "rb") as fh:
+                fh.seek(max(0, size - int(keep)))
+                tail = fh.read(int(keep))
+            nl = tail.find(b"\n")
+            if 0 <= nl < len(tail) - 1:
+                tail = tail[nl + 1:]
+            with open(str(path) + ".1", "wb") as out:
+                out.write(tail)
+            os.truncate(path, 0)
+        _V142_MEM["log_trimmed_bytes"] += int(size)
+        return int(size)
+    except Exception:
+        return 0
+
+
+class _V142CappedFileHandler(logging.FileHandler):
+    """FileHandler em modo append com teto de tamanho, seguro entre processos (O_APPEND)."""
+
+    def __init__(self, filename, max_bytes):
+        super().__init__(filename, mode="a", encoding="utf-8")
+        self.max_bytes = int(max_bytes)
+        self._v142_n = 0
+
+    def emit(self, record):
+        super().emit(record)
+        self._v142_n += 1
+        if self._v142_n >= 200:
+            self._v142_n = 0
+            try:
+                _v142_log_trim(self.baseFilename, self.max_bytes)
+            except Exception:
+                pass
+
+
+def _v142_install_log_cap() -> int:
+    try:
+        target = os.path.abspath(str(LOG_PATH))
+        root = logging.getLogger()
+        trimmed = 0
+        for h in list(root.handlers):
+            if (isinstance(h, logging.FileHandler)
+                    and not isinstance(h, _V142CappedFileHandler)
+                    and os.path.abspath(getattr(h, "baseFilename", "") or "") == target):
+                root.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+                trimmed = _v142_log_trim(target)
+                if os.environ.get("LOG_FILE", "1").strip() != "0":
+                    nh = _V142CappedFileHandler(target, _V142_LOG_MAX)
+                    nh.setLevel(h.level)
+                    if h.formatter is not None:
+                        nh.setFormatter(h.formatter)
+                    for f in list(h.filters):
+                        nh.addFilter(f)
+                    root.addHandler(nh)
+        return trimmed
+    except Exception:
+        return 0
+
+
+_V142_BOOT_LOG_TRIM = _v142_install_log_cap()
+if _V142_BOOT_LOG_TRIM:
+    log.info(f"🧾 log em disco aparado: {_V142_BOOT_LOG_TRIM / 1e6:.1f} MB liberados "
+             f"(teto {_V142_LOG_MAX // 1048576} MB; o stdout do Railway segue completo)")
+
+
+# ─── cache de arquivos do kernel: medição (mincore) e liberação (fadvise) ────────────────────
+_V142_PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _v142_resident(path, size=None) -> int:
+    """Bytes do arquivo presentes na cache de páginas; -1 quando não dá para medir."""
+    lib = _v142_libc()
+    if lib is None:
+        return -1
+    try:
+        if size is None:
+            size = os.stat(path).st_size
+        size = int(size)
+        if size <= 0:
+            return 0
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return -1
+    try:
+        addr = lib.mmap(None, size, 1, 1, fd, 0)          # PROT_READ, MAP_SHARED
+        if addr is None or addr == _v142_ctypes.c_void_p(-1).value:
+            return -1
+        try:
+            npages = (size + _V142_PAGE - 1) // _V142_PAGE
+            vec = (_v142_ctypes.c_ubyte * npages)()
+            if lib.mincore(addr, size, vec) != 0:
+                return -1
+            return sum(b & 1 for b in vec) * _V142_PAGE
+        finally:
+            lib.munmap(addr, size)
+    except Exception:
+        return -1
+    finally:
+        os.close(fd)
+
+
+def _v142_fadvise_drop(path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    except Exception:
+        return False
+    finally:
+        os.close(fd)
+
+
+_V142_PC_DROP_S = _v142_env_int("PAGECACHE_DROP_S", 1800, 0, 86400)
+_V142_PC_LIB_S = _v142_env_int("PAGECACHE_LIBS_S", 21600, 0, 7 * 86400)
+_V142_PC = {"runs": 0, "last": 0.0, "last_before": 0, "last_after": 0, "last_files": 0,
+            "lib_runs": 0, "lib_last": 0.0, "lib_files": 0, "lib_roots": []}
+_V142_SO_RE = re.compile(r"\.(so(\.\d+)*|pyd|dylib|node)$")
+
+
+def _v142_data_files(root=None, max_files=4000):
+    """Arquivos regulares sob o diretório de dados (até 6 níveis, o bastante para a cache de
+    modelos), sem os -shm do SQLite e sem seguir links simbólicos."""
+    base = str(root or HOME_DIR)
+    out = []
+    try:
+        base_depth = base.rstrip("/").count("/")
+        for dp, dns, fns in os.walk(base):
+            if dp.rstrip("/").count("/") - base_depth >= 6:
+                dns[:] = []
+            for fn in fns:
+                if fn.endswith("-shm"):
+                    continue
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if _v142_stat.S_ISREG(st.st_mode):
+                    out.append((p, int(st.st_size)))
+                if len(out) >= max_files:
+                    return out
+    except Exception:
+        pass
+    return out
+
+
+def _v142_checkpoint_passive():
+    try:
+        with LEDGER.lock, LEDGER._conn() as c:
+            c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception:
+        pass
+
+
+_V142_PC_KEEP_DB = _v142_env_int("PAGECACHE_KEEP_DB_MB", 32, 0, 4096) * 1048576
+
+
+def _v142_drop_data_cache(force=False) -> dict:
+    """Mede e libera a cache de arquivos de /data. Banco SQLite com até PAGECACHE_KEEP_DB_MB em
+    cache fica como está (é o conjunto quente das consultas); acima disso, e em qualquer outro
+    arquivo com mais de 1 MB em cache, as páginas limpas voltam ao sistema. Páginas sujas ficam
+    (o kernel só descarta páginas limpas), então toda escrita pendente continua garantida."""
+    _v142_checkpoint_passive()
+    files = _v142_data_files()
+    before = after = 0
+    for p, size in files:
+        r0 = _v142_resident(p, size)
+        if r0 <= 0:
+            continue
+        before += r0
+        is_db = p.endswith((".db", ".db-wal", ".sqlite", ".sqlite3"))
+        limit = 0 if force else (_V142_PC_KEEP_DB if is_db else 1048576)
+        if r0 > limit:
+            _v142_fadvise_drop(p)
+            after += max(0, _v142_resident(p, size))
+        else:
+            after += r0
+    _V142_PC.update({"runs": _V142_PC["runs"] + 1, "last": time.time(),
+                     "last_before": before, "last_after": after, "last_files": len(files)})
+    return {"files": len(files), "before": before, "after": after}
+
+
+def _v142_lib_roots() -> list:
+    roots = []
+    try:
+        import sysconfig
+        paths = sysconfig.get_paths()
+        for k in ("stdlib", "platstdlib", "purelib", "platlib"):
+            v = paths.get(k)
+            if v and os.path.isdir(v):
+                roots.append(os.path.realpath(v))
+    except Exception:
+        pass
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        if here and here != "/" and os.path.realpath(str(HOME_DIR)) != here:
+            roots.append(here)
+    except Exception:
+        pass
+    try:
+        acp = shutil.which("acp")
+        if acp:
+            real = os.path.realpath(acp)
+            cut = real.find("/node_modules/")
+            if cut > 0:
+                nm = real[:cut + len("/node_modules")]
+                if os.path.isdir(nm):
+                    roots.append(nm)
+    except Exception:
+        pass
+    seen, uniq = set(), []
+    for r in sorted(roots, key=len):
+        if any(r == s or r.startswith(s.rstrip("/") + "/") for s in seen):
+            continue
+        seen.add(r)
+        uniq.append(r)
+    return uniq
+
+
+def _v142_drop_lib_cache(max_files=200000) -> int:
+    """Fontes Python e JavaScript já carregados: o código está na memória dos processos, a cópia
+    na cache de arquivos só ocupa espaço. Bibliotecas nativas (.so, .node) ficam."""
+    n = 0
+    roots = _v142_lib_roots()
+    data_dir = os.path.realpath(str(HOME_DIR))
+    for root in roots:
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if os.path.realpath(os.path.join(dp, d)) != data_dir]
+            for fn in fns:
+                if not _V142_SO_RE.search(fn) and _v142_fadvise_drop(os.path.join(dp, fn)):
+                    n += 1
+            if n >= max_files:
+                break
+        if n >= max_files:
+            break
+    _V142_PC.update({"lib_runs": _V142_PC["lib_runs"] + 1, "lib_last": time.time(),
+                     "lib_files": n, "lib_roots": roots})
+    return n
+
+
+def _v142_pagecache_loop():
+    time.sleep(180 + random.random() * 60)
+    last_lib = 0.0
+    while True:
+        try:
+            if _V142_PC_LIB_S > 0 and time.time() - last_lib >= _V142_PC_LIB_S:
+                last_lib = time.time()
+                n = _v142_drop_lib_cache()
+                log.info(f"🧠 cache de bibliotecas liberada: {n} arquivos (.py/.js já carregados)")
+            if _V142_PC_DROP_S > 0:
+                r = _v142_drop_data_cache()
+                if r["before"] - r["after"] > 8 * 1048576:
+                    log.info(f"🧠 cache de /data: {r['before'] / 1e6:.0f} MB → "
+                             f"{r['after'] / 1e6:.0f} MB ({r['files']} arquivos)")
+        except Exception as e:
+            log.debug(f"pagecache: {e}")
+        time.sleep(max(300, _V142_PC_DROP_S or 3600))
+
+
+# ─── faxina das tabelas que só cresciam ──────────────────────────────────────────────────────
+_V142_HYGIENE_S = _v142_env_int("DB_HYGIENE_S", 21600, 0, 7 * 86400)
+_V142_HYGIENE = {"runs": 0, "last": 0.0, "deleted": {}, "total": 0, "seconds": 0.0}
+# (prefixo da chave em cache, idade mínima em segundos para apagar)
+_V142_CACHE_PREFIX_AGE = (
+    ("dlv:", 86400),            # resposta entregue guardada para replay (vale 15 min)
+    ("ip:rl:", 86400),          # contador por minuto do /ip
+    ("verify:neg:", 86400),     # negativa de verificação (vale 60 s)
+    ("rlp:", 3 * 86400),        # promoção do dia por IP e rota
+    ("welcome:ip:", 3 * 86400),
+    ("welcome:quota:", 3 * 86400),
+    ("gatelog:", 2 * 86400),
+    ("rpcwarn:", 2 * 86400),
+    ("cep:v1:", 60 * 86400),
+)
+# contadores diários em llm_usage: "<prefixo>:<AAAA-MM-DD>..."
+_V142_DAY_PREFIXES = ("rl:", "g:", "k:", "fg:", "fk:", "ig:")
+_V142_DAY_KEEP = _v142_env_int("DB_HYGIENE_DAY_KEEP", 3, 2, 60)
+# telemetria de 404 e recusas sem valor depois de 30 dias (as janelas de demanda usam 7)
+_V142_REQ_KINDS_30D = ("notfound", "notfound_scanner", "preview_blocked", "param_rejected",
+                       "ip_free", "pay_bridge_view", "ucp_probe")
+
+
+def _v142_prefix_end(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+def _v142_batch_delete(sql_select, params, table, batch=2000, max_batches=500) -> int:
+    total = 0
+    for _ in range(max_batches):
+        for _try in range(4):
+            try:
+                with LEDGER.lock, LEDGER._conn() as c:
+                    cur = c.execute(f"DELETE FROM {table} WHERE rowid IN ({sql_select} LIMIT ?)",
+                                    tuple(params) + (int(batch),))
+                    n = cur.rowcount if cur.rowcount is not None else 0
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() or _try == 3:
+                    raise
+                time.sleep(2 * (_try + 1))
+        total += max(0, n)
+        if n < batch:
+            break
+        time.sleep(0.05)
+    return total
+
+
+def _v142_db_hygiene() -> dict:
+    t0 = time.time()
+    now = int(t0)
+    out = {}
+    for prefix, age in _V142_CACHE_PREFIX_AGE:
+        try:
+            out["cache:" + prefix] = _v142_batch_delete(
+                "SELECT rowid FROM cache WHERE key>=? AND key<? AND ts<?",
+                (prefix, _v142_prefix_end(prefix), now - int(age)), "cache")
+        except Exception as e:
+            log.debug(f"faxina cache {prefix}: {e}")
+    cutoff_day = time.strftime("%Y-%m-%d", time.gmtime(now - _V142_DAY_KEEP * 86400))
+    try:
+        with LEDGER._conn() as c:
+            has_usage = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name='llm_usage'").fetchone() is not None
+    except Exception:
+        has_usage = False
+    if has_usage:
+        for prefix in _V142_DAY_PREFIXES:
+            try:
+                out["llm_usage:" + prefix] = _v142_batch_delete(
+                    "SELECT rowid FROM llm_usage WHERE k>=? AND k<?",
+                    (prefix + "0", prefix + cutoff_day), "llm_usage")
+            except Exception as e:
+                log.debug(f"faxina llm_usage {prefix}: {e}")
+    for kind in _V142_REQ_KINDS_30D:
+        try:
+            out["requests:" + kind] = _v142_batch_delete(
+                "SELECT rowid FROM requests WHERE kind=? AND ts<?",
+                (kind, now - 30 * 86400), "requests")
+        except Exception as e:
+            log.debug(f"faxina requests {kind}: {e}")
+    try:
+        out["pending:expired"] = _v142_batch_delete(
+            "SELECT rowid FROM pending_settlements WHERE state='expired' AND ts<?",
+            (now - 30 * 86400,), "pending_settlements")
+    except Exception as e:
+        log.debug(f"faxina pendências vencidas: {e}")
+    total = sum(v for v in out.values() if isinstance(v, int))
+    if total:
+        try:
+            with LEDGER.lock, LEDGER._conn() as c:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+    _V142_HYGIENE.update({"runs": _V142_HYGIENE["runs"] + 1, "last": time.time(),
+                          "deleted": {k: v for k, v in out.items() if v},
+                          "total": _V142_HYGIENE["total"] + total,
+                          "seconds": round(time.time() - t0, 2)})
+    return out
+
+
+def _v142_hygiene_loop():
+    time.sleep(600 + random.random() * 300)
+    while True:
+        try:
+            out = _v142_db_hygiene()
+            n = sum(out.values())
+            if n:
+                top = ", ".join(f"{k}={v}" for k, v in sorted(out.items(), key=lambda x: -x[1])[:5] if v)
+                log.info(f"🧹 faxina do banco: {n} linhas antigas removidas ({top}) em "
+                         f"{_V142_HYGIENE['seconds']}s")
+                if _V142_PC_DROP_S > 0:
+                    _v142_drop_data_cache()
+        except Exception as e:
+            log.warning(f"faxina do banco: {str(e)[:160]}")
+        time.sleep(max(1800, _V142_HYGIENE_S or 86400))
+
+
+# ─── ACP: um listener só, drain só com evento no arquivo ─────────────────────────────────────
+_V142_ACP = {"drain_skipped": 0, "drain_spawned": 0, "adopted": 0, "killed": 0, "spawned": 0}
+_V142_ACP_RUN_PREV = _acp_run
+_V142_ACP_LISTENER_PREV = _acp_start_listener
+
+
+def _acp_run(args, timeout=45):  # noqa: F811
+    """O listener anexa eventos ao arquivo e o drain consome; arquivo vazio = nada a drenar,
+    então não há motivo para subir um processo Node a cada poucos segundos."""
+    try:
+        a = list(args or [])
+        if a[:2] == ["events", "drain"] and _ACP_EVENTS_FILE in a:
+            try:
+                size = os.path.getsize(_ACP_EVENTS_FILE)
+            except OSError:
+                size = 0
+            if size <= 0:
+                _V142_ACP["drain_skipped"] += 1
+                return 0, '{"events": [], "remaining": 0}', ""
+            _V142_ACP["drain_spawned"] += 1
+    except Exception:
+        pass
+    return _V142_ACP_RUN_PREV(args, timeout=timeout)
+
+
+def _v142_listener_cmd_ok(parts) -> bool:
+    return ("events" in parts and "listen" in parts and _ACP_EVENTS_FILE in parts
+            and any(p.endswith("/acp") or p == "acp" or "acp-cli" in p or p.endswith("acp.js")
+                    for p in parts))
+
+
+def _v142_acp_listener_pids() -> list:
+    found = []
+    try:
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/cmdline", "rb") as fh:
+                    raw = fh.read()
+                with open(f"/proc/{d}/stat", "rb") as fh:
+                    st = fh.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            parts = [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+            if not _v142_listener_cmd_ok(parts):
+                continue
+            try:
+                state = st.rsplit(")", 1)[1].split()[0]
+                started = int(st.rsplit(")", 1)[1].split()[19])
+            except Exception:
+                state, started = "?", 0
+            if state == "Z":
+                continue
+            found.append((started, int(d)))
+    except Exception:
+        return []
+    return [pid for _, pid in sorted(found)]
+
+
+def _v142_pid_is_listener(pid) -> bool:
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            parts = [x.decode("utf-8", "replace") for x in fh.read().split(b"\0") if x]
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            state = fh.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[0]
+        return state != "Z" and _v142_listener_cmd_ok(parts)
+    except Exception:
+        return False
+
+
+def _acp_start_listener():  # noqa: F811
+    """Um listener por arquivo de eventos. O processo Node sobrevive à reciclagem do worker que o
+    criou; o dono seguinte adota o que já roda e encerra duplicados em vez de abrir outro."""
+    st = _ACP_STATE
+    lp = st.get("listener")
+    if lp is not None and getattr(lp, "poll", None) is not None and lp.poll() is None:
+        return
+    pid = int(st.get("listener_pid") or 0)
+    if pid and _v142_pid_is_listener(pid):
+        return
+    found = _v142_acp_listener_pids()
+    if found:
+        keep = found[0]
+        for extra in found[1:]:
+            try:
+                os.kill(extra, signal.SIGTERM)
+                _V142_ACP["killed"] += 1
+            except OSError:
+                pass
+        st["listener"] = None
+        st["listener_pid"] = keep
+        _V142_ACP["adopted"] += 1
+        log.info(f"🏪 ACP: listener em execução adotado (pid {keep}); "
+                 f"duplicados encerrados: {len(found) - 1}")
+        return
+    st["listener"] = None
+    _V142_ACP_LISTENER_PREV()
+    lp = st.get("listener")
+    if lp is not None:
+        st["listener_pid"] = int(getattr(lp, "pid", 0) or 0)
+        _V142_ACP["spawned"] += 1
+
+
+# ─── liquidação pendente com autorização vencida ─────────────────────────────────────────────
+# Uma autorização EIP-3009 só pode ser executada até validBefore. Passado esse prazo (com folga
+# para inclusão em bloco), o estado do nonce no contrato do USDC é definitivo: nonce livre =
+# nada foi cobrado e o reenvio para; nonce usado = houve transferência, a TX é procurada no log
+# AuthorizationUsed e a entrega segue pelo reconciliador. Sem prazo legível (Solana, Algorand),
+# a pendência sem TX vai para revisão manual depois de PENDING_MAX_AGE_S.
+_V142_SETTLE_GRACE_S = _v142_env_int("SETTLE_EXPIRY_GRACE_S", 120, 30, 3600)
+_V142_PENDING_MAX_AGE_S = _v142_env_int("PENDING_MAX_AGE_S", 21600, 1800, 30 * 86400)
+_V142_PENDING = {"expired": 0, "review": 0, "found_tx": 0, "rpc_wait": 0}
+
+
+def _v142_auth_fields(pending):
+    payload = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
+    inner = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    auth = inner.get("authorization") if isinstance(inner.get("authorization"), dict) else {}
+    frm = str(auth.get("from") or "").strip().lower()
+    nonce = str(auth.get("nonce") or "").strip().lower()
+    try:
+        vb = int(str(auth.get("validBefore") or "0").strip() or "0")
+    except (TypeError, ValueError):
+        vb = 0
+    if not re.fullmatch(r"0x[0-9a-f]{40}", frm) or not re.fullmatch(r"0x[0-9a-f]{64}", nonce):
+        return "", "", 0
+    if not (1_500_000_000 < vb < 100_000_000_000):
+        vb = 0
+    return frm, nonce, vb
+
+
+def _v142_evm_ok(req) -> bool:
+    net = str((req or {}).get("network") or "").lower()
+    asset = str((req or {}).get("asset") or "")
+    return bool(re.fullmatch(r"0x[0-9a-fA-F]{40}", asset)) and (
+        net.startswith("eip155:") or net in ("base", "polygon", "arbitrum"))
+
+
+def _v142_evm_auth_used(req, authorizer, nonce):
+    """True/False: estado do nonce no contrato do ativo. None: RPC sem resposta confiável."""
+    if not _v142_evm_ok(req):
+        return None
+    data = (_sel4("authorizationState(address,bytes32)") + authorizer[2:].rjust(64, "0")
+            + nonce[2:])
+    try:
+        out = _evm_rpc_call(str(req.get("network")), "eth_call",
+                            [{"to": str(req.get("asset")), "data": data}, "latest"], timeout=8)
+    except Exception as e:
+        log.info(f"⏳ authorizationState sem resposta: {str(e)[:120]}")
+        return None
+    if not isinstance(out, str) or not re.fullmatch(r"0x[0-9a-fA-F]{1,64}", out):
+        return None
+    return int(out, 16) != 0
+
+
+def _v142_evm_auth_tx(req, authorizer, nonce, since_ts) -> str:
+    """TX que consumiu o nonce (evento AuthorizationUsed), procurada nos blocos recentes."""
+    if not _v142_evm_ok(req):
+        return ""
+    network = str(req.get("network"))
+    block_s = {"base": 2.0, "polygon": 2.1, "arbitrum": 0.26}.get(_chain_for_network(network), 2.0)
+    try:
+        latest = int(str(_evm_rpc_call(network, "eth_blockNumber", [], timeout=8)), 16)
+        span = min(9000, int(max(0.0, time.time() - float(since_ts or 0) + 900) / block_s) + 60)
+        topic0 = "0x" + _keccak256(b"AuthorizationUsed(address,bytes32)").hex()
+        logs = _evm_rpc_call(network, "eth_getLogs", [{
+            "address": str(req.get("asset")), "fromBlock": hex(max(0, latest - span)),
+            "toBlock": "latest",
+            "topics": [topic0, "0x" + authorizer[2:].rjust(64, "0"), nonce]}], timeout=12)
+    except Exception as e:
+        log.info(f"⏳ busca do AuthorizationUsed sem resposta: {str(e)[:120]}")
+        return ""
+    for lg in (logs or []):
+        txh = str((lg or {}).get("transactionHash") or "").lower()
+        if re.fullmatch(r"0x[0-9a-f]{64}", txh):
+            return txh
+    return ""
+
+
+def _v142_settle_alert(fp, text) -> None:
+    try:
+        if not LEDGER.cache_claim(f"settle:final:{fp}", 30 * 86400):
+            return
+    except Exception:
+        pass
+    try:
+        _v4104_tg_async(text)
+    except Exception:
+        pass
+
+
+def _v142_expired_response():
+    return False, "settlement-expired:authorization-expired-unsettled", {}
+
+
+def _v142_settle_gate(pending, allow_plan_delivery, due_only):
+    """None: o reenvio normal segue. Tupla: a pendência foi decidida aqui."""
+    fp = str(pending.get("fingerprint") or "")
+    if not fp or pending.get("tx"):
+        return None
+    if pending.get("state") == "expired":
+        return _v142_expired_response()
+    now = time.time()
+    frm, nonce, vb = _v142_auth_fields(pending)
+    age = now - float(pending.get("ts") or now)
+    if vb:
+        if now < vb + _V142_SETTLE_GRACE_S:
+            return None
+    elif age < _V142_PENDING_MAX_AGE_S:
+        return None
+    owner = f"{os.getpid()}:{threading.get_ident()}:expiry"
+    try:
+        if not LEDGER.pending_claim(fp, owner, lease_s=90, due_only=due_only):
+            cur = LEDGER.pending_get(fp) or pending
+            if cur.get("state") == "expired":
+                return _v142_expired_response()
+            return _v4842_pending_response(cur, "operation-in-flight")
+    except Exception:
+        return _v4842_pending_response(pending, "claim-error")
+    endpoint = str(pending.get("endpoint") or "")
+    fac = str(pending.get("facilitator") or "?")
+    req = pending.get("requirement") or {}
+    last = str(pending.get("last_error") or "").strip()[:80] or "sem motivo informado"
+    review = (False, "settlement-review:settlement-unconfirmed",
+              {"settlement_seen": True, "new_payment_required": False})
+    if not vb:
+        LEDGER.pending_release(fp, "settlement-unconfirmed-after-max-age", "needs_review",
+                               retry_s=86400)
+        _V142_PENDING["review"] += 1
+        log.warning(f"🔎 pendência sem confirmação {endpoint} fp={fp[:12]} fac={fac}: "
+                    f"reenvio parado após {int(age // 3600)} h")
+        _v142_settle_alert(fp, (
+            f"🔎 Pagamento sem confirmação há {int(age // 3600)} h: {endpoint} · {fac} · "
+            f"fp {fp[:12]} · último motivo: {last}. O reenvio automático parou. Confira na "
+            f"carteira se o valor entrou; se entrou, a entrega ou o estorno é manual."))
+        return review
+    used = _v142_evm_auth_used(req, frm, nonce)
+    if used is False:
+        LEDGER.pending_release(fp, "authorization-expired-unsettled", "expired",
+                               retry_s=10 * 365 * 86400)
+        _V142_PENDING["expired"] += 1
+        log.warning(f"⌛ pendência encerrada sem cobrança {endpoint} fp={fp[:12]} fac={fac}: "
+                    f"autorização vencida e nonce livre on-chain (último motivo: {last})")
+        _v142_settle_alert(fp, (
+            f"⌛ Pendência encerrada sem cobrança: {endpoint} · {fac} não liquidou ({last}) e a "
+            f"autorização do comprador venceu. On-chain: o nonce não foi usado, nenhum valor saiu "
+            f"da carteira dele. O reenvio parou; se ele tentar de novo, recebe um 402 novo."))
+        return _v142_expired_response()
+    if used is True:
+        txh = _v142_evm_auth_tx(req, frm, nonce, pending.get("ts") or 0)
+        if txh:
+            LEDGER.pending_save(fp, endpoint, txh, req, pending.get("payer", ""),
+                                payload=pending.get("payload"),
+                                facilitator=pending.get("facilitator", ""),
+                                facilitator_url=pending.get("facilitator_url", ""),
+                                request_fp=pending.get("request_fp", ""),
+                                rid=pending.get("rid", ""),
+                                header_hash=pending.get("header_hash", ""),
+                                state="awaiting_delivery")
+            LEDGER.pending_release(fp, "authorization-used-tx-found", "awaiting_delivery",
+                                   retry_s=5)
+            _V142_PENDING["found_tx"] += 1
+            log.warning(f"🔗 pendência {endpoint} fp={fp[:12]}: nonce usado on-chain, TX {txh} "
+                        f"encontrada; a reconciliação segue com a prova")
+            cur = LEDGER.pending_get(fp) or pending
+            return _v4842_reconcile_known(cur, allow_plan_delivery)
+        LEDGER.pending_release(fp, "authorization-used-onchain-tx-unknown", "needs_review",
+                               retry_s=86400)
+        _V142_PENDING["review"] += 1
+        _v142_settle_alert(fp, (
+            f"🚨 Pagamento executado sem TX conhecida: {endpoint} · {fac} · fp {fp[:12]}. O nonce "
+            f"da autorização aparece como usado on-chain, mas a TX não foi achada nos blocos "
+            f"recentes. Confira o recebimento na carteira e entregue ou estorne manualmente."))
+        return review
+    if now > vb + 86400:
+        LEDGER.pending_release(fp, "authorization-state-unknown", "needs_review", retry_s=86400)
+        _V142_PENDING["review"] += 1
+        _v142_settle_alert(fp, (
+            f"🔎 Pendência sem prova há mais de 1 dia: {endpoint} · {fac} · fp {fp[:12]}. Os RPCs "
+            f"não responderam ao estado da autorização. O reenvio parou; confira manualmente."))
+        return review
+    LEDGER.pending_release(fp, "awaiting-authorization-state", "pending", retry_s=900)
+    _V142_PENDING["rpc_wait"] += 1
+    return _v4842_pending_response(pending, "awaiting-authorization-state")
+
+
+_V142_RETRY_PREV = _v4842_retry_original_settle
+
+
+def _v4842_retry_original_settle(pending, allow_plan_delivery, due_only=False):  # noqa: F811
+    try:
+        out = _v142_settle_gate(pending, allow_plan_delivery, due_only)
+    except Exception as e:
+        log.debug(f"pendência: verificação do prazo falhou: {e}")
+        out = None
+    if out is not None:
+        return out
+    return _V142_RETRY_PREV(pending, allow_plan_delivery, due_only=due_only)
+
+
+# ─── varredura de arquivos sensíveis: não é demanda ──────────────────────────────────────────
+# Dicionários de scanner pedem chaves SSH, históricos de shell, logs de erro, dumps de memória,
+# metadados de controle de versão e configurações de clientes FTP/SFTP. Esses caminhos chegavam
+# ao radar como produto novo, viravam proposta e entravam na auto-aprovação.
+_V142_RECON = re.compile(
+    r"(^|/)(?:authorized_keys2?|known_hosts|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|"
+    r"_?netrc|\.netrc|_?pgpass|\.(?:bash|zsh|sh|mysql|psql|python|node_repl|sqlite)_history|"
+    r"(?:bash|zsh|mysql|psql)_history|\.history|\.lesshst|\.viminfo|"
+    r"\.(?:bash_profile|bashrc|zshrc|profile|cshrc|login|logout|inputrc)|"
+    r"(?:php_?|apache_?|nginx_?)?error[_.-]?log|access[_.-]?log|debug[_.-]?log|errors?\.txt|"
+    r"core(?:\.\d+)?|ftpsync\.settings|sftp-config\.json|\.?ftpconfig|\.remote-sync\.json|"
+    r"sitemanager\.xml|recentservers\.xml|filezilla\.xml|winscp\.ini|ws_ftp\.ini|"
+    r"\.ds_store|thumbs\.db|desktop\.ini|web\.config|crossdomain\.xml|clientaccesspolicy\.xml|"
+    r"settings\.xml|server\.(?:key|crt|pem|csr)|"
+    r"\.travis\.yml|\.gitlab-ci\.yml|jenkinsfile|vagrantfile|dockerfile|"
+    r"gemfile(?:\.lock)?|pipfile(?:\.lock)?|requirements\.txt|yarn\.lock|\.editorconfig|"
+    r"\.babelrc|\.eslintrc(?:\.\w+)?|\.npmignore|\.gitignore|\.gitattributes|"
+    r"[^/]*\.(?:jks|keystore|kdbx|ovpn|ppk|swp|swo|orig|save|old|rej|bkp|backup|dmp|hprof)|"
+    r"[^/]*~)$"
+    r"|(^|/)(?:cvs|_darcs|\.bzr|\.hg|\.svn|\.git|_mtn|_fossil_|web-inf|meta-inf|\.circleci|"
+    r"\.github)(?:/|$)"
+    r"|(^|/)(?:manager/html|jmx-console|web-console|jolokia|hudson|solr/admin|"
+    r"druid/index\.html|nacos)(?:/|$)",
+    re.I)
+_V142_SCAN_PREV = _is_scan_noise
+
+
+def _v142_is_scan_noise(path):
+    p = str(path or "")
+    if _V142_SCAN_PREV(p):
+        return True
+    q = p.split("?", 1)[0].split("#", 1)[0]
+    return bool(q and _V142_RECON.search(q) and not _route_now_live(q))
+
+
+_is_scan_noise = _v142_is_scan_noise
+
+
+# ─── produto removido da fábrica: 410 com alternativas, fora do radar de demanda ─────────────
+def _v142_removed_product(path) -> str:
+    p = str(path or "").split("?", 1)[0]
+    if not p or _route_now_live(p) or p in BASE_PRICES:
+        return ""
+    try:
+        _factory_reload()
+    except Exception:
+        pass
+    spec = (_FACTORY.get("items") or {}).get(p)
+    if isinstance(spec, dict) and spec.get("status") not in (None, "", "live"):
+        return str(spec.get("status"))
+    if p in _V4896_FACTORY_RETIRED:
+        return "retired"
+    return ""
+
+
+_V142_DEMAND_ELIGIBLE_PREV = _repeat_demand_eligible
+
+
+def _repeat_demand_eligible(path: str, hits: int, ips: int) -> bool:  # noqa: F811
+    if not _V142_DEMAND_ELIGIBLE_PREV(path, hits, ips):
+        return False
+    try:
+        return not _v142_removed_product(path)
+    except Exception:
+        return True
+
+
+_V142_BACKLOG_PREV = _cortex_backlog
+
+
+def _cortex_backlog(days: int = 7, min_ips: int = 3, limit: int = 12):  # noqa: F811
+    rows = _V142_BACKLOG_PREV(days, min_ips, limit * 2)
+    out = []
+    for b in rows or []:
+        p = b.get("requested_path") if isinstance(b, dict) else None
+        try:
+            if p and (_is_scan_noise(p) or _v142_removed_product(p)):
+                continue
+        except Exception:
+            pass
+        out.append(b)
+        if len(out) >= limit:
+            break
+    return out
+
+
+@app.before_request
+def _v142_removed_product_gone():
+    try:
+        p = request.path
+        spec = (_FACTORY.get("items") or {}).get(p)
+        if not (isinstance(spec, dict) and spec.get("status") not in (None, "", "live")):
+            return None
+        if (request.method not in ("GET", "HEAD", "POST") or _is_scan_noise(p)
+                or _route_now_live(p) or p in BASE_PRICES):
+            return None
+        base = _public_base()
+        alts = [u for u in (_suggest_paths(p) or []) if u != base + p][:3]
+        reason = {"synthetic_source": "its data source did not return real data",
+                  "echo_source": "its source returned the caller's own IP, not market data",
+                  "site_page": "it was a website page path, not a data product"}.get(
+            str(spec.get("quarantine_kind") or ""), "removed from the catalog")
+        r = jsonify({
+            "error": "gone", "status": "removed", "requested": p, "reason": reason,
+            "charged": False,
+            "message": "This product was removed from the catalog; no payment is requested.",
+            "alternatives": alts,
+            "catalog": f"{base}/llms.txt", "all_endpoints": f"{base}/get-pricing"})
+        r.status_code = 410
+        r.headers["Cache-Control"] = "public, max-age=3600"
+        return r
+    except Exception:
+        return None
+
+
+# ─── /commodity-price: apelidos comuns; símbolo inválido recebe 400, sem desafio 402 ─────────
+_V142_COMMODITY_ALIASES = {
+    "GOLD": "GOLD", "XAU": "GOLD", "XAUUSD": "GOLD", "XAU/USD": "GOLD", "GC": "GOLD",
+    "GC=F": "GOLD", "OURO": "GOLD",
+    "SILVER": "SILVER", "XAG": "SILVER", "XAGUSD": "SILVER", "XAG/USD": "SILVER", "SI": "SILVER",
+    "SI=F": "SILVER", "PRATA": "SILVER",
+    "OIL_WTI": "OIL_WTI", "WTI": "OIL_WTI", "OIL": "OIL_WTI", "CRUDE": "OIL_WTI",
+    "CRUDE_OIL": "OIL_WTI", "CL": "OIL_WTI", "CL=F": "OIL_WTI", "USOIL": "OIL_WTI",
+    "PETROLEO": "OIL_WTI",
+    "OIL_BRENT": "OIL_BRENT", "BRENT": "OIL_BRENT", "BZ": "OIL_BRENT", "BZ=F": "OIL_BRENT",
+    "UKOIL": "OIL_BRENT",
+    "COPPER": "COPPER", "HG": "COPPER", "HG=F": "COPPER", "XCU": "COPPER", "COBRE": "COPPER",
+    "NATGAS": "NATGAS", "NATURAL_GAS": "NATGAS", "NATURALGAS": "NATGAS", "GAS": "NATGAS",
+    "NG": "NATGAS", "NG=F": "NATGAS",
+}
+
+
+_V142_COMMODITY_CANON = ("GOLD", "SILVER", "OIL_WTI", "OIL_BRENT", "COPPER", "NATGAS")
+
+
+def _v142_commodity_symbol(raw) -> str:
+    s = re.sub(r"[\s-]+", "_", str(raw or "").strip().upper()) or "GOLD"
+    return _V142_COMMODITY_ALIASES.get(s, s)
+
+
+# ─── /forex-rate: par validado na chegada (400, sem 402), nunca taxa fixa nem zero ───────────
+_V142_ISO4217 = frozenset("""
+AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP
+BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP FOK
+GBP GEL GGP GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS IMP INR IQD IRR ISK JEP JMD JOD
+JPY KES KGS KHR KID KMF KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP
+MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON
+RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP
+TRY TTD TVD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XDR XOF XPF YER ZAR ZMW
+ZWG ZWL
+""".split())
+_V142_FX_CACHE = {"ts": 0.0, "rates": {}, "date": "", "source": ""}
+_V142_FX_LOCK = threading.Lock()
+_V142_FX_TTL_S = _v142_env_int("FX_CACHE_S", 600, 60, 3600)
+
+
+def _v142_fx_pair(raw):
+    s = str(raw or "").strip().upper()
+    m = re.fullmatch(r"([A-Z]{3})\s*[/_\-:. ]?\s*([A-Z]{3})", s)
+    if not m:
+        return None
+    b, q = m.group(1), m.group(2)
+    if b not in _V142_ISO4217 or q not in _V142_ISO4217 or b == q:
+        return None
+    return b, q
+
+
+def _v142_fx_table():
+    """Tabela de taxas com base USD (cache curta). None quando nenhuma fonte respondeu."""
+    now = time.time()
+    with _V142_FX_LOCK:
+        if _V142_FX_CACHE["rates"] and now - _V142_FX_CACHE["ts"] < _V142_FX_TTL_S:
+            return dict(_V142_FX_CACHE)
+    sources = (("exchangerate-api", "https://api.exchangerate-api.com/v4/latest/USD"),
+               ("open.er-api", "https://open.er-api.com/v6/latest/USD"))
+    for name, url in sources:
+        try:
+            r = requests.get(url, timeout=8)
+            if not r.ok:
+                continue
+            d = r.json()
+            rates = d.get("rates") if isinstance(d, dict) else None
+            if not isinstance(rates, dict) or not rates.get("EUR"):
+                continue
+            clean = {}
+            for k, v in rates.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if fv > 0 and re.fullmatch(r"[A-Z]{3}", str(k)):
+                    clean[str(k)] = fv
+            clean["USD"] = 1.0
+            day = str(d.get("date") or "")
+            if not day and d.get("time_last_update_unix"):
+                try:
+                    day = time.strftime("%Y-%m-%d", time.gmtime(int(d["time_last_update_unix"])))
+                except Exception:
+                    day = ""
+            with _V142_FX_LOCK:
+                _V142_FX_CACHE.update({"ts": now, "rates": clean, "date": day, "source": name})
+                return dict(_V142_FX_CACHE)
+        except Exception as e:
+            log.debug(f"fx {name}: {e}")
+    return None
+
+
+def _v142_forex_rate():
+    raw = request.args.get("pair", "EUR/USD")
+    ts = int(time.time())
+    meta = {"ts": ts, "provider": "Losbeto/Forex", "version": VERSION}
+    pr = _v142_fx_pair(raw)
+    if not pr:
+        return dict(meta, pair=str(raw or "")[:16], status="unavailable", charged=False,
+                    error="invalid pair: use two ISO-4217 codes, e.g. EUR/USD, EURUSD or USD-JPY")
+    b, q = pr
+    tab = _v142_fx_table()
+    if not tab:
+        return dict(meta, pair=f"{b}/{q}", status="unavailable",
+                    error="No live FX source reachable right now. Not charged for stale data.")
+    rates = tab.get("rates") or {}
+    if b not in rates or q not in rates:
+        miss = b if b not in rates else q
+        return dict(meta, pair=f"{b}/{q}", status="unavailable",
+                    error=f"{miss} is not covered by the live FX source. Not charged.")
+    rate = float(rates[q]) / float(rates[b])
+    return dict(meta, pair=f"{b}/{q}", rate=float(f"{rate:.8g}"), base=b, quote=q,
+                inverse=float(f"{1.0 / rate:.8g}"), timestamp=tab.get("date") or None,
+                source=tab.get("source") or "fx")
+
+
+_PARAM_RULES["/forex-rate"] = {
+    "param": "pair",
+    "pattern": r"^[A-Z]{3}\s*[/_\-:. ]?\s*[A-Z]{3}$",
+    "examples": ["EUR/USD", "USD/JPY", "GBP/USD", "USD/BRL", "EURUSD"],
+}
+_V142_PREFLIGHT_PREV = _preflight_param_check
+
+
+def _v142_param_400(path, param, raw, examples, rule):
+    base = _public_base()
+    return ({"error": "invalid_param", "param": param, "received": str(raw)[:32],
+             "valid_examples": list(examples), "rule": rule,
+             "how_to_call": f"GET {base}{path}?{param}={examples[0]}",
+             "free_preview": f"{base}{path}?preview=1", "charged": False,
+             "note": ("No payment challenge was issued. Fix the parameter and retry — this call "
+                      f"costs ${_usd3(get_dynamic_price(path))} once the parameter is valid."),
+             "ts": int(time.time())}, 400)
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    out = _V142_PREFLIGHT_PREV(path, check_required)
+    if out is not None:
+        return out
+    try:
+        if path == "/forex-rate":
+            raw = request.args.get("pair")
+            if raw is not None and str(raw).strip() != "" and not _v142_fx_pair(raw):
+                return _v142_param_400(path, "pair", raw, _PARAM_RULES["/forex-rate"]["examples"],
+                                       "two different ISO-4217 currency codes, e.g. EUR/USD, "
+                                       "EURUSD or USD-JPY")
+        elif path == "/commodity-price":
+            raw = request.args.get("symbol")
+            if (raw is not None and str(raw).strip() != ""
+                    and _v142_commodity_symbol(raw) not in _V142_COMMODITY_CANON):
+                return _v142_param_400(path, "symbol", raw, _V142_COMMODITY_CANON,
+                                       "one of GOLD, SILVER, OIL_WTI, OIL_BRENT, COPPER, NATGAS "
+                                       "(aliases such as XAU, XAG, WTI, BRENT, HG, NG accepted)")
+        elif path == "/trust-hash":
+            raw = request.args.get("sha256")
+            if raw is not None and str(raw).strip() != "" and not re.fullmatch(
+                    r"[0-9a-fA-F]{64}", str(raw).strip()):
+                return _v142_param_400(path, "sha256", raw, ["e3b0c44298fc1c149afbf4c8996fb924"
+                                                             "27ae41e4649b934ca495991b7852b855"],
+                                       "SHA-256 as 64 hexadecimal characters")
+    except Exception as e:
+        log.debug(f"preflight {path}: {e}")
+    return None
+
+
+# ─── Groq: limite de um modelo não derruba o provedor inteiro ────────────────────────────────
+_V142_GROQ = {"ids": [], "cool": {}, "switches": 0}
+_V142_GROQ_FALLBACK_IDS = ("openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+
+
+def _v142_groq_ids_seen(ids) -> None:
+    try:
+        _V142_GROQ["ids"] = [str(i) for i in (ids or []) if i]
+    except Exception:
+        pass
+
+
+def _v142_groq_alternates(failed: str) -> list:
+    now = time.time()
+    ids = list(_V142_GROQ["ids"]) or list(_V142_GROQ_FALLBACK_IDS)
+    bad = ("whisper", "tts", "embed", "guard", "moderation", "orpheus", "vision", "audio",
+           "playai", "compound")
+    clean = [i for i in ids if not any(t in i.lower() for t in bad)]
+    ranked, seen = [], set()
+    for pref in _GROQ_PREF:
+        for i in clean:
+            if pref in i and i not in seen:
+                seen.add(i)
+                ranked.append(i)
+    ranked += [i for i in clean if i not in seen]
+    return [i for i in ranked
+            if i != failed and float(_V142_GROQ["cool"].get(i, 0)) <= now][:2]
+
+
+def _v142_groq_after_429(model, resp, prompt, max_tokens, temperature):
+    """Modelo em limite de taxa esfria pelo Retry-After; até dois outros modelos da mesma chave
+    tentam a resposta. (texto, None) quando um respondeu; None quando nenhum."""
+    try:
+        wait = float((resp.headers or {}).get("retry-after") or 0)
+    except (TypeError, ValueError):
+        wait = 0.0
+    body = ""
+    try:
+        body = (resp.text or "")[:300].lower()
+    except Exception:
+        pass
+    if wait <= 0:
+        wait = 3600.0 if ("per day" in body or "tokens per day" in body or "rpd" in body) else 60.0
+    _V142_GROQ["cool"][str(model)] = time.time() + min(wait, 6 * 3600)
+    for alt in _v142_groq_alternates(str(model)):
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {GROQ_KEY}",
+                                       "Content-Type": "application/json"},
+                              json=_groq_payload(alt, prompt, max_tokens, temperature),
+                              timeout=25)
+        except Exception as e:
+            log.info(f"Groq '{alt}' (alternativo): {str(e)[:100]}")
+            continue
+        if r.ok:
+            try:
+                txt = r.json()["choices"][0]["message"].get("content") or ""
+            except Exception:
+                txt = ""
+            if txt.strip():
+                _V142_GROQ["switches"] += 1
+                log.info(f"Groq: '{model}' em limite de taxa — resposta veio de '{alt}'")
+                return txt, None
+            continue
+        if r.status_code == 429:
+            _V142_GROQ["cool"][alt] = time.time() + 60.0
+    return None
+
+
+_V142_GROQ_MODEL_PREV = groq_model
+
+
+def groq_model() -> str:  # noqa: F811
+    m = _V142_GROQ_MODEL_PREV()
+    try:
+        if os.environ.get("GROQ_MODEL", "").strip():
+            return m
+        if float(_V142_GROQ["cool"].get(m, 0)) > time.time():
+            alts = _v142_groq_alternates(m)
+            if alts:
+                return alts[0]
+    except Exception:
+        pass
+    return m
+
+
+# ─── painel e avisos: texto sem perder snake_case ────────────────────────────────────────────
+def _v142_supersede_reason(tgt) -> str:
+    try:
+        if _is_scan_noise(tgt):
+            return "caminho de scanner (arquivo sensível ou varredura), não é demanda"
+        if tgt in _AUTO_ALIASES:
+            return "o alias já existe"
+        if _route_now_live(tgt):
+            return "a rota já está no ar"
+    except Exception:
+        pass
+    return "sem efeito: o alvo já foi resolvido"
+
+
+# ─── POST nas rotas pagas que só aceitavam GET ───────────────────────────────────────────────
+# Clientes x402 e frameworks de agente costumam chamar com POST e JSON. A rota paga recebe os
+# campos do corpo como parâmetros (a query tem prioridade) e responde igual ao GET: 402 com o
+# preço, prévia, ou o dado depois do pagamento.
+_V142_POST = {"served": 0, "last_paths": deque(maxlen=20)}
+_V142_POST_MAX = 64 * 1024
+# Corpo de request com teto (MAX_BODY_MB, padrão 2 MB): um POST gigante recebe 413 em vez de ser
+# lido inteiro para a memória do worker. Os textos aceitos pelas rotas ficam em poucos KB.
+if not app.config.get("MAX_CONTENT_LENGTH"):
+    app.config["MAX_CONTENT_LENGTH"] = _v142_env_int("MAX_BODY_MB", 2, 1, 64) * 1024 * 1024
+
+
+def _v142_scalar(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (list, tuple)):
+        if all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in v):
+            return ",".join(str(x) for x in v)
+        return json.dumps(v, separators=(",", ":"))
+    if isinstance(v, dict):
+        return json.dumps(v, separators=(",", ":"))
+    return None
+
+
+def _v142_post_args():
+    merged = {}
+    try:
+        if (request.content_length or 0) <= _V142_POST_MAX:
+            body = request.get_json(silent=True)
+            if isinstance(body, dict):
+                if isinstance(body.get("params"), dict) and not body.get("jsonrpc"):
+                    body = dict(body["params"], **{k: v for k, v in body.items() if k != "params"})
+                for k, v in body.items():
+                    if isinstance(k, str) and 0 < len(k) <= 64:
+                        sv = _v142_scalar(v)
+                        if sv is not None:
+                            merged[k] = sv[:4096]
+            elif request.form:
+                for k in request.form.keys():
+                    merged[k] = str(request.form.get(k) or "")[:4096]
+    except Exception:
+        pass
+    for k, v in request.args.items(multi=True):
+        merged[k] = v
+    return merged
+
+
+@app.before_request
+def _v142_post_as_get():
+    try:
+        if request.method != "POST" or not isinstance(request.routing_exception,
+                                                       _V142_MethodNotAllowed):
+            return None
+        p = request.path
+        if p not in BASE_PRICES:
+            return None
+        adapter = app.url_map.bind_to_environ(request.environ)
+        endpoint, view_args = adapter.match(p, method="GET")
+        fn = app.view_functions.get(endpoint)
+        if fn is None:
+            return None
+        request.__dict__["args"] = _V142_IMD(list(_v142_post_args().items()))
+        _V142_POST["served"] += 1
+        _V142_POST["last_paths"].append(p)
+        return fn(**(view_args or {}))
+    except Exception as e:
+        log.debug(f"post→get {request.path}: {e}")
+        return None
+
+
+# ─── MCP: versão negociada e Server Card no formato final ────────────────────────────────────
+_V142_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_V142_MCP_HANDLE_PREV = _mcp_handle
+
+
+def _mcp_handle(msg: dict):  # noqa: F811
+    out = _V142_MCP_HANDLE_PREV(msg)
+    try:
+        if isinstance(msg, dict) and msg.get("method") == "initialize" and isinstance(out, dict):
+            want = str(((msg.get("params") or {}).get("protocolVersion")) or "")
+            res = out.get("result")
+            if isinstance(res, dict) and want in _V142_MCP_VERSIONS:
+                res["protocolVersion"] = want
+                try:
+                    from flask import g as _g
+                    _g.v142_mcp_version = want
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return out
+
+
+def _v142_mcp_headers(resp):
+    if request.path in ("/mcp", "/mcp/jsonrpc", "/mcp/v1/message:send", "/mcp/mcp", "/api/mcp",
+                        "/api/mcp/mcp", "/mcp/v1", "/mcp/v1/mcp", "/messages", "/"):
+        try:
+            from flask import g as _g
+            v = getattr(_g, "v142_mcp_version", "") or ""
+        except Exception:
+            v = ""
+        if not v:
+            asked = str(request.headers.get("MCP-Protocol-Version") or "").strip()
+            v = asked if asked in _V142_MCP_VERSIONS else ""
+        if v or request.path != "/":
+            resp.headers["MCP-Protocol-Version"] = v or MCP_PROTOCOL_VERSION
+    return resp
+
+
+try:
+    _v142_funcs = app.after_request_funcs.get(None) or []
+    for _i, _f in enumerate(list(_v142_funcs)):
+        if getattr(_f, "__name__", "") == "_mcp_negotiation_headers":
+            _v142_funcs[_i] = _v142_mcp_headers
+except Exception:
+    pass
+
+
+def _v142_server_card_doc() -> dict:
+    """MCP Server Card (SEP-2127): identidade, versão e endpoints remotos. As ferramentas ficam
+    no tools/list da conexão; dados de pagamento vão em _meta com namespace."""
+    base = _public_base()
+    return {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": "io.github.rmartins1451/losbeto",
+        "title": "Losbeto — Market Data for AI Agents",
+        "version": _semver_clean(VERSION),
+        "description": ("Market data, Brazil point-in-time macro and an LLM gateway for AI agents. "
+                        "Free delayed samples; live calls paid per call in USDC via x402 "
+                        "(Base, Solana, Algorand) or with a prepaid key."),
+        "websiteUrl": base,
+        "repository": {"url": "https://github.com/rmartins1451/losbeto", "source": "github"},
+        "icons": [{"src": f"{base}/favicon.png", "mimeType": "image/png"}],
+        "remotes": [{"type": "streamable-http", "url": f"{base}/mcp",
+                     "supportedProtocolVersions": list(_V142_MCP_VERSIONS)}],
+        "_meta": {"xyz.losbeto/payments": {
+            "x402": f"{base}/.well-known/x402.json",
+            "pricing": f"{base}/get-pricing",
+            "auth": ("No OAuth server. Free samples need no auth; live data is paid per call "
+                     "(x402) or with Authorization: Bearer <key> from /buy-credits."),
+            "docs": f"{base}/llms.txt"}},
+    }
+
+
+globals()["_server_card_doc"] = _v142_server_card_doc
+
+
+def _v142_card_view():
+    return _discovery_headers(jsonify(_v142_server_card_doc()))
+
+
+for _v142_rule in ("/.well-known/mcp/server-cards.json", "/.well-known/mcp-server-card",
+                   "/.well-known/mcp-server-card.json", "/.well-known/mcp-card"):
+    try:
+        app.add_url_rule(_v142_rule, "v142_card" + re.sub(r"[^a-z0-9]+", "_", _v142_rule),
+                         _v142_card_view)
+    except Exception as _e:
+        log.debug(f"rota {_v142_rule}: {_e}")
+
+
+# ─── Agent Skills: contagem real e caminho legado ────────────────────────────────────────────
+_AGENT_SKILL_MD = _AGENT_SKILL_MD.replace(
+    "payable in USDC (Solana and Base) via x402",
+    "payable in USDC (Base, Solana and Algorand) via x402").replace(
+    "retry the same request with the `X-Payment` header (standard x402 flow;",
+    "retry the same request with the `PAYMENT-SIGNATURE` header (x402 v2; `X-PAYMENT` for v1;").replace(
+    "(server card at `/.well-known/mcp.json`)",
+    "(server card at `/mcp/server-card`, catalog at `/.well-known/ai-catalog.json`)").replace(
+    "1. `GET <endpoint>` without payment returns HTTP 402",
+    "1. `GET <endpoint>` (or `POST` with a JSON body of the same parameters) without payment "
+    "returns HTTP 402")
+_AGENT_SKILL_DIGEST = "sha256:" + hashlib.sha256(_AGENT_SKILL_MD.encode("utf-8")).hexdigest()
+
+
+def _v142_skills_index():
+    n = sum(1 for p in BASE_PRICES if _sellable_now(p))
+    r = jsonify({
+        "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+        "skills": [{
+            "name": "losbeto-x402",
+            "type": "skill-md",
+            "description": (f"Discover, preview free, and pay per call for {n} x402 data "
+                            f"endpoints (USDC on Base, Solana and Algorand) on the Losbeto node."),
+            "url": f"{_public_base()}/.well-known/agent-skills/losbeto-x402/SKILL.md",
+            "digest": _AGENT_SKILL_DIGEST,
+        }],
+    })
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    r.headers["Cache-Control"] = "public, max-age=300"
+    return r
+
+
+if "agent_skills_index" in app.view_functions:
+    app.view_functions["agent_skills_index"] = _v142_skills_index
+try:
+    app.add_url_rule("/.well-known/skills/index.json", "v142_skills_index_legacy",
+                     _v142_skills_index)
+except Exception as _e:
+    log.debug(f"rota skills legado: {_e}")
+
+
+# ─── parâmetros: descrições precisas e obrigatórios verdadeiros ──────────────────────────────
+def _v142_param_text():
+    try:
+        mk = ", ".join(sorted(_GEO_ALPHA_MARKETS))
+    except Exception:
+        mk = "BR, US"
+    try:
+        hz = ", ".join(_FC_HORIZONS)
+    except Exception:
+        hz = "24h"
+    return {
+        ("/agent-call", "task"): "What you need, in plain language; the node routes it to the best endpoint",
+        ("/agent-call", "endpoint"): "Optional endpoint path to call directly, e.g. /fear-greed",
+        ("/agent-reputation", "agentId"): "ERC-8004 agent id (integer) in the Identity Registry",
+        ("/api/v1/best", "task"): "Task in plain language; returns the best-matching endpoints with prices",
+        ("/br-archive", "day"): "Snapshot date YYYY-MM-DD of the point-in-time Brazil macro archive",
+        ("/br-asof", "series"): "Brazil macro series id, e.g. selic_meta_pct or ipca_12m_pct",
+        ("/br-asof", "date"): "As-of date YYYY-MM-DD: the value as it was published on that day",
+        ("/br-bizdays", "from"): "Start date YYYY-MM-DD",
+        ("/br-bizdays", "to"): "End date YYYY-MM-DD (Brazilian business-day calendar)",
+        ("/br-cep", "cep"): "Brazilian postal code (CEP), 8 digits, hyphen optional",
+        ("/br-cnpj", "cnpj"): "Brazilian company id (CNPJ), 14 digits, punctuation optional",
+        ("/br-doc", "doc"): "CPF (11 digits) or CNPJ (14 digits) to validate, punctuation optional",
+        ("/br-pix-code", "key"): "Receiver Pix key: e-mail, phone, CPF/CNPJ or random key",
+        ("/br-pix-code", "amount"): "Optional amount in BRL, e.g. 10.00",
+        ("/br-pix-parse", "code"): "Pix copy-and-paste code (BR Code EMV payload starting with 000201)",
+        ("/br-revisions", "series"): "Brazil macro series id, e.g. ipca_12m_pct",
+        ("/bundle", "paths"): "Comma-separated endpoint paths for one paid call, e.g. /fear-greed,/gas-price",
+        ("/chain-balance", "tokens"): ("Optional comma-separated ERC-20 contract addresses on Base "
+                                       "(up to 20; default USDC, WETH, cbBTC)"),
+        ("/chain-ens", "name"): "ENS name to resolve, e.g. vitalik.eth (or send address= for reverse lookup)",
+        ("/chain-ens", "address"): "EVM address (0x…) for reverse ENS lookup",
+        ("/chain-tx", "hash"): "Transaction hash on Base (0x + 64 hex)",
+        ("/chain-tx", "explain"): "Optional: 1 adds a plain-English explanation of the transaction",
+        ("/deep-think", "topic"): "Question or topic for the multi-step analysis",
+        ("/forecast", "symbol"): "Asset symbol, e.g. BTC",
+        ("/forecast", "horizon"): f"Forecast horizon, one of: {hz}",
+        ("/geo-alpha", "market"): f"Market code, one of: {mk}",
+        ("/llm", "max_tokens"): "Optional cap on answer length in tokens",
+        ("/trust-hash", "endpoint"): "Endpoint path the attestation refers to, e.g. /fear-greed",
+        ("/trust-hash", "sha256"): "Optional SHA-256 (64 hex) of content you want timestamped and signed",
+        ("/weather", "city"): "City name, e.g. Tokyo or São Paulo",
+        ("/world-quote", "symbol"): "Ticker on its home exchange, e.g. 7203 (Tokyo) or MC.PA",
+        ("/world-quote", "market"): "Optional exchange/country code, e.g. JP, BR, DE, HK (default US)",
+    }
+
+
+try:
+    _V4139_PARAM_DESC_EP.update(_v142_param_text())
+except Exception as _e:
+    log.debug(f"descrições de parâmetros: {_e}")
+
+_V142_OPTIONAL = {
+    "/agent-call": {"endpoint"}, "/chain-tx": {"explain"}, "/chain-balance": {"tokens"},
+    "/forecast": {"symbol", "horizon"}, "/llm": {"max_tokens"},
+    "/world-quote": {"symbol", "market"}, "/br-pix-code": {"amount", "name", "city"},
+    "/trust-hash": {"endpoint", "sha256"},
+}
+
+
+def _v142_required_params(endpoint, keys) -> list:
+    keys = [k for k in (keys or []) if k != "format"]
+    groups = _PARAM_REQUIRED.get(endpoint)
+    if groups:
+        req = []
+        for grp in groups:
+            if len(grp) == 1 and grp[0][0] in keys:
+                req.append(grp[0][0])
+        return sorted(set(req))
+    opt = _V142_OPTIONAL.get(endpoint, set())
+    return sorted(k for k in keys if k not in opt)
+
+
+# ─── /trust-hash: atestado assinado pela chave do nó ─────────────────────────────────────────
+def _v142_trust_hash():
+    endpoint = str(request.args.get("endpoint") or "/fear-greed")[:120]
+    digest = str(request.args.get("sha256") or "").strip().lower()
+    ts = int(time.time())
+    payload = {"endpoint": endpoint, "ts": ts, "node": WALLET.node_id}
+    if digest:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return {"status": "invalid_param", "error": "sha256 must be 64 hex characters",
+                    "charged": False, "ts": ts}
+        payload["sha256"] = digest
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    h = hashlib.sha256(canonical.encode()).hexdigest()
+    sig = base64.b64encode(WALLET.sign(canonical.encode())).decode()
+    return {"hash": h, "payload": payload, "algorithm": "SHA-256", "verifiable": True, "ts": ts,
+            "signature": {"algorithm": "Ed25519", "public_key": WALLET.solana_address,
+                          "canonical": canonical, "signature_b64": sig,
+                          "did": f"did:web:{_public_base().split('://')[-1].split('/')[0]}"},
+            "what_this_proves": ("This node signed, at ts, a statement referencing the endpoint "
+                                 "and, when given, the SHA-256 you supplied. It does not "
+                                 "re-fetch or store any other response."),
+            "provider": "Losbeto"}
+
+
+ENDPOINT_DESC["/trust-hash"] = (
+    "Ed25519-signed, timestamped attestation from this node: SHA-256 over {endpoint, ts, node} "
+    "plus an optional content hash you supply (sha256=). Verify with the node key in "
+    "/.well-known/did.json — a portable receipt for audit trails.")
+
+
+# ─── avisos de governança ao dono dos loops ──────────────────────────────────────────────────
+_V142_GOV_NOTE = {"paths": []}
+
+
+def _v142_scanner_proposals_snapshot() -> dict:
+    try:
+        props = _ops_read_json(_OPS_PROPOSALS_FILE, {})
+    except Exception:
+        return {}
+    out = {}
+    for pid, rec in ((props or {}).get("items") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        a = rec.get("action") or {}
+        p = str(a.get("path") or "")
+        if p and rec.get("status") in ("pending", "approved") and _is_scan_noise(p):
+            out[str(pid)] = p
+    return out
+
+
+try:
+    _V142_GOV_BEFORE = _v142_scanner_proposals_snapshot()
+    _v4842_sanitize_governance()
+    _V142_GOV_NOTE["paths"] = sorted(f"#{k} {v}" for k, v in _V142_GOV_BEFORE.items())
+except Exception as _e:
+    log.debug(f"governança de varredura: {_e}")
+
+
+def _v142_governance_notice():
+    items = list(_V142_GOV_NOTE.get("paths") or [])
+    if not items:
+        return
+    key = "gov:scanner:" + hashlib.sha256("|".join(items).encode()).hexdigest()[:16]
+    try:
+        if not LEDGER.cache_claim(key, 90 * 86400):
+            return
+    except Exception:
+        return
+    _v4104_tg_async(
+        "🧹 OPS — propostas de varredura recusadas\n\n"
+        + "\n".join(f"• {t}" for t in items[:10])
+        + "\n\nEram caminhos que scanners pedem atrás de arquivos sensíveis (chaves SSH, logs, "
+          "dumps, metadados de controle de versão), não demanda de agente. Recusadas na "
+          "governança, fora da fila e da auto-aprovação. Nada a fazer.")
+
+
+# ─── telemetria de memória (/ops/mem) ────────────────────────────────────────────────────────
+def _v142_read(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _v142_cgroup() -> dict:
+    base = "/sys/fs/cgroup"
+    out = {}
+    cur = _v142_read(f"{base}/memory.current")
+    if cur is not None and cur.isdigit():
+        out["version"] = 2
+        out["memory_current"] = int(cur)
+        mx = _v142_read(f"{base}/memory.max")
+        out["memory_max"] = int(mx) if mx and mx.isdigit() else None
+        pk = _v142_read(f"{base}/memory.peak")
+        out["memory_peak"] = int(pk) if pk and pk.isdigit() else None
+        sw = _v142_read(f"{base}/memory.swap.current")
+        out["swap_current"] = int(sw) if sw and sw.isdigit() else None
+        stats = {}
+        for line in (_v142_read(f"{base}/memory.stat") or "").splitlines():
+            k, _, v = line.partition(" ")
+            if v.strip().isdigit():
+                stats[k] = int(v)
+        out["stat"] = {k: stats.get(k) for k in (
+            "anon", "file", "kernel", "kernel_stack", "pagetables", "sock", "shmem",
+            "file_mapped", "file_dirty", "file_writeback", "active_anon", "inactive_anon",
+            "active_file", "inactive_file", "slab") if k in stats}
+        cpu = {}
+        for line in (_v142_read(f"{base}/cpu.stat") or "").splitlines():
+            k, _, v = line.partition(" ")
+            if v.strip().isdigit():
+                cpu[k] = int(v)
+        out["cpu"] = {k: cpu.get(k) for k in ("usage_usec", "user_usec", "system_usec",
+                                                "nr_throttled", "throttled_usec") if k in cpu}
+        return out
+    usage = _v142_read(f"{base}/memory/memory.usage_in_bytes")
+    if usage and usage.isdigit():
+        out["version"] = 1
+        out["memory_current"] = int(usage)
+        stats = {}
+        for line in (_v142_read(f"{base}/memory/memory.stat") or "").splitlines():
+            k, _, v = line.partition(" ")
+            if v.strip().isdigit():
+                stats[k] = int(v)
+        out["stat"] = {"anon": stats.get("total_rss", stats.get("rss")),
+                       "file": stats.get("total_cache", stats.get("cache")),
+                       "file_mapped": stats.get("total_mapped_file", stats.get("mapped_file")),
+                       "active_file": stats.get("total_active_file"),
+                       "inactive_file": stats.get("total_inactive_file")}
+    return out
+
+
+def _v142_processes() -> list:
+    rows = []
+    me = os.getpid()
+    for d in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not d.isdigit():
+            continue
+        st = _v142_read(f"/proc/{d}/status")
+        if not st:
+            continue
+        info = {}
+        for line in st.splitlines():
+            k, _, v = line.partition(":")
+            if k in ("Name", "VmRSS", "Threads", "PPid"):
+                info[k] = v.strip()
+        pss = None
+        roll = _v142_read(f"/proc/{d}/smaps_rollup")
+        if roll:
+            for line in roll.splitlines():
+                if line.startswith("Pss:"):
+                    try:
+                        pss = int(line.split()[1]) * 1024
+                    except Exception:
+                        pss = None
+                    break
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as fh:
+                cmd = [x.decode("utf-8", "replace") for x in fh.read().split(b"\0") if x]
+        except OSError:
+            cmd = []
+        label = " ".join(os.path.basename(c) if i == 0 else c for i, c in enumerate(cmd[:4]))[:90]
+        try:
+            rss = int(str(info.get("VmRSS", "0 kB")).split()[0]) * 1024
+        except Exception:
+            rss = 0
+        rows.append({"pid": int(d), "ppid": int(info.get("PPid") or 0),
+                     "name": info.get("Name", "?"), "cmd": label, "rss": rss, "pss": pss,
+                     "threads": int(info.get("Threads") or 0), "self": int(d) == me})
+    rows.sort(key=lambda r: -(r["pss"] if r["pss"] is not None else r["rss"]))
+    return rows
+
+
+def _v142_mb(v):
+    return None if v is None else round(int(v) / 1048576, 1)
+
+
+def _v142_mem_report(top_files=15) -> dict:
+    cg = _v142_cgroup()
+    procs = _v142_processes()
+    files = sorted(_v142_data_files(), key=lambda x: -x[1])
+    ftop = []
+    cached_total = 0
+    for p, size in files:
+        r = _v142_resident(p, size)
+        if r > 0:
+            cached_total += r
+        if len(ftop) < top_files:
+            ftop.append({"file": os.path.relpath(p, str(HOME_DIR)), "size_mb": _v142_mb(size),
+                         "cached_mb": _v142_mb(r) if r >= 0 else None})
+    db = {}
+    try:
+        with LEDGER._conn() as c:
+            ps = c.execute("PRAGMA page_size").fetchone()[0]
+            pc = c.execute("PRAGMA page_count").fetchone()[0]
+            fl = c.execute("PRAGMA freelist_count").fetchone()[0]
+        db = {"size_mb": _v142_mb(ps * pc), "free_mb": _v142_mb(ps * fl)}
+    except Exception:
+        pass
+    st = (cg.get("stat") or {})
+    return {
+        "version": VERSION, "pid": os.getpid(), "ts": int(time.time()),
+        "container": {"memory_mb": _v142_mb(cg.get("memory_current")),
+                      "limit_mb": _v142_mb(cg.get("memory_max")),
+                      "peak_mb": _v142_mb(cg.get("memory_peak")),
+                      "swap_mb": _v142_mb(cg.get("swap_current")),
+                      "anon_mb": _v142_mb(st.get("anon")), "file_cache_mb": _v142_mb(st.get("file")),
+                      "file_mapped_mb": _v142_mb(st.get("file_mapped")),
+                      "active_file_mb": _v142_mb(st.get("active_file")),
+                      "inactive_file_mb": _v142_mb(st.get("inactive_file")),
+                      "kernel_mb": _v142_mb(st.get("kernel")), "cgroup": cg.get("version"),
+                      "cpu": cg.get("cpu")},
+        "processes": [{"pid": r["pid"], "ppid": r["ppid"], "cmd": r["cmd"] or r["name"],
+                       "rss_mb": _v142_mb(r["rss"]), "pss_mb": _v142_mb(r["pss"]),
+                       "threads": r["threads"], "self": r["self"]} for r in procs[:24]],
+        "processes_total_pss_mb": _v142_mb(sum(r["pss"] or 0 for r in procs)),
+        "data_dir": {"files": len(files), "size_mb": _v142_mb(sum(s for _, s in files)),
+                     "cached_mb": _v142_mb(cached_total), "top": ftop, "ledger_db": db},
+        "maintenance": {
+            "gc_frozen_objects": _V142_MEM["freeze"], "malloc_arena_max": _V142_MEM["arena_max"],
+            "malloc_trim_runs_this_worker": _V142_MEM["trim_runs"],
+            "sqlite_cache_kib_per_connection": _V142_MEM["sqlite_cache_kib"],
+            "log_file_cap_mb": _V142_LOG_MAX // 1048576,
+            "log_trimmed_mb": _v142_mb(_V142_MEM["log_trimmed_bytes"]),
+            "pagecache": {k: (v if k not in ("last_before", "last_after") else _v142_mb(v))
+                          for k, v in _V142_PC.items()},
+            "db_hygiene": dict(_V142_HYGIENE),
+            "acp": dict(_V142_ACP, listener_pid=_ACP_STATE.get("listener_pid")),
+            "pending_settlements": dict(_V142_PENDING),
+            "post_as_get": {"served": _V142_POST["served"],
+                            "recent": list(_V142_POST["last_paths"])[-8:]},
+            "groq_model_switches": _V142_GROQ["switches"]},
+        "note": ("Railway bills container memory including the kernel file cache (file_cache_mb). "
+                 "Stats marked this_worker come from the worker that answered."),
+    }
+
+
+@app.route("/ops/mem")
+def v142_ops_mem():
+    tok = request.headers.get("X-Dash-Token") or request.args.get("token") or ""
+    if not tok or not hmac.compare_digest(str(tok), str(DASH_TOKEN)):
+        return jsonify({"error": "unauthorized", "hint": "GET /ops/mem?token=<DASH_TOKEN>"}), 401
+    if request.args.get("drop") == "1":
+        _v142_drop_data_cache(force=True)
+    r = jsonify(_v142_mem_report())
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _v142_mem_line() -> str:
+    try:
+        cg = _v142_cgroup()
+        if not cg.get("memory_current"):
+            return ""
+        st = cg.get("stat") or {}
+        files = _v142_data_files()
+        cached = sum(max(0, _v142_resident(p, s)) for p, s in files)
+        h = _V142_HYGIENE
+        return (f"🧠 Memória do contêiner: {_v142_mb(cg['memory_current']):.0f} MB "
+                f"(processos {_v142_mb(st.get('anon') or 0):.0f} · cache de arquivos "
+                f"{_v142_mb(st.get('file') or 0):.0f}, dos quais /data {_v142_mb(cached):.0f}) · "
+                f"faxina {h['total']} linhas · ACP drains evitados {_V142_ACP['drain_skipped']}")
+    except Exception:
+        return ""
+
+
+_V142_DAILY_PREV = _v4104_daily_lines
+
+
+def _v4104_daily_lines(stats: dict) -> str:  # noqa: F811
+    base = _V142_DAILY_PREV(stats)
+    line = _v142_mem_line()
+    return (base + "\n" + line) if line else base
+
+
+# ─── loops e boot ────────────────────────────────────────────────────────────────────────────
+_V142_START_BG_PREV = _start_background_once
+
+
+def _start_background_once():  # noqa: F811
+    owned = _V142_START_BG_PREV()
+    try:
+        if owned:
+            threading.Thread(target=_v142_hygiene_loop, daemon=True, name="v142-db-hygiene").start()
+            threading.Thread(target=_v142_pagecache_loop, daemon=True,
+                             name="v142-pagecache").start()
+            threading.Thread(target=_v142_governance_notice, daemon=True,
+                             name="v142-gov-notice").start()
+    except Exception as e:
+        log.warning(f"loops de memória: {e}")
+    return owned
+
+
+_V142_POSTFORK_PREV = post_fork_boot
+
+
+def post_fork_boot():  # noqa: F811
+    first = not _POSTFORK_DONE
+    if first:
+        _v142_fresh_db_handles()
+    _V142_POSTFORK_PREV()
+    if first and _V142_TRIM_S > 0 and os.getpid() not in _V142_MEM["trim_pids"]:
+        _V142_MEM["trim_pids"].add(os.getpid())
+        try:
+            threading.Thread(target=_v142_trim_loop, daemon=True, name="v142-malloc-trim").start()
+        except Exception:
+            pass
+
+
+def _v142_prefork_freeze() -> int:
+    """Último passo da importação: com --preload os workers nascem depois disto e herdam estes
+    objetos sem que a coleta de lixo deles copie as páginas."""
+    if os.environ.get("GC_FREEZE", "1").strip() == "0":
+        return 0
+    try:
+        import gc as _gc
+        _gc.collect()
+        _gc.freeze()
+        _V142_MEM["freeze"] = int(_gc.get_freeze_count())
+    except Exception:
+        return 0
+    return _V142_MEM["freeze"]
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -52603,4 +54444,7 @@ if _NEXUS_TAIL_OK is False:
                 "do próximo deploy.")
 
 
-# EOF-LOSBETO 48.141.0-ONETAP — fim do arquivo (se esta linha faltar, a copia foi cortada)
+_v142_prefork_freeze()
+
+
+# EOF-LOSBETO 48.142.0-LEAN — fim do arquivo (se esta linha faltar, a copia foi cortada)
