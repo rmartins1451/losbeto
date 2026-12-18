@@ -1,13 +1,13 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.rmartins1451/losbeto",
-  "description": "Market data, LLM gateway and ML forecasts for AI agents. Pay per call (x402, MPP) or prepaid plans.",
+  "description": "Market data, LLM gateway and ML forecasts for AI agents. Pay per call inside MCP or HTTP (x402).",
   "title": "Losbeto — Market Data for AI Agents",
   "repository": {
     "url": "https://github.com/rmartins1451/losbeto",
     "source": "github"
   },
-  "version": "48.142.0",
+  "version": "48.143.0",
   "websiteUrl": "https://api.losbeto.xyz",
   "icons": [
     {
@@ -18,7 +18,15 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://api.losbeto.xyz/mcp"
+      "url": "https://api.losbeto.xyz/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional. Bearer <key> from https://api.losbeto.xyz/buy-credits for live data billed from prepaid credit. Leave empty for free samples and per-call x402 payments.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
     }
   ]
 }

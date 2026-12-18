@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.142.0-LEAN.
+Current release: 48.143.0-AGENTPAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -1551,7 +1551,9 @@ class LedgerV10:
         with self.lock, self._conn() as c:
             c.execute("INSERT OR REPLACE INTO payment_challenges(rid,endpoint,accepts_json,ts) VALUES(?,?,?,?)",
                       (rid, endpoint, json.dumps(accepts, sort_keys=True), int(time.time())))
-            c.execute("DELETE FROM payment_challenges WHERE ts<?", (int(time.time()) - 86400,))
+            if time.time() - float(getattr(LedgerV10, "_chal_prune_at", 0.0) or 0.0) >= 60:
+                LedgerV10._chal_prune_at = time.time()
+                c.execute("DELETE FROM payment_challenges WHERE ts<?", (int(time.time()) - 86400,))
 
     def challenge_get(self, rid: str, endpoint: str) -> Optional[list]:
         if not rid:
@@ -11126,7 +11128,8 @@ def paid_endpoint(path):
                 _body, _code = _pre
                 _r = jsonify(_body)
                 _r.status_code = _code
-                _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
+                if _code == 503 and _body.get("retry_after_seconds"):
+                    _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                 return _r
 
             if sig and sig != "mpp-tempo":
@@ -17146,6 +17149,8 @@ def mcp_streamable():
                  "description": "Plain-language semantic search over the full endpoint catalog"},
                 {"name": "get_market_data", "price": "from " + _cheapest_call_label(),
                  "description": "Fetch a supported data endpoint — delayed sample free, live at its x402 price"},
+                {"name": "get_live_market_data", "price": "from " + _cheapest_call_label(),
+                 "description": "Live data paid per call inside MCP (x402 MCP transport, _meta['x402/payment'])"},
                 {"name": "market_snapshot", "price": "bundled",
                  "description": "One call for a whole area: brazil, global or crypto"},
                 {"name": "list_categories", "price": "free",
@@ -24430,7 +24435,7 @@ def _build_openapi():
         if p == "/portfolio-stress":
             paths[p]["post"] = {
                 "summary":     ENDPOINT_DESC.get(p, p),
-                "description": "POST com o portfolio a estressar. Preco: "
+                "description": "POST the portfolio to stress-test. Price: "
                                f"${price:.4f} USDC via x402.",
                 "operationId": "portfolio_stress_post",
                 "tags":        ENDPOINT_TAGS.get(p, ["Premium", "Risk"]),
@@ -24559,7 +24564,7 @@ def llms_txt():
         "- Brazil in depth: Selic, CDI, IPCA and Ibovespa series plus B3 data (/br-brief, /br-macro, /br-curve, /br-equity, /br-agro).",
         f"- Cheapest calls start at ${_usd3(min(get_dynamic_price(p) for p in BASE_PRICES if p not in CREDIT_PLANS))}; plan a budget in one request: GET {base}/agent-market",
         "---"]
-    lines += ["", "## Endpoints por Tier"]
+    lines += ["", "## Endpoints by tier"]
     tiers = {"DISCOVERY ($0.01-0.03)": [], "CORE ($0.04-0.12)": [],
              "PRO ($0.15-0.35)": [], "FLAGSHIP ($0.49-1.00)": []}
     for p, price in sorted(((p_, _charged_price(p_, 0.0)) for p_ in BASE_PRICES), key=lambda x: x[1]):
@@ -24587,10 +24592,11 @@ def llms_txt():
               f"- JOBS:       {base}/jobs (one payment = one finished job: token research, wallet audit, BR brief)",
               f"- OpenAPI:    {base}/openapi.json",
               f"- x402:       {base}/.well-known/x402.json",
-              f"- Tasks:      {base}/tasks.json (o que dá para FAZER aqui, em linguagem de intenção)",
+              f"- Tasks:      {base}/tasks.json (what you can do here, phrased as intents)",
               f"- MCP:        {base}/.well-known/mcp.json",
+              f"- MCP pay:    {base}/mcp — tools/call get_live_market_data pays per call inside MCP (x402 MCP transport, payment in _meta x402/payment)",
               f"- A2A:        {base}/.well-known/agent.json",
-              f"- Verify:     {base}/.well-known/verify-manifest (prova criptográfica de posse)",
+              f"- Verify:     {base}/.well-known/verify-manifest (cryptographic proof of ownership)",
               f"- Bazaar:     {base}/bazaar.json",
               f"- Actions:    {base}/actions.json (Solana Actions / Blinks manifest)",
               f"- Solana ID:  {base}/.well-known/solana.txt",
@@ -27959,6 +27965,7 @@ def llms_full_txt():
         f"- x402 (Coinbase):    {base}/.well-known/x402.json",
         f"- AP2 (Google):       {base}/.well-known/ap2.json",
         f"- MCP:                {base}/.well-known/mcp.json",
+        f"- MCP pay per call:   {base}/mcp (tools/call get_live_market_data, x402 MCP transport)",
         f"- A2A:                {base}/.well-known/agent.json",
         f"- OpenAPI 3.1:        {base}/openapi.json",
         f"- Proof of revenue:   {base}/.well-known/proof-of-revenue.json",
@@ -31220,11 +31227,8 @@ def ledger_prune_loop():
             n = 0
             for _try in range(4):
                 try:
+                    n = _v143_prune_requests(cutoff)
                     with LEDGER.lock, LEDGER._conn() as c:
-                        cur = c.execute("DELETE FROM requests WHERE ts<? AND "
-                                        "(kind='probe' OR kind='challenge402' OR kind='')",
-                                        (cutoff,))
-                        n = cur.rowcount if cur.rowcount is not None else 0
                         try:
                             c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                         except Exception as _ce:
@@ -41560,7 +41564,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.142.0-LEAN"
+VERSION = "48.143.0-AGENTPAY"
 
 
 import ipaddress as _ipaddr_w
@@ -54422,6 +54426,680 @@ def _v142_prefork_freeze() -> int:
     return _V142_MEM["freeze"]
 
 
+
+# ═══ camada: MCP com pagamento x402, 410 para produto fora por condição duradoura ═══════════════
+
+# ─── MCP: pagamento por chamada pelo transporte x402 do MCP (_meta["x402/payment"]) ─────────────
+_V143_MCP_PAY_KEY = "x402/payment"
+_V143_MCP_RESP_KEY = "x402/payment-response"
+_V143_MCP_FWD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP",
+                         "Fly-Client-IP")
+_V143_MCP_TOOL_META = {
+    "search_market_data": ("Search the market-data catalog",
+                           {"readOnlyHint": True, "destructiveHint": False,
+                            "idempotentHint": True, "openWorldHint": False}),
+    "get_market_data": ("Get market data (free delayed sample)",
+                        {"readOnlyHint": True, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": True}),
+    "get_live_market_data": ("Buy live market data (x402, per call)",
+                             {"readOnlyHint": False, "destructiveHint": False,
+                              "idempotentHint": False, "openWorldHint": True}),
+    "market_snapshot": ("Market snapshot by area",
+                        {"readOnlyHint": True, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": True}),
+    "list_categories": ("List catalog categories",
+                        {"readOnlyHint": True, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": False}),
+    "account_status": ("Subscription and credit status",
+                       {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False}),
+}
+
+
+def _v143_live_tool() -> dict:
+    lo, _hi = _call_price_bounds()
+    return {
+        "name": "get_live_market_data",
+        "description": (
+            "PAID per call in USDC over x402, inside MCP. Same arguments as get_market_data, but "
+            "returns LIVE data. Without a payment the result is a PaymentRequired object "
+            "(isError=true, structuredContent) that x402 MCP clients such as @x402/mcp pay "
+            "automatically by retrying with _meta['x402/payment']; the settlement receipt comes "
+            "back in _meta['x402/payment-response']. Connections with a prepaid key "
+            "(Authorization: Bearer <key>) are billed from that credit instead. "
+            f"From ${_usd3(lo)} per call; nothing is charged when the data cannot be delivered."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "endpoint": {"type": "string",
+                             "description": "Endpoint path from search_market_data, e.g. '/br-macro'.",
+                             "examples": ["/br-macro", "/oracle-consensus", "/commodity-price"]},
+                "params": {"type": "object",
+                           "description": "Query parameters, e.g. {\"symbol\": \"PETR4\"}."},
+            },
+            "required": ["endpoint"],
+        },
+        "_meta": {"pricing": {"live": f"endpoint's x402 price, from ${_usd3(lo)} USDC/call",
+                              "payment": "x402 MCP transport (_meta['x402/payment'])"}},
+    }
+
+
+def _v143_decorate_tools(tools):
+    if not isinstance(tools, list):
+        return tools
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            out.append(t)
+            continue
+        t = dict(t)
+        meta = _V143_MCP_TOOL_META.get(t.get("name"))
+        if meta:
+            t.setdefault("title", meta[0])
+            t.setdefault("annotations", dict(meta[1], title=meta[0]))
+        out.append(t)
+        if t.get("name") == "get_market_data" and not any(
+                isinstance(x, dict) and x.get("name") == "get_live_market_data" for x in tools):
+            live = _v143_live_tool()
+            m = _V143_MCP_TOOL_META["get_live_market_data"]
+            live["title"] = m[0]
+            live["annotations"] = dict(m[1], title=m[0])
+            out.append(live)
+    return out
+
+
+def _v143_scalar(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return str(v)
+    if isinstance(v, str):
+        return v
+    return None
+
+
+def _v143_b64json(raw):
+    try:
+        return json.loads(base64.b64decode(str(raw or "")).decode())
+    except Exception:
+        return None
+
+
+def _v143_mcp_text(obj) -> dict:
+    return {"type": "text", "text": json.dumps(obj, default=str, ensure_ascii=False)}
+
+
+def _v143_mcp_internal(path: str, params: dict, payment=None):
+    """Executa a rota HTTP paga do próprio nó (mesmos gates, preço, liquidação e entrega)."""
+    hdrs = {"Accept": "application/json",
+            "User-Agent": (str(request.headers.get("User-Agent") or "mcp-client")[:100]
+                           + " (via MCP)")}
+    for h in _V143_MCP_FWD_HEADERS:
+        v = request.headers.get(h)
+        if v:
+            hdrs[h] = v
+    if payment is not None:
+        enc = base64.b64encode(json.dumps(payment, separators=(",", ":"),
+                                          default=str).encode()).decode()
+        if int((payment or {}).get("x402Version") or 2) == 1:
+            hdrs["X-PAYMENT"] = enc
+        else:
+            hdrs["PAYMENT-SIGNATURE"] = enc
+    env = {"REMOTE_ADDR": request.remote_addr or "127.0.0.1"}
+    client = app.test_client()
+    if path == "/v1/chat/completions":
+        return client.post(path, json=dict(params or {}), headers=hdrs, environ_base=env)
+    pairs = []
+    for k, v in (params or {}).items():
+        s = _v143_scalar(v)
+        if s is not None and str(k):
+            pairs.append((str(k), s))
+    qs = urllib.parse.urlencode(pairs)
+    return client.get(path + ("?" + qs if qs else ""), headers=hdrs, environ_base=env)
+
+
+def _v143_mcp_paid_call(args: dict, payment):
+    args = args if isinstance(args, dict) else {}
+    ep = str(args.get("endpoint") or "").strip().split("?", 1)[0]
+    if ep and not ep.startswith("/"):
+        ep = "/" + ep
+    params = args.get("params") if isinstance(args.get("params"), dict) else {}
+    if not ep or ep not in BASE_PRICES or not _route_now_live(ep):
+        sug = []
+        try:
+            sug = [x["endpoint"] for x in _mcp_search(ep.strip("/") or "market", 3)]
+        except Exception:
+            pass
+        return {"isError": True, "content": [_v143_mcp_text({
+            "error": "unknown_endpoint", "requested": ep, "did_you_mean": sug, "charged": False,
+            "hint": "Call search_market_data first to find the right endpoint."})]}
+    if payment is not None and not isinstance(payment, dict):
+        return {"isError": True, "content": [_v143_mcp_text({
+            "error": "invalid_payment", "charged": False,
+            "detail": "_meta['x402/payment'] must be an x402 PaymentPayload object."})]}
+    if payment is None:
+        key = _mcp_subscription_key()
+        live, _sub = _mcp_live_allowed(key)
+        if live and ep not in CREDIT_PLANS:
+            return _mcp_fetch(ep, params, key)
+    try:
+        resp = _v143_mcp_internal(ep, params, payment)
+    except Exception as e:
+        log.warning(f"mcp x402 {ep}: {e}")
+        return {"isError": True, "content": [_v143_mcp_text({
+            "error": "internal_error", "charged": False, "endpoint": ep,
+            "detail": "The paid call could not be executed; no payment was captured."})]}
+    status = int(resp.status_code)
+    body = resp.get_json(silent=True)
+    if body is None:
+        body = {"body": resp.get_data(as_text=True)[:2000]}
+    settle = _v143_b64json(resp.headers.get("PAYMENT-RESPONSE")
+                           or resp.headers.get("X-PAYMENT-RESPONSE"))
+    meta = {_V143_MCP_RESP_KEY: settle} if isinstance(settle, dict) else None
+    if status == 402:
+        pr = _v143_b64json(resp.headers.get("PAYMENT-REQUIRED"))
+        if not (isinstance(pr, dict) and isinstance(pr.get("accepts"), list)):
+            pr = body if isinstance(body, dict) and isinstance(body.get("accepts"), list) else None
+        if pr is not None:
+            price = get_dynamic_price(ep)
+            out = {"isError": True, "structuredContent": pr,
+                   "content": [_v143_mcp_text(pr), {"type": "text", "text": (
+                       f"Payment required: ${_usd3(price)} USDC for live {ep}. An x402 MCP client "
+                       "pays this automatically; otherwise pay over HTTP at "
+                       f"{_public_base()}{ep} or call get_market_data for a free delayed sample.")}]}
+            if meta:
+                out["_meta"] = meta
+            return out
+    if 200 <= status < 300 and status != 202:
+        out = {"content": [_v143_mcp_text(body)]}
+    else:
+        if isinstance(body, dict):
+            body = dict(body)
+            body.setdefault("endpoint_status", status)
+        out = {"isError": True, "content": [_v143_mcp_text(body)]}
+    if meta:
+        out["_meta"] = meta
+    return out
+
+
+_V143_MCP_HANDLE_PREV = _mcp_handle
+
+
+def _mcp_handle(msg: dict):  # noqa: F811
+    if isinstance(msg, dict):
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method == "resources/templates/list":
+            return _jsonrpc_result(rid, {"resourceTemplates": []})
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            pay = meta.get(_V143_MCP_PAY_KEY)
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            if name == "get_live_market_data" or (pay is not None and name == "get_market_data"):
+                return _jsonrpc_result(rid, _v143_mcp_paid_call(args, pay))
+            if pay is not None and MCP_LEGACY_TOOLS:
+                ep = "/" + name.replace("_", "-")
+                if ep in BASE_PRICES:
+                    return _jsonrpc_result(rid, _v143_mcp_paid_call(
+                        {"endpoint": ep, "params": args}, pay))
+    out = _V143_MCP_HANDLE_PREV(msg)
+    try:
+        method = msg.get("method") if isinstance(msg, dict) else None
+        res = out.get("result") if isinstance(out, dict) else None
+        if method == "tools/list" and isinstance(res, dict):
+            res["tools"] = _v143_decorate_tools(res.get("tools"))
+        elif method == "initialize" and isinstance(res, dict):
+            ins = str(res.get("instructions") or "")
+            if "get_live_market_data" not in ins:
+                res["instructions"] = (ins + "\n\nLive data per call over MCP: call "
+                                       "get_live_market_data; x402 MCP clients pay the "
+                                       "PaymentRequired it returns automatically "
+                                       "(_meta['x402/payment']).").strip()
+        elif (method == "tools/call" and isinstance(res, dict) and not res.get("isError")
+              and str(((msg.get("params") or {}).get("name")) or "") == "get_market_data"):
+            items = res.get("content") or []
+            if items and isinstance(items[0], dict) and items[0].get("type") == "text":
+                data = json.loads(items[0].get("text") or "{}")
+                if isinstance(data, dict) and data.get("_data_status") == "delayed_sample":
+                    data["_live_via_mcp"] = ("call get_live_market_data with the same arguments; "
+                                             "an x402 MCP client pays it in the same session")
+                    items[0] = _v143_mcp_text(data)
+    except Exception:
+        pass
+    return out
+
+
+# ─── produto fora por condição duradoura: 410 com alternativas, sem 503 em série ────────────────
+_V143_GONE_PEER_DAYS = max(1, int(os.environ.get("GONE_PEER_DAYS", "30")))
+_V143_GONE_BRK_FAILS = max(3, int(os.environ.get("GONE_BREAKER_FAILS", "24")))
+_V143_GONE_BRK_DAYS = max(1, int(os.environ.get("GONE_BREAKER_DAYS", "7")))
+_V143_GONE_PAUSE_H = max(1, int(os.environ.get("GONE_PAUSE_HOURS", "72")))
+_V143_GONE_MEMO = {}
+_V143_GONE_ALTS = {
+    "/holder-concentration": ("/launch-risk", "/token-intel", "/whale-alert"),
+    "/smart-money": ("/whale-alert", "/whale-dossier", "/insider-track"),
+    "/copytrade": ("/alpha-signal", "/sinais", "/whale-alert"),
+    "/swarm-vote": ("/oracle-consensus", "/sentiment-consensus", "/regime"),
+}
+
+
+def _v143_gone_reason(path):
+    """(código, explicação) quando o produto está fora por uma condição duradoura; None se não."""
+    now = time.time()
+    memo = _V143_GONE_MEMO.get(path)
+    if memo is not None and now - memo[0] < 30:
+        return memo[1]
+    out = None
+    try:
+        if path in _V4111_PEER_PATHS:
+            if not (LEDGER.active_peers(max_age=_V143_GONE_PEER_DAYS * 86400) or []):
+                out = ("no_peer_nodes",
+                       "This product is built only from peer Losbeto nodes, and no peer node has "
+                       f"registered with this node in the last {_V143_GONE_PEER_DAYS} days.")
+        if out is None and path in _V4111_SOURCE_GATED:
+            rec = _v4111_brk_get(_V4111_SOURCE_GATED[path]) or {}
+            fails = int(rec.get("fails") or 0)
+            last_ok = float(rec.get("last_ok") or 0)
+            if fails >= _V143_GONE_BRK_FAILS and now - last_ok > _V143_GONE_BRK_DAYS * 86400:
+                out = ("source_unavailable",
+                       f"Every live source this product needs has failed {fails} consecutive "
+                       f"checks over more than {_V143_GONE_BRK_DAYS} days.")
+        if out is None:
+            rec = _ops_paused().get(path)
+            if isinstance(rec, dict):
+                since = float(rec.get("ts") or now)
+                if now - since >= _V143_GONE_PAUSE_H * 3600:
+                    out = ("paused",
+                           f"This product has been out of the catalog for "
+                           f"{int((now - since) // 3600)} hours because its source stopped "
+                           "delivering.")
+    except Exception:
+        out = None
+    _V143_GONE_MEMO[path] = (now, out)
+    return out
+
+
+def _v143_gone_body(path, code, why):
+    base = _public_base()
+    alts = []
+    for a in _V143_GONE_ALTS.get(path, ()):
+        try:
+            if a != path and a in BASE_PRICES and _route_now_live(a) and _sellable_now(a):
+                alts.append({"endpoint": a, "url": base + a,
+                             "price_usdc": round(float(_charged_price(a, 0.0) or 0.0), 6),
+                             "description": str(_cap500(ENDPOINT_DESC.get(a)) or "")[:200]})
+        except Exception:
+            continue
+    if not alts:
+        try:
+            alts = [{"url": u} for u in (_suggest_paths(path) or []) if u != base + path][:3]
+        except Exception:
+            alts = []
+    return ({"status": "gone", "error": code, "endpoint": path, "charged": False,
+             "detail": why,
+             "note": ("No payment challenge is issued and nothing is charged while this lasts. "
+                      "The product returns to the catalog by itself if the condition clears."),
+             "alternatives": alts[:3], "catalog": f"{base}/get-pricing",
+             "docs": f"{base}/llms.txt", "provider": f"Losbeto/{VERSION}",
+             "ts": int(time.time())}, 410)
+
+
+_V143_PREFLIGHT_PREV = _preflight_unavailable
+
+
+def _preflight_unavailable(path: str):  # noqa: F811
+    try:
+        r = _v143_gone_reason(path)
+    except Exception:
+        r = None
+    if r is not None:
+        try:
+            _v4112_gate_log(path, f"410 {r[0]}")
+        except Exception:
+            pass
+        return _v143_gone_body(path, *r)
+    return _V143_PREFLIGHT_PREV(path)
+
+
+_V143_SELL_PREV = _sellability_block
+
+
+def _sellability_block(path):  # noqa: F811
+    try:
+        r = _v143_gone_reason(path)
+    except Exception:
+        r = None
+    if r is not None:
+        return _v143_gone_body(path, *r)[0]
+    return _V143_SELL_PREV(path)
+
+
+# ─── /bootstrap-trust: teste do fluxo x402 padrão (GET ou POST → 402 → recibo assinado) ────────
+def _v143_bootstrap_trust():
+    from flask import g as _g
+    info = getattr(_g, "losbeto_payment", {}) or {}
+    info = info if isinstance(info, dict) else {}
+    settlement = info.get("settlement") if isinstance(info.get("settlement"), dict) else {}
+    ts = int(time.time())
+    payload = {"endpoint": "/bootstrap-trust", "node": WALLET.node_id, "ts": ts,
+               "payer": str(getattr(_g, "losbeto_payer", "") or info.get("payer") or ""),
+               "transaction": str(info.get("tx") or settlement.get("transaction") or ""),
+               "network": str(settlement.get("network") or info.get("network") or ""),
+               "amount_usd": info.get("amount_usd")}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    sig = base64.b64encode(WALLET.sign(canonical.encode())).decode()
+    return {"ok": True,
+            "what_this_proves": ("Your client completed the full x402 loop against a live "
+                                 "merchant: 402 challenge, signed payment, facilitator "
+                                 "settlement and JSON delivery."),
+            "receipt": {"payload": payload, "sha256": hashlib.sha256(canonical.encode()).hexdigest(),
+                        "signature": {"algorithm": "Ed25519", "public_key": WALLET.solana_address,
+                                      "canonical": canonical, "signature_b64": sig}},
+            "settlement_header": "PAYMENT-RESPONSE (base64 JSON) carries the facilitator receipt.",
+            "next": {"cheapest_call": f"{_public_base()}/ping402",
+                     "catalog": f"{_public_base()}/get-pricing"},
+            "provider": "Losbeto", "version": VERSION, "ts": ts}
+
+
+ENDPOINT_HANDLERS["/bootstrap-trust"] = _v143_bootstrap_trust
+ENDPOINT_DESC["/bootstrap-trust"] = (
+    "x402 client smoke test with a signed receipt: GET or POST answers the standard 402 "
+    "challenge, any x402 v1/v2 client pays it (Base, Solana or Algorand USDC), and the delivery "
+    "is an Ed25519-signed receipt of your payer, transaction, network and amount. Zero upstream "
+    "calls.")
+try:
+    app.view_functions["bootstrap_trust"] = paid_endpoint("/bootstrap-trust")(_v143_bootstrap_trust)
+except Exception as _e143:
+    log.warning(f"/bootstrap-trust: fluxo padrão indisponível ({_e143})")
+
+
+# ─── POST / sem JSON-RPC: erro JSON-RPC 400 (a rota aceita POST para MCP) ───────────────────────
+def _v143_root_post():
+    try:
+        body = request.get_json(silent=True)
+    except Exception:
+        body = None
+    if isinstance(body, list) or (isinstance(body, dict)
+                                  and (body.get("jsonrpc") or body.get("method"))):
+        return mcp_streamable()
+    base = _public_base()
+    r = jsonify({"jsonrpc": "2.0", "id": None, "error": {
+        "code": -32700 if body is None else -32600,
+        "message": "Parse error" if body is None else "Invalid Request",
+        "data": {"hint": ("POST here accepts MCP JSON-RPC 2.0 (initialize, tools/list, "
+                          "tools/call). Paid data: GET the endpoint for its x402 challenge."),
+                 "mcp": f"{base}/mcp", "catalog": f"{base}/get-pricing",
+                 "docs": f"{base}/llms.txt"}}})
+    r.status_code = 400
+    return r
+
+
+app.view_functions["root_mcp_rpc"] = _v143_root_post
+
+
+# ─── TDMRep (W3C): sem reserva de mineração de texto e dados ────────────────────────────────────
+def _v143_tdmrep():
+    r = app.response_class(json.dumps([{"location": "/", "tdm-reservation": 0}]),
+                           mimetype="application/json")
+    r.headers["Cache-Control"] = "public, max-age=86400"
+    return r
+
+
+try:
+    app.add_url_rule("/.well-known/tdmrep.json", "v143_tdmrep", _v143_tdmrep)
+except Exception as _e143:
+    log.debug(f"tdmrep: {_e143}")
+
+
+# ─── recibo público (PAYMENT-RESPONSE): só os campos do protocolo, sem chaves internas ───────────
+def _v143_clean_receipt_headers(resp):
+    try:
+        for h in ("PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE"):
+            raw = resp.headers.get(h)
+            if not raw:
+                continue
+            obj = _v143_b64json(raw)
+            if isinstance(obj, dict) and any(str(k).startswith("_") for k in obj):
+                clean = {k: v for k, v in obj.items() if not str(k).startswith("_")}
+                resp.headers[h] = base64.b64encode(json.dumps(clean, default=str).encode()).decode()
+    except Exception:
+        pass
+    return resp
+
+
+app.after_request_funcs.setdefault(None, []).append(_v143_clean_receipt_headers)
+
+
+# ─── Server Card: pagamento dentro do MCP declarado nos metadados de pagamento ──────────────────
+_V143_CARD_PREV = _v142_server_card_doc
+
+
+def _v143_server_card_doc() -> dict:
+    doc = _V143_CARD_PREV()
+    try:
+        pay = doc.setdefault("_meta", {}).setdefault("xyz.losbeto/payments", {})
+        pay["mcp"] = ("tools/call get_live_market_data uses the x402 MCP transport: PaymentRequired "
+                      "in structuredContent, payment in _meta['x402/payment'], receipt in "
+                      "_meta['x402/payment-response'].")
+    except Exception:
+        pass
+    return doc
+
+
+globals()["_v142_server_card_doc"] = _v143_server_card_doc
+globals()["_server_card_doc"] = _v143_server_card_doc
+
+
+# ─── manifesto x402: cache compartilhado entre os workers e prazo longo (a chave já cobre preço
+#     e vendabilidade); o resumo de /.well-known/x402 fica 60 s em memória ────────────────────────
+try:
+    _V4897_MANIFEST_TTL = float(os.environ.get("MANIFEST_CACHE_S", "3600") or 0)
+except Exception:
+    _V4897_MANIFEST_TTL = 3600.0
+_V143_MAN_FILE = HOME_DIR / "manifest_x402.cache"
+_V143_MAN_PREV = manifest_x402
+
+
+def _v143_manifest_shared():
+    try:
+        key = _v4897_manifest_key()
+    except Exception:
+        key = None
+    kh = hashlib.sha256(repr(key).encode()).hexdigest() if key is not None else ""
+    c = _V4897_MANIFEST
+    ttl = _V4897_MANIFEST_TTL
+    now = time.time()
+    if ttl > 0 and kh and not (c["body"] is not None and c["key"] == key and now - c["ts"] < ttl):
+        try:
+            st = _V143_MAN_FILE.stat()
+            if now - st.st_mtime < ttl:
+                head, _sep, body = _V143_MAN_FILE.read_bytes().partition(b"\n")
+                if body and head.decode("ascii", "ignore") == kh:
+                    c.update({"key": key, "ts": st.st_mtime, "body": body})
+        except Exception:
+            pass
+    before = c["body"]
+    resp = _V143_MAN_PREV()
+    try:
+        if (ttl > 0 and kh and c["body"] is not None and c["body"] is not before
+                and c["key"] == key):
+            tmp = _V143_MAN_FILE.with_name(f"{_V143_MAN_FILE.name}.{os.getpid()}.tmp")
+            tmp.write_bytes(kh.encode() + b"\n" + c["body"])
+            os.replace(tmp, _V143_MAN_FILE)
+    except Exception as e:
+        log.debug(f"manifesto compartilhado: {e}")
+    return resp
+
+
+app.view_functions["manifest_x402"] = _v143_manifest_shared
+manifest_x402 = _v143_manifest_shared
+_V143_SLIM = {"ts": 0.0, "body": None}
+_V143_SLIM_PREV = app.view_functions.get("manifest_x402_alias")
+
+
+def _v143_manifest_slim():
+    now = time.time()
+    if _V143_SLIM["body"] is not None and now - _V143_SLIM["ts"] < 60:
+        return app.response_class(_V143_SLIM["body"], mimetype="application/json")
+    resp = _V143_SLIM_PREV()
+    try:
+        if getattr(resp, "status_code", 0) == 200:
+            _V143_SLIM.update(ts=now, body=resp.get_data())
+    except Exception:
+        pass
+    return resp
+
+
+if _V143_SLIM_PREV is not None:
+    app.view_functions["manifest_x402_alias"] = _v143_manifest_slim
+
+
+# ─── produto fora da vitrine também sai do Agent Card (A2A) e do sitemap ────────────────────────
+ENDPOINT_DESC["/copytrade"] = (
+    "Signals relayed from active peer Losbeto nodes: each peer's current signal output, tagged "
+    "with its node id and win rate. Sold only while at least one peer node is registered and "
+    "answering; with no registered peer it answers 410 Gone with alternatives, without charging. "
+    "No wallet-flow inference is claimed.")
+ENDPOINT_DESC["/swarm-vote"] = (
+    "Peer-swarm check: which registered peer Losbeto nodes answer their health probe right now, "
+    "next to this node's own market-regime read. Sold only while at least one peer node is "
+    "registered and online; with no registered peer it answers 410 Gone with alternatives, "
+    "without charging.")
+
+
+def _v143_unsellable() -> set:
+    out = set()
+    for p in list(BASE_PRICES):
+        try:
+            if not _sellable_now(p):
+                out.add(p)
+        except Exception:
+            continue
+    return out
+
+
+def _v143_copy_headers(src, dst):
+    for h, v in src.headers.items():
+        if h.lower() not in ("content-length", "content-type"):
+            dst.headers[h] = v
+    dst.status_code = src.status_code
+    return dst
+
+
+_V143_AGENT_PREV = app.view_functions.get("manifest_agent")
+
+
+def _v143_agent_card():
+    resp = _V143_AGENT_PREV()
+    try:
+        d = resp.get_json(silent=True)
+        skills = d.get("skills") if isinstance(d, dict) else None
+        if not isinstance(skills, list):
+            return resp
+        gone = _v143_unsellable()
+        if not gone:
+            return resp
+        base = _public_base()
+
+        def _path(sk):
+            for ex in sk.get("examples") or []:
+                u = str(ex).split(" ", 1)[-1]
+                if u.startswith(base):
+                    return u[len(base):].split("?", 1)[0]
+            return "/" + str(sk.get("id") or "")
+        keep = [sk for sk in skills if not (isinstance(sk, dict) and _path(sk) in gone)]
+        if len(keep) == len(skills):
+            return resp
+        d["skills"] = keep
+        return _v143_copy_headers(resp, jsonify(d))
+    except Exception:
+        return resp
+
+
+if _V143_AGENT_PREV is not None:
+    app.view_functions["manifest_agent"] = _v143_agent_card
+_V143_SITEMAP_PREV = app.view_functions.get("sitemap_xml")
+
+
+def _v143_sitemap():
+    resp = _V143_SITEMAP_PREV()
+    try:
+        gone = _v143_unsellable()
+        if not gone:
+            return resp
+        base = _public_base()
+        drop = {f"<url><loc>{base}{p}</loc>" for p in gone}
+        lines = resp.get_data(as_text=True).split("\n")
+        keep = [ln for ln in lines if not any(ln.startswith(d) for d in drop)]
+        if len(keep) == len(lines):
+            return resp
+        out = app.response_class("\n".join(keep), mimetype="application/xml")
+        return _v143_copy_headers(resp, out)
+    except Exception:
+        return resp
+
+
+if _V143_SITEMAP_PREV is not None:
+    app.view_functions["sitemap_xml"] = _v143_sitemap
+
+
+# ─── ledger: agregados de stats() com memória curta; limpeza em lotes que não prende escritas ───
+_V143_STATS_TTL = max(0.0, float(os.environ.get("STATS_CACHE_S", "30") or 0))
+_V143_STATS = {"ts": 0.0, "val": None}
+_V143_STATS_LOCK = threading.Lock()
+_V143_STATS_PREV = LedgerV10.stats
+
+
+def _v143_ledger_stats(self):
+    """Os mesmos agregados do ledger, recalculados no máximo a cada STATS_CACHE_S segundos por
+    worker; uma receita nova invalida na hora."""
+    if _V143_STATS_TTL <= 0 or self is not LEDGER:
+        return _V143_STATS_PREV(self)
+    v = _V143_STATS["val"]
+    if v is not None and time.time() - _V143_STATS["ts"] < _V143_STATS_TTL:
+        return dict(v)
+    with _V143_STATS_LOCK:
+        v = _V143_STATS["val"]
+        if v is None or time.time() - _V143_STATS["ts"] >= _V143_STATS_TTL:
+            v = _V143_STATS_PREV(self)
+            _V143_STATS.update(ts=time.time(), val=v)
+    return dict(v)
+
+
+_V143_ADD_REVENUE_PREV = LedgerV10.add_revenue
+
+
+def _v143_add_revenue(self, *a, **kw):
+    out = _V143_ADD_REVENUE_PREV(self, *a, **kw)
+    if out:
+        _V143_STATS["val"] = None
+    return out
+
+
+LedgerV10.stats = _v143_ledger_stats
+LedgerV10.add_revenue = _v143_add_revenue
+LedgerV10._chal_prune_at = 0.0
+
+
+def _v143_prune_requests(cutoff: int, batch: int = 5000, max_batches: int = 400) -> int:
+    """Sondagens e desafios antigos saem em lotes curtos: cada lote é uma transação própria e o
+    lock é solto entre eles, então a gravação de um pedido pago nunca espera a limpeza inteira."""
+    total = 0
+    for _ in range(max_batches):
+        with LEDGER.lock, LEDGER._conn() as c:
+            cur = c.execute(
+                "DELETE FROM requests WHERE rowid IN (SELECT rowid FROM requests WHERE "
+                "kind IN ('probe','challenge402','') AND ts<? LIMIT ?)", (int(cutoff), int(batch)))
+            k = cur.rowcount if cur.rowcount is not None and cur.rowcount > 0 else 0
+        total += k
+        if k < batch:
+            break
+        time.sleep(0.05)
+    return total
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -54447,4 +55125,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.142.0-LEAN — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.143.0-AGENTPAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
