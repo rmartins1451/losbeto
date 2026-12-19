@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.144.0-STEADY.
+Current release: 48.145.0-SENTINEL.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -11122,7 +11122,7 @@ def paid_endpoint(path):
             _pre = _preflight_unavailable(path)
             if _pre is not None:
                 LEDGER.log_request(path, False, int((time.time() - t0) * 1000), ip,
-                                   kind="unavailable",
+                                   kind=("gone" if _pre[1] == 410 else "unavailable"),
                                    ua=request.headers.get("User-Agent", ""),
                                    params=_clean_params())
                 _body, _code = _pre
@@ -32225,6 +32225,7 @@ __PARAM_CARD__
   <button id="btnConnect">Pay with browser wallet</button>
   <button id="btnXfer" style="display:none;background:#f59e0b;color:#1f1300">Pay with a USDC transfer from this wallet — works with smart wallets</button>
   <div id="status" class="status"></div>
+  <div id="planHint" class="status" style="display:none"></div>
   <div id="ptBox" class="ptbox" lang="pt-BR" style="display:none"></div>
 </div>
 
@@ -32311,6 +32312,37 @@ const ENDPOINT_URL = "__ENDPOINT_URL__";
 const PAGE_URL = "__PAGE_URL__";
 const IS_CREDIT = __IS_CREDIT__;
 const PLAN_XFER = IS_CREDIT && __PLAN_XFER__;
+const CHEAPER_PLANS = (function(){ try { return __CHEAPER_PLANS_JSON__; } catch(_) { return []; } })();
+// plano de crédito: saldo que não cobre o preço mostra o plano menor que cabe nele (só um link)
+function planHint(bal){
+  try{
+    const el = document.getElementById('planHint');
+    if(!el) return;
+    el.textContent = ''; el.style.display = 'none';
+    if(!IS_CREDIT || !Array.isArray(CHEAPER_PLANS) || !CHEAPER_PLANS.length) return;
+    const b = Number(bal);
+    if(!isFinite(b) || b <= 0) return;
+    let best = null;
+    for(const p of CHEAPER_PLANS){
+      const pr = Number(p && p.price);
+      if(isFinite(pr) && pr > 0 && pr <= b + 1e-9 && (!best || pr > Number(best.price))) best = p;
+    }
+    if(!best) return;
+    let pt = false;
+    try{ pt = !!PT_UI; }catch(_){ pt = false; }
+    const price = Number(best.price).toFixed(2), credit = Number(best.balance).toFixed(2);
+    el.appendChild(document.createTextNode(pt
+      ? ('Seu saldo de ' + b.toFixed(4) + ' USDC cobre um plano menor: ' + best.ep + ' custa $' + price +
+         ' e dá $' + credit + ' em chamadas. ')
+      : ('Your ' + b.toFixed(4) + ' USDC covers a smaller plan: ' + best.ep + ' costs $' + price +
+         ' and gives $' + credit + ' of calls. ')));
+    const a = document.createElement('a');
+    a.setAttribute('href', String(best.url || ''));
+    a.textContent = pt ? ('Abrir ' + best.ep) : ('Open ' + best.ep);
+    el.appendChild(a);
+    el.style.display = 'block';
+  }catch(_){}
+}
   const PARAM_FIELDS = __PARAM_FIELDS_JSON__;
   // v48.18.3-PAYGUARD: a chamada paga SEMPRE leva os parametros — da URL da
   // pagina ou do cartao pre-preenchido. O botao nao dispara com campo
@@ -33037,6 +33069,7 @@ function b64encode(buf){
 }
 
 async function paySolana(){
+  planHint(0);
   const btnS = document.getElementById('btnSol');
   const st = document.getElementById('statusSol');
   const setS = (m, c) => { st.textContent = m; st.className = 'status' + (c ? ' ' + c : ''); };
@@ -33127,6 +33160,7 @@ async function paySolana(){
     if (have < need){
       solPre('sol_no_usdc', 'USDC on Solana ' + have.toFixed(6) + ' is below the price ' + need.toFixed(6) +
                             '; no signature requested');
+      planHint(have);
       setS('\u26a0 Phantom account ' + shortAddr(owner.toBase58()) + ' has ' + have.toFixed(4) +
            ' USDC on Solana; this payment needs ' + need.toFixed(4) +
            '. Phantom was not opened (no signature requested) and nothing was charged. Top up or select the account that holds ' +
@@ -33539,6 +33573,7 @@ async function payAndFetch(retried){
   if (!(await ensureFresh(setStatus))) return;   // v48.16.5: aba velha nunca mais assina
   let stage = 'connect';
   PRE_LAST = null;
+  planHint(0);
   try{
     setStatus('Requesting wallet connection\u2026');
     const accounts = await w.request({method:'eth_requestAccounts'});
@@ -33553,6 +33588,7 @@ async function payAndFetch(retried){
     const pre = await preflightWallet(from);
     if (pre && pre.insufficient){
       preBeacon('no_usdc', pre, from);
+      planHint(pre.usdcBal);
       setStatus('Payment stopped before the wallet opened (no signature requested): insufficient USDC on Base in ' +
                 shortAddr(from) + '. ' +
                 (IS_CREDIT && PLAN_XFER
@@ -33884,6 +33920,7 @@ def _pay_bridge_handler(raw_endpoint):
             .replace("__PAY_VERSION__", VERSION)
             .replace("__IS_CREDIT__", "true" if ep in CREDIT_PLANS else "false")
             .replace("__PLAN_XFER__", "true" if globals().get("_V4132_PLAN_XFER_ON") else "false")
+            .replace("__CHEAPER_PLANS_JSON__", _v145_cheaper_plans_json(ep))
             .replace("__SMART_ACCOUNT_HELP__", smart_account_help)
             .replace("__ALSO_HTML__", _pay_also_html(ep)))
     try:
@@ -41571,7 +41608,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.144.0-STEADY"
+VERSION = "48.145.0-SENTINEL"
 
 
 import ipaddress as _ipaddr_w
@@ -53052,7 +53089,8 @@ _V142_DAY_PREFIXES = ("rl:", "g:", "k:", "fg:", "fk:", "ig:")
 _V142_DAY_KEEP = _v142_env_int("DB_HYGIENE_DAY_KEEP", 3, 2, 60)
 # telemetria de 404 e recusas sem valor depois de 30 dias (as janelas de demanda usam 7)
 _V142_REQ_KINDS_30D = ("notfound", "notfound_scanner", "preview_blocked", "param_rejected",
-                       "ip_free", "pay_bridge_view", "ucp_probe")
+                       "ip_free", "pay_bridge_view", "ucp_probe", "gone", "unavailable",
+                       "refused_unsellable")
 
 
 def _v142_prefix_end(prefix: str) -> str:
@@ -55245,6 +55283,800 @@ app.view_functions["manifest_x402"] = _v144_manifest
 manifest_x402 = _v144_manifest
 
 
+# ═══ camada: APOD na fonte atual da NASA, disponibilidade honesta, alerta de lead sem frota de robôs,
+#     páginas públicas sem espera depois de ociosidade, chat do Telegram mascarado no log, plano de
+#     crédito que cabe no saldo e a API do agente local ═══════════════════════════════════════════
+
+import html as _v145_html
+from datetime import date as _V145Date, datetime as _V145DT, timezone as _V145TZ
+
+_V145_BOOT_TS = time.time()
+
+
+def _v145_env_float(name, default, lo, hi):
+    try:
+        v = float(str(os.environ.get(name, default)).strip())
+    except Exception:
+        v = float(default)
+    return max(lo, min(hi, v))
+
+
+# ─── APOD: a NASA arquivou a API clássica (api.nasa.gov/planetary/apod responde 503 ou um texto
+# genérico); o mesmo conteúdo sai de science.nasa.gov/wp-json/wp/v2/apod-basic, sem chave. Produto da
+# fábrica que aponta para a API clássica recebe a resposta no formato clássico, montada a partir da
+# fonte atual. O resto da fábrica (cópia boa, segunda tentativa, sonda, prazo do comprador, escolha do
+# campo) roda sem mudança porque a troca acontece na chamada HTTP. 'count' traz as N entradas mais
+# recentes (a fonte atual não sorteia). ─────────────────────────────────────────────────────────
+_V145_APOD_RE = re.compile(r"^https?://api\.nasa\.gov/planetary/apod/?(?:[?#]|$)", re.I)
+_V145_APOD_BASE = (os.environ.get("APOD_SOURCE_URL") or
+                   "https://science.nasa.gov/wp-json/wp/v2/apod-basic").strip().rstrip("/")
+_V145_APOD_FIRST = _V145Date(1995, 6, 16)
+_V145_TAG_RE = re.compile(r"<[^>]+>")
+_V145_APOD_STATS = {"served": 0, "failed": 0}
+_V145_HTTP_GET_PREV = _factory_http_get
+
+
+def _v145_text(v) -> str:
+    if isinstance(v, dict):
+        v = v.get("rendered") or v.get("raw") or ""
+    s = _V145_TAG_RE.sub(" ", str(v or ""))
+    return re.sub(r"\s+", " ", _v145_html.unescape(s)).strip()
+
+
+def _v145_iso(v) -> str:
+    s = str(v or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.match(r"^(\d{2})(\d{2})(\d{2})$", s)
+    if m:
+        yy = int(m.group(1))
+        return f"{1900 + yy if yy >= 95 else 2000 + yy}-{m.group(2)}-{m.group(3)}"
+    return s
+
+
+def _v145_yymmdd(v):
+    """'AAAA-MM-DD' → 'AAMMDD' dentro do arquivo do APOD; None quando a data não serve."""
+    try:
+        d = _V145DT.strptime(str(v or "").strip()[:10], "%Y-%m-%d").date()
+    except Exception:
+        return None
+    hoje = _V145DT.now(_V145TZ.utc).date()
+    if d < _V145_APOD_FIRST or (d - hoje).days > 1:
+        return None
+    return d.strftime("%y%m%d")
+
+
+def _v145_apod_item(it) -> dict:
+    """Entrada da fonte atual no formato clássico: url é a imagem (página do artigo quando é vídeo)."""
+    it = it if isinstance(it, dict) else {}
+    hd = str(it.get("hdurl") or "").strip()
+    page = str(it.get("url") or it.get("permalink") or "").strip()
+    media = str(it.get("media_type") or ("image" if hd else "other")).strip() or "image"
+    out = {"date": _v145_iso(it.get("date")), "title": _v145_text(it.get("title")),
+           "explanation": _v145_text(it.get("explanation")), "media_type": media,
+           "url": (hd or page) if media == "image" else (page or hd),
+           "hdurl": hd or page, "page_url": page, "service_version": "v1"}
+    cr = _v145_text(it.get("copyright") or it.get("credit"))
+    if cr:
+        out["copyright"] = cr
+    return out
+
+
+def _v145_resp(url, status, obj):
+    r = requests.models.Response()
+    r.status_code = int(status)
+    r._content = json.dumps(obj).encode("utf-8")
+    r.headers = requests.structures.CaseInsensitiveDict({"Content-Type": "application/json"})
+    r.url, r.encoding = str(url), "utf-8"
+    r.reason = "OK" if int(status) < 400 else "Error"
+    return r
+
+
+def _v145_apod_get(url):
+    from urllib.parse import urlsplit, parse_qsl, urlencode
+    q = dict(parse_qsl(urlsplit(str(url)).query, keep_blank_values=True))
+    single = True
+    bad_date = "date must be YYYY-MM-DD between 1995-06-16 and today"
+    if q.get("start_date") or q.get("end_date"):
+        a = _v145_yymmdd(q.get("start_date") or "")
+        b = _v145_yymmdd(q.get("end_date") or _V145DT.now(_V145TZ.utc).strftime("%Y-%m-%d"))
+        if not a or not b or a > b:
+            return _v145_resp(url, 400, {"code": 400, "msg": "start_date/end_date: " + bad_date})
+        new = f"{_V145_APOD_BASE}?" + urlencode({"date_from": a, "date_to": b, "per_page": 25})
+        single = False
+    elif q.get("count"):
+        try:
+            n = max(1, min(25, int(str(q.get("count")).strip())))
+        except Exception:
+            return _v145_resp(url, 400, {"code": 400, "msg": "count must be an integer from 1 to 25"})
+        new = f"{_V145_APOD_BASE}?" + urlencode({"per_page": n})
+        single = False
+    elif q.get("date"):
+        d = _v145_yymmdd(q.get("date"))
+        if not d:
+            return _v145_resp(url, 400, {"code": 400, "msg": bad_date})
+        new = f"{_V145_APOD_BASE}/{d}"
+    else:
+        new = f"{_V145_APOD_BASE}?per_page=1"
+    ok_u, why_u = _factory_upstream_ok(new)
+    if not ok_u:
+        raise ValueError(f"upstream blocked: {why_u}")
+    r = _V145_HTTP_GET_PREV(new)
+    if r.status_code != 200:
+        _V145_APOD_STATS["failed"] += 1
+        return r
+    try:
+        data = r.json()
+    except ValueError:
+        _V145_APOD_STATS["failed"] += 1
+        return r
+    items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    items = [_v145_apod_item(x) for x in items if isinstance(x, dict)]
+    items = [x for x in items if x.get("date") and (x.get("url") or x.get("title"))]
+    if not items:
+        _V145_APOD_STATS["failed"] += 1
+        return _v145_resp(new, 404, {"code": 404, "msg": "no APOD entry for this request"})
+    _V145_APOD_STATS["served"] += 1
+    return _v145_resp(new, 200, items[0] if single else items)
+
+
+def _factory_http_get(url):  # noqa: F811
+    if _V145_APOD_RE.match(str(url or "")):
+        return _v145_apod_get(url)
+    return _V145_HTTP_GET_PREV(url)
+
+
+# ─── disponibilidade: 410 de produto retirado do catálogo é resposta correta; 404 de caminho que
+# nunca existiu fica fora da conta (não diz nada sobre os produtos à venda) ─────────────────────
+_V145_AVAILABLE_KINDS = frozenset(("probe", "challenge402", "param_rejected", "partner", "welcome",
+                                   "fcb_bonus", "refused_unsellable", "gone"))
+_V145_NOT_COUNTED = frozenset(("notfound", "notfound_scanner"))
+_V145_LATENCY_PREV = _latency_stats
+_V145_PRESS_PREV = _v48330_public_numbers
+
+
+def _latency_stats(window_s: int = 86400) -> dict:  # noqa: F811
+    cutoff = int(time.time()) - window_s
+    per, ok_n, tot_n, avail_n, skipped = defaultdict(list), 0, 0, 0, 0
+    probe_ms = []
+    try:
+        with LEDGER._conn() as c:
+            rows = c.execute(
+                "SELECT endpoint, ok, latency_ms, kind FROM requests WHERE ts > ? "
+                "AND latency_ms IS NOT NULL", (cutoff,)).fetchall()
+    except Exception as e:
+        return {"error": str(e)[:80]}
+    for ep, ok, ms, kind in rows:
+        k = kind or ""
+        if k in _V145_NOT_COUNTED:
+            skipped += 1
+            continue
+        tot_n += 1
+        if ok or k in _V145_AVAILABLE_KINDS:
+            avail_n += 1
+        if k == "probe" and ms and ms > 0:
+            probe_ms.append(int(ms))
+        if ok:
+            ok_n += 1
+            if ms and ms > 0:
+                per[ep].append(int(ms))
+    out = {}
+    for ep, vals in per.items():
+        vals.sort()
+        out[ep] = {"n": len(vals), "p50_ms": _pct(vals, 0.50), "p95_ms": _pct(vals, 0.95)}
+    all_vals = sorted(v for vals in per.values() for v in vals)
+    probe_ms.sort()
+    return {
+        "per_endpoint": dict(sorted(out.items(), key=lambda kv: -kv[1]["n"])[:40]),
+        "overall": {"n": len(all_vals), "p50_ms": _pct(all_vals, 0.50),
+                    "p95_ms": _pct(all_vals, 0.95),
+                    "success_rate": round(ok_n / tot_n, 5) if tot_n else None,
+                    "availability": round(avail_n / tot_n, 5) if tot_n else None,
+                    "probe_response": {"n": len(probe_ms), "p50_ms": _pct(probe_ms, 0.50),
+                                       "p95_ms": _pct(probe_ms, 0.95)},
+                    "availability_note": ("A correct 402 payment challenge counts as AVAILABLE — the "
+                                          "node answered properly. So does a 410 for a product retired "
+                                          "from the catalog. 404s for paths that never existed are left "
+                                          "out. 'success_rate' is paid/preview content served."),
+                    "not_counted_404": skipped,
+                    "requests": tot_n},
+    }
+
+
+def _v48330_public_numbers() -> dict:  # noqa: F811
+    """Números da página de imprensa: a disponibilidade é a mesma do /scorecard.json."""
+    n = {"endpoints": len(BASE_PRICES), "version": VERSION}
+    try:
+        with LEDGER._conn() as c:
+            n["settlements_24h"] = c.execute("SELECT COUNT(*) FROM revenue WHERE ts>?",
+                                             (int(time.time()) - 86400,)).fetchone()[0]
+    except Exception as e:
+        log.debug(f"press numbers: {e}")
+    try:
+        av = ((_latency_stats() or {}).get("overall") or {}).get("availability")
+        if av is not None:
+            n["uptime_24h_pct"] = round(100.0 * float(av), 2)
+    except Exception as e:
+        log.debug(f"press availability: {e}")
+    return n
+
+
+# ─── IP do pedido: o registro guarda só o primeiro endereço do X-Forwarded-For (um mesmo cliente
+# atrás de proxies virava vários "atores" no radar e no alerta de lead) ──────────────────────────
+def _v145_first_ip(v) -> str:
+    s = str(v or "")
+    if "," in s:
+        s = s.split(",", 1)[0]
+    return s.strip()[:64]
+
+
+_V145_LOGREQ_PREV = LedgerV10.log_request
+
+
+def _v145_log_request(self, *a, **kw):
+    try:
+        if len(a) >= 4:
+            a = tuple(a[:3]) + (_v145_first_ip(a[3]),) + tuple(a[4:])
+        elif "ip" in kw:
+            kw["ip"] = _v145_first_ip(kw.get("ip"))
+    except Exception:
+        pass
+    return _V145_LOGREQ_PREV(self, *a, **kw)
+
+
+LedgerV10.log_request = _v145_log_request
+
+
+# ─── alerta de lead: frota de robôs com navegador falso não vira "lead quente". Mesmo User-Agent em
+# vários IPs com o mesmo roteiro de endpoints, ou três ou mais atores varrendo o mesmo conjunto na
+# mesma janela, marcam a frota: o User-Agent fica fora do alerta por LEAD_FLEET_UA_S (padrão 24 h) e
+# cada ator da frota por LEAD_FLEET_ACTOR_S (padrão 7 dias). ─────────────────────────────────────
+LEAD_FLEET_UA_S = max(0, _v4133_env_int("LEAD_FLEET_UA_S", 86400))
+LEAD_FLEET_ACTOR_S = max(0, _v4133_env_int("LEAD_FLEET_ACTOR_S", 7 * 86400))
+LEAD_FLEET_JACCARD = _v145_env_float("LEAD_FLEET_JACCARD", 0.5, 0.1, 1.0)
+_V145_FLEET_FILE = "lead_fleet.json"
+_V145_FLEET = {"mtime": -1.0, "data": {"ua": {}, "actor": {}}}
+_V145_FLEET_LOGGED = {}
+
+
+def _v145_actor_id(ip, ua) -> str:
+    return hashlib.sha256((str(ip) + "|" + str(ua)).encode()).hexdigest()[:24]
+
+
+def _v145_fleet_load() -> dict:
+    p = HOME_DIR / _V145_FLEET_FILE
+    try:
+        mt = os.stat(p).st_mtime
+    except OSError:
+        return {"ua": {}, "actor": {}}
+    if mt != _V145_FLEET["mtime"]:
+        try:
+            d = json.loads(p.read_text() or "{}")
+        except Exception:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        _V145_FLEET["data"] = {"ua": dict(d.get("ua") or {}), "actor": dict(d.get("actor") or {})}
+        _V145_FLEET["mtime"] = mt
+    now = time.time()
+    data = _V145_FLEET["data"]
+    return {"ua": {k: v for k, v in data["ua"].items() if now - float(v or 0) < LEAD_FLEET_UA_S},
+            "actor": {k: v for k, v in data["actor"].items()
+                      if now - float(v or 0) < LEAD_FLEET_ACTOR_S}}
+
+
+def _v145_fleet_save(d) -> None:
+    try:
+        p = HOME_DIR / _V145_FLEET_FILE
+        tmp = str(p) + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.write(json.dumps({"ua": d.get("ua") or {}, "actor": d.get("actor") or {}}))
+        os.replace(tmp, p)
+    except Exception as e:
+        log.debug(f"lead fleet save: {e}")
+
+
+def _v145_fleet_known(ip, ua, fleet=None) -> bool:
+    f = fleet if fleet is not None else _v145_fleet_load()
+    return str(ua or "") in f["ua"] or _v145_actor_id(ip, ua or "") in f["actor"]
+
+
+def _v145_jaccard(a, b) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / float(len(a | b))
+
+
+def _v145_fleet_mark(qual, now):
+    """qual: {(ip, ua): set(endpoints)} dos atores que provaram o catálogo na janela. Devolve
+    (frota atualizada, [(ua, motivo)]) com os User-Agents marcados nesta varredura."""
+    fleet = _v145_fleet_load()
+    new = []
+    changed = False
+    by_ua = {}
+    for (ip, ua), eps in qual.items():
+        by_ua.setdefault(ua, []).append((ip, eps))
+    for ua, members in by_ua.items():
+        if len(members) < 2:
+            continue
+        same_route = any(_v145_jaccard(members[i][1], members[j][1]) >= LEAD_FLEET_JACCARD
+                         for i in range(len(members)) for j in range(i + 1, len(members)))
+        if len(members) >= LEAD_ALERT_SWARM_IPS or same_route:
+            if ua not in fleet["ua"]:
+                new.append((ua, f"o mesmo User-Agent em {len(members)} IPs com o mesmo roteiro"))
+            fleet["ua"][ua] = now
+            for ip, _eps in members:
+                fleet["actor"][_v145_actor_id(ip, ua)] = now
+            changed = True
+    keys = list(qual)
+    for k in keys:
+        peers = sum(1 for k2 in keys if k2 != k
+                    and _v145_jaccard(qual[k], qual[k2]) >= LEAD_FLEET_JACCARD)
+        if peers >= 2:
+            ip, ua = k
+            if ua not in fleet["ua"] and all(u != ua for u, _w in new):
+                new.append((ua, f"{peers + 1} atores varrendo o mesmo conjunto de endpoints"))
+            fleet["ua"][ua] = now
+            fleet["actor"][_v145_actor_id(ip, ua)] = now
+            changed = True
+    if changed:
+        _v145_fleet_save(fleet)
+        _V145_FLEET["mtime"] = -1.0
+    return fleet, new
+
+
+def _lead_scan_once() -> None:  # noqa: F811
+    if not (TG_BOT and TG_CHAT):
+        return
+    lim = int(time.time()) - 7200
+    with LEDGER._conn() as c:
+        rows = c.execute(
+            "SELECT COALESCE(NULLIF(ip,''),'?') actor_ip, "
+            "COALESCE(NULLIF(ua,''),'(no user-agent)') u, endpoint, COUNT(*) n "
+            "FROM requests WHERE ts>? AND kind='preview' "
+            "GROUP BY actor_ip, u, endpoint", (lim,)).fetchall()
+    by_actor = {}
+    for ip, ua, ep, n in rows:
+        d = by_actor.setdefault((_v145_first_ip(ip), ua), {})
+        d[ep] = d.get(ep, 0) + int(n)
+    now = time.time()
+    qual = {}
+    for (ip, ua), eps in by_actor.items():
+        if len(eps) < LEAD_ALERT_MIN_EPS or not _demand_ua_ok(ua):
+            continue
+        if any(b in ua.lower() for b in _LEAD_UA_BLOCK):
+            continue
+        qual[(ip, ua)] = set(eps)
+    fleet, new = _v145_fleet_mark(qual, now)
+    for ua, why in new:
+        if now - _V145_FLEET_LOGGED.get(ua, 0) >= LEAD_ALERT_GAP_S:
+            _V145_FLEET_LOGGED[ua] = now
+            log.info(f"🤖 lead-alert: frota de robôs ({why}) — sem alerta ({ua[:60]})")
+    seen = _lead_seen_load()
+    dirty = False
+    for (ip, ua), eps in sorted(by_actor.items(), key=lambda kv: -len(kv[1]))[:24]:
+        if (ip, ua) not in qual or _v145_fleet_known(ip, ua, fleet):
+            continue
+        actor = _v145_actor_id(ip, ua)
+        last = max(float(_LEAD_SEEN.get(actor, 0)), float(seen.get(actor, 0) or 0))
+        if now - last < LEAD_ALERT_GAP_S:
+            continue
+        top = sorted(eps.items(), key=lambda kv: -kv[1])[:5]
+        lista = ", ".join(f"{e} ({n}×)" for e, n in top)
+        TG_BOT.send(
+            TG_CHAT,
+            f"🔥 *LEAD QUENTE* — avaliador provando o catálogo\n\n"
+            f"UA: `{TelegramBot.esc(ua[:70])}`\n"
+            f"{len(eps)} endpoints distintos em 2h · 1 ator\n"
+            f"Top: {TelegramBot.esc(lista[:180])}\n\n"
+            f"_Janela de conversão: agora. O savings-tip automático fala no "
+            f"primeiro pagamento._")
+        _LEAD_SEEN[actor] = now
+        seen[actor] = now
+        dirty = True
+        log.info(f"🔥 lead-alert: ator {actor[:8]} ({ua[:28]}) provou {len(eps)} endpoints/2h")
+    if dirty:
+        _lead_seen_save(seen)
+
+
+_V145_MLLEAD_PREV = _ml_lead_score
+
+
+def _ml_lead_score(path, ip, ua, args):  # noqa: F811
+    ip = _v145_first_ip(ip)
+    try:
+        if _v145_fleet_known(ip, ua or ""):
+            return None
+    except Exception:
+        pass
+    return _V145_MLLEAD_PREV(path, ip, ua, args)
+
+
+# ─── /live, /health/providers e a sonda da IA: depois de um período sem visitas o pedido recebe a
+# última medição na hora e UM worker mede de novo em segundo plano (PUBLIC_SERVE_STALE_S, padrão
+# 24 h, é o teto da medição servida). Medição na hora só quando não existe nenhuma desta versão; o
+# worker dono dos laços mede tudo logo depois do boot. ─────────────────────────────────────────
+_V145_SERVE_STALE_S = float(max(600, _v4133_env_int("PUBLIC_SERVE_STALE_S", 86400)))
+_V4131_LIVE_MAX_STALE = max(float(_V4131_LIVE_MAX_STALE), _V145_SERVE_STALE_S)
+_V4131_AIP_MAX_STALE = max(float(_V4131_AIP_MAX_STALE), _V145_SERVE_STALE_S)
+_V4101_MD_MAX_STALE = max(float(_V4101_MD_MAX_STALE), _V145_SERVE_STALE_S)
+_V145_WARM_DELAY_S = max(0, _v4133_env_int("PUBLIC_WARM_DELAY_S", 75))
+_V145_WARM = {"done": 0, "ms": 0}
+
+
+def _v145_warm_public():
+    time.sleep(_V145_WARM_DELAY_S)
+    t0 = time.time()
+    try:
+        _v4899_market_checks()
+        _ai_probe_cached()
+        _v4131_live_refresh()
+        _V145_WARM.update(done=int(time.time()), ms=int((time.time() - t0) * 1000))
+        log.info(f"🔥 /live e /health/providers medidos no boot em {_V145_WARM['ms']} ms "
+                 f"(nenhuma visita espera a medição)")
+    except Exception as e:
+        _V145_WARM["error"] = str(e)[:120]
+        log.debug(f"aquecimento público: {e}")
+
+
+_V145_START_BG_PREV = _start_background_once
+
+
+def _start_background_once():  # noqa: F811
+    owned = _V145_START_BG_PREV()
+    try:
+        if owned:
+            threading.Thread(target=_v145_warm_public, daemon=True, name="v145-warm-public").start()
+    except Exception as e:
+        log.debug(f"aquecimento público (start): {e}")
+    return owned
+
+
+# ─── log: o id do chat do Telegram aparece só com os 4 últimos dígitos ───────────────────────
+class _V145ChatMask(logging.Filter):
+    _RE = re.compile(r"\bchat=(-?)(\d{3,})(\d{4})\b")
+
+    def filter(self, record):
+        try:
+            if isinstance(record.msg, str) and "chat=" in record.msg:
+                record.msg = self._RE.sub(lambda m: f"chat={m.group(1)}…{m.group(3)}", record.msg)
+        except Exception:
+            pass
+        return True
+
+
+if not any(isinstance(f, _V145ChatMask) for f in log.filters):
+    log.addFilter(_V145ChatMask())
+
+
+# ─── checkout de plano de crédito: saldo que não cobre o plano mostra o plano menor que cabe nele ──
+def _v145_cheaper_plans_json(ep) -> str:
+    try:
+        if ep not in CREDIT_PLANS:
+            return "[]"
+        cur = float(get_dynamic_price(ep))
+        out = []
+        for p, spec in CREDIT_PLANS.items():
+            if p == ep or not isinstance(spec, dict) or spec.get("plan") != "credits":
+                continue
+            if p not in BASE_PRICES or not _sellable_now(p):
+                continue
+            pr = float(get_dynamic_price(p))
+            bal = float(spec.get("balance_usd") or 0)
+            if 0 < pr < cur and bal > 0:
+                out.append({"ep": p, "price": round(pr, 4), "balance": round(bal, 4), "url": "/pay" + p})
+        out.sort(key=lambda x: -x["price"])
+        return json.dumps(out[:4]).replace("<", "\\u003c")
+    except Exception:
+        return "[]"
+
+
+# ─── API do agente local (Sentinela): leitura compacta do nó, ações com as mesmas travas do painel e
+# a cauda do log em disco. Só com o token do painel no cabeçalho (X-Dash-Token ou Authorization:
+# Bearer); nunca na URL. Ação autônoma só das listadas em AGENT_AUTO_ACTIONS, até AGENT_MAX_ACTIONS_H
+# por hora e sem repetir a mesma ação no mesmo alvo por AGENT_TARGET_COOLDOWN_S; o resto vira
+# proposta para o operador. 'approved': true registra a decisão que o operador tomou no agente. ──
+_V145_AGENT_ON = os.environ.get("AGENT_API", "1").strip() != "0"
+_V145_AGENT_AUTO = {a.strip() for a in os.environ.get(
+    "AGENT_AUTO_ACTIONS", "resume_endpoint,pause_endpoint,probe_endpoint,create_alias,adjust_price,note"
+).split(",") if a.strip()}
+_V145_AGENT_MAX_H = max(1, _v4133_env_int("AGENT_MAX_ACTIONS_H", 6))
+_V145_AGENT_COOLDOWN_S = max(0, _v4133_env_int("AGENT_TARGET_COOLDOWN_S", 6 * 3600))
+_V145_AGENT_PROBE_GAP_S = max(60, _v4133_env_int("AGENT_PROBE_GAP_S", 3600))
+_V145_AGENT_KEY = "agent:acts:v1"
+_V145_AGENT_SNAP = {"ts": 0.0, "body": None}
+_V145_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
+_V145_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[,.]\d+ \[([A-Z]+)\]")
+_V145_REDACT_RE = re.compile(
+    r"lsk_[A-Za-z0-9_\-]{6,}|lsb_refund_[A-Za-z0-9_\-]{6,}|\b\d{8,10}:[A-Za-z0-9_\-]{30,}\b|"
+    r"(?i:\b(?:token|api_key|apikey|api-key|secret|password|key)=)[^\s&\"'<>]+|"
+    r"(?i:bearer)\s+[A-Za-z0-9._\-]{12,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,}|"
+    r"AIza[0-9A-Za-z_\-]{30,}|gh[pousr]_[A-Za-z0-9]{30,}")
+
+
+def _v145_redact_line(s) -> str:
+    t = str(s or "")
+    tok = str(globals().get("DASH_TOKEN") or "")
+    if len(tok) >= 8:
+        t = t.replace(tok, "[token]")
+
+    def _sub(m):
+        g = m.group(0)
+        eq = g.find("=")
+        return (g[:eq + 1] + "[redacted]") if 0 < eq < 12 else "[redacted]"
+    return _V145_REDACT_RE.sub(_sub, t)
+
+
+def _v145_agent_auth() -> bool:
+    tok = (request.headers.get("X-Dash-Token") or "").strip()
+    if not tok:
+        a = str(request.headers.get("Authorization") or "")
+        if a[:7].lower() == "bearer ":
+            tok = a[7:].strip()
+    return bool(tok) and bool(str(globals().get("DASH_TOKEN") or "")) and _dash_token_ok(tok)
+
+
+def _v145_unauthorized():
+    r = jsonify({"error": "unauthorized", "hint": "send the panel token in the X-Dash-Token header"})
+    r.status_code = 401
+    return r
+
+
+def _v145_agent_recent() -> list:
+    try:
+        v = LEDGER.cache_get(_V145_AGENT_KEY, 7 * 86400)
+        return [x for x in (v if isinstance(v, list) else []) if isinstance(x, dict)]
+    except Exception:
+        return []
+
+
+def _v145_agent_gate(kind, target) -> str:
+    """'' quando a ação autônoma pode sair agora; senão o motivo (vira proposta)."""
+    now = time.time()
+    acts = [x for x in _v145_agent_recent() if now - float(x.get("ts") or 0) < 86400]
+    if sum(1 for x in acts if x.get("ok") and not x.get("approved")
+           and now - float(x.get("ts") or 0) < 3600) >= _V145_AGENT_MAX_H:
+        return f"limite de {_V145_AGENT_MAX_H} ações autônomas por hora"
+    gap = _V145_AGENT_PROBE_GAP_S if kind == "probe_endpoint" else _V145_AGENT_COOLDOWN_S
+    if kind != "note" and gap:
+        for x in acts:
+            if (x.get("target") == str(target)[:120] and x.get("kind") == kind
+                    and now - float(x.get("ts") or 0) < gap):
+                return "a mesma ação neste alvo saiu há pouco"
+    return ""
+
+
+def _v145_agent_note(kind, target, ok, approved=False) -> None:
+    try:
+        acts = _v145_agent_recent()[-49:]
+        acts.append({"ts": int(time.time()), "kind": kind, "target": str(target)[:120],
+                     "ok": bool(ok), "approved": bool(approved)})
+        LEDGER.cache_set(_V145_AGENT_KEY, acts)
+    except Exception as e:
+        log.debug(f"agente: registro de ação: {e}")
+
+
+def _v145_errors(window_s) -> dict:
+    try:
+        with LEDGER._conn() as c:
+            rows = c.execute(
+                "SELECT kind, COUNT(*) FROM requests WHERE ts>? AND kind IN "
+                "('refunded','settlement_rejected','settlement_pending','checkout_error','unavailable') "
+                "GROUP BY kind", (int(time.time()) - int(window_s),)).fetchall()
+        return {str(k): int(n) for k, n in rows}
+    except Exception as e:
+        return {"error": str(e)[:80]}
+
+
+def _v145_agent_snapshot() -> dict:
+    now = time.time()
+    out = {"version": VERSION, "ts": int(now), "boot_ts": int(_V145_BOOT_TS),
+           "uptime_s": int(now - _V145_BOOT_TS)}
+
+    def sect(name, fn):
+        try:
+            out[name] = fn()
+        except Exception as e:
+            out[name] = {"error": str(e)[:120]}
+
+    sect("node_id", lambda: WALLET.node_id)
+    sect("health", lambda: health_providers().get_json())
+    lat = _latency_stats() or {}
+    out["scorecard"] = lat.get("overall") or {}
+    out["latency_top"] = dict(list((lat.get("per_endpoint") or {}).items())[:15])
+    keep = ("organic_usdc", "organic_tx", "organic_buyers", "operator_usdc", "operator_tx",
+            "self_sweep_tx", "unattributed_tx")
+    sect("revenue_24h", lambda: {k: v for k, v in revenue_split(86400).items() if k in keep})
+    sect("revenue_7d", lambda: {k: v for k, v in revenue_split(7 * 86400).items() if k in keep})
+
+    def _traffic():
+        st = LEDGER.stats() or {}
+        return {"paid_24h": st.get("paid_24h"), "probes_24h": st.get("probes_24h"),
+                "previews_24h": st.get("previews_24h"), "buyers_total": st.get("buyers"),
+                "top_uas": (st.get("top_uas") or [])[:8]}
+    sect("traffic", _traffic)
+    sect("failures_24h", _v4104_failures_24h)
+    out["errors_1h"] = _v145_errors(3600)
+    out["errors_24h"] = _v145_errors(86400)
+    sect("paused", lambda: [{"endpoint": e, "reason": p.get("reason"), "since": p.get("ts"),
+                             "by": p.get("by"), "hold": bool(p.get("hold")),
+                             "next_probe_at": None if p.get("hold") else p.get("probe_after"),
+                             "last_probe": p.get("last_probe")}
+                            for e, p in _ops_paused().items() if isinstance(p, dict)])
+
+    def _gone():
+        g = {}
+        for p in list(BASE_PRICES):
+            r = _v143_gone_reason(p)
+            if r:
+                g[p] = {"code": r[0], "detail": r[1]}
+        return g
+    sect("gone", _gone)
+    sect("pending_proposals", lambda: [{"id": k, "by": v.get("by"), "ts": v.get("ts"),
+                                        "action": v.get("action")}
+                                       for k, v in sorted(_ops_pending().items())])
+    sect("recent_actions", lambda: _ops_audit_recent(30))
+    sect("decisions", lambda: _ops_decisions()[-15:])
+    sect("demand", lambda: _cortex_backlog(7, 3, 12))
+    sect("prices", lambda: {p: round(float(get_dynamic_price(p)), 6) for p in sorted(BASE_PRICES)
+                            if _sellable_now(p)})
+    sect("catalog", lambda: {"endpoints": len(BASE_PRICES),
+                             "sellable": sum(1 for p in BASE_PRICES if _sellable_now(p))})
+    sect("factory", lambda: {"owned": sorted(_FACTORY.get("owned") or ()),
+                             "retired": sorted(_V4896_FACTORY_RETIRED)})
+    sect("memory", lambda: {k: v for k, v in ((_v142_mem_report(3) or {}).get("container") or {}).items()
+                            if k in ("memory_mb", "limit_mb", "peak_mb", "anon_mb", "file_cache_mb")})
+    out["apod_source"] = dict(_V145_APOD_STATS)
+    out["public_warm"] = dict(_V145_WARM)
+    out["agent_actions_24h"] = [x for x in _v145_agent_recent() if now - float(x.get("ts") or 0) < 86400]
+    out["limits"] = {"auto_actions": sorted(_V145_AGENT_AUTO), "max_per_hour": _V145_AGENT_MAX_H,
+                     "target_cooldown_s": _V145_AGENT_COOLDOWN_S, "probe_gap_s": _V145_AGENT_PROBE_GAP_S}
+    return out
+
+
+def _v145_agent_snapshot_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    c = _V145_AGENT_SNAP
+    if c["body"] is None or time.time() - c["ts"] >= 20 or request.args.get("fresh") == "1":
+        c["body"] = json.dumps(_v145_agent_snapshot(), default=str)
+        c["ts"] = time.time()
+    r = app.response_class(c["body"], mimetype="application/json")
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _v145_agent_act_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    body = request.get_json(silent=True) or {}
+    action = body.get("action") if isinstance(body, dict) else None
+    if not isinstance(action, dict) or not str(action.get("action") or "").strip():
+        return jsonify({"ok": False, "error": "body must be {\"action\": {\"action\": ...}}"}), 400
+    action = {k: v for k, v in action.items() if isinstance(k, str) and len(k) <= 40}
+    kind = str(action.get("action"))
+    reason = str(body.get("reason") or action.get("reason") or "agente local")[:200]
+    action["reason"] = reason
+    approved = body.get("approved") is True
+    mode = str(body.get("mode") or "auto").strip().lower()
+    actor = "sentinela+operador" if approved else "sentinela"
+    if kind == "probe_endpoint":
+        ep = str(action.get("endpoint") or "")
+        if "probe_endpoint" not in _V145_AGENT_AUTO and not approved:
+            return jsonify({"ok": False, "rejected": "sonda fora da lista autônoma (AGENT_AUTO_ACTIONS)"}), 422
+        if ep not in _ops_paused():
+            return jsonify({"ok": False, "rejected": "não está pausado"}), 422
+        why = "" if approved else _v145_agent_gate(kind, ep)
+        if why:
+            return jsonify({"ok": False, "rejected": why}), 429
+        ok, msg = _ops_resume(ep, actor, probe=True)
+        _v145_agent_note(kind, ep, ok, approved)
+        _ops_audit(actor, "agent:probe_endpoint", ep, {"reason": reason, "result": str(msg)[:200]},
+                   "applied" if ok else "failed")
+        log.info(f"🤖 agente local: sonda de {ep} → {'retomado' if ok else 'segue pausado'} ({msg})")
+        return jsonify({"ok": bool(ok), "applied": bool(ok), "result": str(msg)[:300]})
+    try:
+        live = _ops_candidates_live() or {}
+    except Exception:
+        live = {}
+    cands = {"backlog": dict(live.get("backlog") or {}), "endpoints": {p: {} for p in BASE_PRICES}}
+    ok, vmode = _ops_validate(action, cands)
+    target = _ops_target(action)
+    if not ok:
+        _ops_audit(actor, f"agent_reject:{kind}", target, {"why": str(vmode)[:200]}, "failed")
+        return jsonify({"ok": False, "rejected": str(vmode)[:300]}), 422
+    if mode == "propose" or (kind not in _V145_AGENT_AUTO and not approved):
+        pid = _ops_propose(action, actor)
+        return jsonify({"ok": True, "proposed": pid,
+                        "why": "proposta pedida" if mode == "propose" else "ação fora da lista autônoma"}), 202
+    if not approved:
+        why = _v145_agent_gate(kind, target)
+        if why:
+            pid = _ops_propose(action, actor)
+            return jsonify({"ok": True, "proposed": pid, "rate_limited": why}), 202
+    ok2, msg = _ops_apply(action, actor)
+    _v145_agent_note(kind, target, ok2, approved)
+    _ops_audit(actor, f"agent:{kind}", target, {"reason": reason, "result": str(msg)[:200]},
+               "applied" if ok2 else "failed")
+    log.info(f"🤖 agente local: {kind} {target} → {'aplicado' if ok2 else 'recusado'} ({msg})")
+    return jsonify({"ok": bool(ok2), "applied": bool(ok2), "result": str(msg)[:300]})
+
+
+def _v145_log_tail(n, max_bytes=1_500_000) -> list:
+    buf = b""
+    for p in (str(LOG_PATH) + ".1", str(LOG_PATH)):
+        try:
+            with open(p, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                take = min(size, max_bytes)
+                fh.seek(size - take)
+                chunk = fh.read(take)
+            if take < size:
+                nl = chunk.find(b"\n")
+                chunk = chunk[nl + 1:] if nl >= 0 else b""
+            buf += chunk
+        except OSError:
+            continue
+    return buf.decode("utf-8", "replace").splitlines()[-int(n):]
+
+
+def _v145_agent_logs_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    try:
+        n = max(1, min(3000, int(request.args.get("lines") or 300)))
+    except Exception:
+        n = 300
+    lvl = _V145_LEVELS.get(str(request.args.get("level") or "").upper(), 0)
+    q = str(request.args.get("q") or "")[:80].lower()
+    try:
+        since = float(request.args.get("since") or 0)
+    except Exception:
+        since = 0.0
+    raw = _v145_log_tail(n * 6 if (lvl or q or since) else n)
+    out, keep_cont = [], False
+    for line in raw:
+        m = _V145_LINE_RE.match(line)
+        if m:
+            ok = _V145_LEVELS.get(m.group(2), 20) >= lvl
+            if ok and since:
+                try:
+                    ts = _V145DT.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=_V145TZ.utc).timestamp()
+                    ok = ts >= since
+                except Exception:
+                    pass
+            if ok and q:
+                ok = q in line.lower()
+            keep_cont = ok
+            if ok:
+                out.append(_v145_redact_line(line))
+        elif keep_cont and line.strip():
+            out.append(_v145_redact_line(line))
+    out = out[-n:]
+    r = jsonify({"lines": out, "n": len(out), "ts": int(time.time())})
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+for _v145_rule, _v145_name, _v145_view, _v145_methods in (
+        ("/ops/agent/snapshot", "v145_agent_snapshot", _v145_agent_snapshot_view, ["GET"]),
+        ("/ops/agent/act", "v145_agent_act", _v145_agent_act_view, ["POST"]),
+        ("/ops/agent/logs", "v145_agent_logs", _v145_agent_logs_view, ["GET"])):
+    if _v145_name not in app.view_functions:
+        app.add_url_rule(_v145_rule, _v145_name, _v145_view, methods=_v145_methods)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -55270,4 +56102,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.144.0-STEADY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.145.0-SENTINEL — fim do arquivo (se esta linha faltar, a copia foi cortada)
