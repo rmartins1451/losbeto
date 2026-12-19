@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.143.0-AGENTPAY.
+Current release: 48.144.0-STEADY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -15728,13 +15728,20 @@ function mode(m){
       var s=(fav?('Last time you looked at '+fav+'. '):'')+ctx.join(' · ');
       if(p.v>2)s+=' · visit #'+p.v;
       sub.textContent=s;
-      grid.innerHTML=(d.recommendations||[]).map(function(r){
-        return '<div class="gcard"><h3>'+r.endpoint.replace('/','')+'</h3>'+
-          '<p>'+r.desc+'</p>'+
-          '<div class="gf"><span class="px">$'+r.price_usdc+'</span> · '+
-          '<a href="'+r.free_sample+'" style="color:inherit">free sample</a> · '+
-          '<code>'+r.endpoint+'</code></div></div>';
-      }).join('');
+      grid.textContent='';
+      (d.recommendations||[]).forEach(function(r){
+        var card=document.createElement('div'); card.className='gcard';
+        var hd=document.createElement('h3'); hd.textContent=String(r.endpoint||'').replace('/',''); card.appendChild(hd);
+        var pp=document.createElement('p'); pp.textContent=String(r.desc||''); card.appendChild(pp);
+        var gf=document.createElement('div'); gf.className='gf';
+        var px=document.createElement('span'); px.className='px'; px.textContent='$'+r.price_usdc; gf.appendChild(px);
+        gf.appendChild(document.createTextNode(' · '));
+        var lk=document.createElement('a'); lk.setAttribute('href', String(r.free_sample||'')); lk.style.color='inherit';
+        lk.textContent='free sample'; gf.appendChild(lk);
+        gf.appendChild(document.createTextNode(' · '));
+        var cd=document.createElement('code'); cd.textContent=String(r.endpoint||''); gf.appendChild(cd);
+        card.appendChild(gf); grid.appendChild(card);
+      });
       strip.style.display='block';
     }).catch(function(){});
 })();
@@ -26353,7 +26360,7 @@ async function reload(){
       const fraco = d.kind === "weak_signal";
       const tag = ruido
         ? `<span style="color:var(--muted)">🤖 scanner</span><br>`+
-          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : d.rule==="canary_probe" ? "sonda de teste (caminho inexistente de propósito) — não é demanda" : d.rule==="site_page" ? "página institucional de site — não é produto de dados" : d.rule==="ollama_api" ? "API do Ollama (IA local aberta) — não é demanda" : "ruído filtrado — não é demanda"}</span>`
+          `<span style="font-size:10px;color:var(--muted)">${d.rule==="fleet_sweep" ? "frota de varredura — não é demanda" : d.rule==="file_probe" ? "arquivo de repo/CI — não é demanda" : d.rule==="canary_probe" ? "sonda de teste (caminho inexistente de propósito) — não é demanda" : d.rule==="site_page" ? "página institucional de site — não é produto de dados" : d.rule==="ollama_api" ? "API do Ollama (IA local aberta) — não é demanda" : d.rule==="code_artifact" ? "trecho de código de página lido como link — não é demanda" : d.rule==="removed_product" ? "retirado do catálogo (responde 410) — não volta como produto" : "ruído filtrado — não é demanda"}</span>`
         : resolvido
         ? `<span style="color:var(--neon)">✅ já atendido</span><br>`+
           `<span style="font-size:10px;color:var(--muted)">rota existe hoje</span>`
@@ -41564,7 +41571,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.143.0-AGENTPAY"
+VERSION = "48.144.0-STEADY"
 
 
 import ipaddress as _ipaddr_w
@@ -55100,6 +55107,144 @@ def _v143_prune_requests(cutoff: int, batch: int = 5000, max_batches: int = 400)
     return total
 
 
+
+# ═══ camada: radar de demanda sem lixo de código, manifesto sem espera na virada do cache ═══════
+
+# ─── caminho que é trecho de código (aspas, concatenação, template) nunca é demanda ─────────────
+_V144_CODE_ARTIFACT = re.compile(r"""['"`<>{}\\|^]|\$\{|\+[A-Za-z_$(]|%(?:2[27]|3[cCeE]|5[cC]|60|7[bBcCdD])|\s""")
+
+
+def _v144_code_artifact(path) -> bool:
+    q = str(path or "").split("?", 1)[0].split("#", 1)[0]
+    return bool(q) and bool(_V144_CODE_ARTIFACT.search(q))
+
+
+_V144_SCAN_PREV = _is_scan_noise
+
+
+def _v144_is_scan_noise(path):
+    if _v144_code_artifact(path):
+        return True
+    return _V144_SCAN_PREV(path)
+
+
+_is_scan_noise = _v144_is_scan_noise
+_V144_DEMAND_PREV = _demand_classify
+
+
+def _demand_classify(path: str) -> dict:  # noqa: F811
+    p = str(path or "")
+    if _v144_code_artifact(p):
+        return {"kind": "scanner_noise", "rule": "code_artifact", "closest": [],
+                "action": ("Trecho de código de uma página (aspas, concatenação ou template) que um "
+                           "robô leu como link — não é pedido de produto")}
+    try:
+        motivo = _v142_removed_product(p)
+    except Exception:
+        motivo = ""
+    if motivo:
+        return {"kind": "scanner_noise", "rule": "removed_product", "closest": [],
+                "action": (f"Retirado do catálogo ({motivo}); responde 410 com alternativas — "
+                           "não volta como produto")}
+    return _V144_DEMAND_PREV(p)
+
+
+# ─── ícones padrão de navegador e celular: o mesmo PNG do favicon ───────────────────────────────
+for _v144_icon in ("/icon.png", "/apple-icon.png", "/apple-touch-icon.png",
+                   "/apple-touch-icon-precomposed.png"):
+    if not any(r.rule == _v144_icon for r in app.url_map.iter_rules()):
+        app.add_url_rule(_v144_icon, "v144_icon_" + _v144_icon.strip("/").replace("-", "_").replace(".", "_"),
+                         favicon)
+
+
+# ─── manifesto x402: na virada do prazo serve a cópia válida e remonta em segundo plano ─────────
+_V144_MAN_SHARED = manifest_x402
+_V144_MAN_BUSY = threading.Lock()
+_V144_MAN_LOCKFILE = HOME_DIR / "manifest_x402.lock"
+_V144_MAN_STATS = {"stale_served": 0, "refreshed": 0, "skipped_other_worker": 0}
+
+
+def _v144_key_hash(key) -> str:
+    return hashlib.sha256(repr(key).encode()).hexdigest() if key is not None else ""
+
+
+def _v144_shared_file_body(kh: str, ttl: float):
+    """(corpo, mtime) do arquivo compartilhado se ele estiver no prazo e for da mesma chave."""
+    try:
+        st = _V143_MAN_FILE.stat()
+        if time.time() - st.st_mtime >= ttl:
+            return None
+        with open(_V143_MAN_FILE, "rb") as fh:
+            head = fh.readline().strip().decode("ascii", "ignore")
+            if head != kh:
+                return None
+            body = fh.read()
+        return (body, st.st_mtime) if body else None
+    except Exception:
+        return None
+
+
+def _v144_manifest_refresh():
+    """Remonta o manifesto fora do caminho do pedido; um worker por vez (flock no /data)."""
+    if not _V144_MAN_BUSY.acquire(blocking=False):
+        return
+    fh = None
+    try:
+        import fcntl
+        fh = open(_V144_MAN_LOCKFILE, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            _V144_MAN_STATS["skipped_other_worker"] += 1
+            return
+        with app.test_request_context("/x402.json", base_url=_public_base()):
+            _V4897_MANIFEST["ts"] = 0.0
+            _V144_MAN_SHARED()
+        _V144_MAN_STATS["refreshed"] += 1
+    except Exception as e:
+        log.debug(f"manifesto em segundo plano: {e}")
+    finally:
+        if fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+        _V144_MAN_BUSY.release()
+
+
+def _v144_manifest():
+    c = _V4897_MANIFEST
+    ttl = _V4897_MANIFEST_TTL
+    if ttl > 0 and c["body"] is not None and time.time() - c["ts"] >= ttl:
+        try:
+            key = _v4897_manifest_key()
+        except Exception:
+            key = None
+        if key is not None and key == c["key"]:
+            achado = _v144_shared_file_body(_v144_key_hash(key), ttl)
+            if achado is not None:
+                c.update({"key": key, "ts": achado[1], "body": achado[0]})
+                r = app.response_class(achado[0], mimetype="application/json")
+                r.headers["X-Manifest-Cache"] = "hit"
+                return r
+            _V144_MAN_STATS["stale_served"] += 1
+            threading.Thread(target=_v144_manifest_refresh, daemon=True,
+                             name="manifest-refresh").start()
+            r = app.response_class(c["body"], mimetype="application/json")
+            r.headers["X-Manifest-Cache"] = "stale"
+            return r
+    return _V144_MAN_SHARED()
+
+
+app.view_functions["manifest_x402"] = _v144_manifest
+manifest_x402 = _v144_manifest
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -55125,4 +55270,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.143.0-AGENTPAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.144.0-STEADY — fim do arquivo (se esta linha faltar, a copia foi cortada)
