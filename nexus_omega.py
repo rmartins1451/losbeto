@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.147.0-PLANS.
+Current release: 48.148.0-FITS.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.147.0-PLANS"
+VERSION = "48.148.0-FITS"
 
 
 import ipaddress as _ipaddr_w
@@ -57213,6 +57213,131 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return snap
 
 
+# ─── SIGN-IN-WITH-X enxuto: o cliente x402 v2 devolve as extensions do 402 no pagamento ─────
+# O cliente oficial copia paymentRequired.extensions para dentro do PAYMENT-SIGNATURE. Cada byte da
+# extensão volta no cabeçalho do pagamento, e o gunicorn recusa com 400, sem o nó ver o pedido,
+# cabeçalho acima de 8190 bytes. A extensão leva só o que o cliente precisa para assinar, e só entra quando o
+# pagamento ecoado cabe no orçamento.
+_V148_SIWX_BUDGET = max(4000, _v4133_env_int("SIWX_HEADER_BUDGET", 7800))
+_V148_PAYLOAD_ALLOWANCE = 1250
+_V148_STATS = Counter()
+_V148_SIWX_EXT_PREV = _v147_siwx_ext
+
+
+def _v147_siwx_ext() -> dict:  # noqa: F811
+    proto, host = _v147_origin()
+    info = {"domain": host, "uri": f"{proto}://{host}{request.path}", "version": "1",
+            "nonce": _v147_nonce(), "issuedAt": _v147_iso(time.time())}
+    chains = [{"chainId": BASE_CAIP2 or "eip155:8453", "type": "eip191"}]
+    if _V147_SIWX_SOL:
+        chains.append({"chainId": _V147_SIWX_SOL, "type": "ed25519"})
+    return {"info": info, "supportedChains": chains}
+
+
+def _v148_echo_estimate(d, extra=None) -> int:
+    """Tamanho (bytes) do cabeçalho PAYMENT-SIGNATURE que um cliente v2 montaria a partir deste 402."""
+    exts = dict(d.get("extensions") or {})
+    if extra:
+        exts["sign-in-with-x"] = extra
+    sep = (",", ":")
+    acc = max((len(json.dumps(a, separators=sep)) for a in (d.get("accepts") or [])), default=0)
+    raw = (len(json.dumps(d.get("resource"), separators=sep)) + acc + len(json.dumps(exts, separators=sep))
+           + _V148_PAYLOAD_ALLOWANCE + 80)
+    return len("PAYMENT-SIGNATURE: ") + (raw + 2) // 3 * 4
+
+
+_V148_SIWX_402_PREV = _v147_siwx_402
+
+
+def _v147_siwx_402(resp, endpoint):  # noqa: F811
+    if getattr(resp, "status_code", 0) != 402:
+        return
+    hdr = resp.headers.get("PAYMENT-REQUIRED")
+    if not hdr:
+        return
+    d = _v147_hdr_dict(hdr)
+    if not isinstance(d, dict) or not d.get("accepts"):
+        return
+    from flask import g as _g
+    st = _g.get("losbeto_siwx_state")
+    ext = _v147_siwx_ext()
+    if _v148_echo_estimate(d, ext) > _V148_SIWX_BUDGET:
+        _V148_STATS["siwx_skipped_size"] += 1
+        ext = None
+    if ext is not None:
+        exts = dict(d.get("extensions") or {})
+        exts["sign-in-with-x"] = ext
+        b64 = base64.b64encode(json.dumps(dict(d, extensions=exts), separators=(",", ":")).encode()).decode()
+        resp.headers["PAYMENT-REQUIRED"] = b64
+        if resp.headers.get("X-PAYMENT-REQUIRED"):
+            if len(b64) <= 2048:
+                resp.headers["X-PAYMENT-REQUIRED"] = b64
+            else:
+                del resp.headers["X-PAYMENT-REQUIRED"]
+                resp.headers["X-Payment-Required-Ref"] = "see PAYMENT-REQUIRED header"
+        _V148_STATS["siwx_offered"] += 1
+    if not st:
+        return
+    body = resp.get_json(silent=True)
+    if isinstance(body, dict):
+        if ext is not None:
+            bexts = dict(body.get("extensions") or {})
+            bexts["sign-in-with-x"] = ext
+            body["extensions"] = bexts
+        body["siwx"] = _v147_siwx_explain(st)
+        resp.set_data(json.dumps(body))
+    resp.headers["X-SIWX"] = str(st.get("status"))
+
+
+# ─── Cabeçalho de pagamento grande precisa chegar ao nó (limite do gunicorn) ─────────────────
+_V148_HDR_LIMIT = max(8190, _v4133_env_int("HTTP_HEADER_FIELD_LIMIT", 16380))
+
+
+def _v148_raise_header_limit():
+    """Sobe limit_request_field_size na config do gunicorn que está importando o nó (--preload:
+    os workers nascem depois e herdam). Devolve o limite anterior, ou None fora do gunicorn."""
+    try:
+        f = sys._getframe()
+    except Exception:
+        return None
+    seen = set()
+    while f is not None:
+        cfg = getattr(f.f_locals.get("self"), "cfg", None)
+        if cfg is not None and id(cfg) not in seen and callable(getattr(cfg, "set", None)):
+            seen.add(id(cfg))
+            try:
+                cur = int(getattr(cfg, "limit_request_field_size"))
+            except Exception:
+                cur = None
+            if cur is not None:
+                if 0 < cur < _V148_HDR_LIMIT:
+                    try:
+                        cfg.set("limit_request_field_size", _V148_HDR_LIMIT)
+                        log.info(f"🧱 gunicorn: limite por cabeçalho {cur} → {_V148_HDR_LIMIT} bytes (o pagamento "
+                                 "x402 v2 leva as extensions do 402 de volta no PAYMENT-SIGNATURE)")
+                    except Exception as e:
+                        log.warning(f"gunicorn: limite de cabeçalho não mudou ({e})")
+                return cur
+        f = f.f_back
+    return None
+
+
+_V148_HDR_PREV = _v148_raise_header_limit()
+_V148_SNAPSHOT_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V148_SNAPSHOT_PREV()
+    try:
+        pm = dict(snap.get("plans_machine") or {})
+        pm["siwx_header"] = dict(_V148_STATS, budget=_V148_SIWX_BUDGET)
+        pm["gunicorn_header_limit"] = {"before": _V148_HDR_PREV, "now": _V148_HDR_LIMIT if _V148_HDR_PREV else None}
+        snap["plans_machine"] = pm
+    except Exception as e:
+        log.debug(f"snapshot 148: {e}")
+    return snap
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -57238,4 +57363,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.147.0-PLANS — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.148.0-FITS — fim do arquivo (se esta linha faltar, a copia foi cortada)
