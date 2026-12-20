@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.145.0-SENTINEL.
+Current release: 48.147.0-PLANS.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -2535,6 +2535,9 @@ class Market:
                      {"x-cg-demo-api-key": COINGECKO_KEY}),
                     ("https://pro-api.coingecko.com",
                      {"x-cg-pro-api-key": COINGECKO_KEY})]
+                _skip_pro = globals().get("_v146_cg_pro_skip")
+                if _skip_pro and _skip_pro():
+                    attempts = attempts[:1]
             errors, failure_kinds = [], []
             for root, auth in attempts:
                 try:
@@ -2545,7 +2548,9 @@ class Market:
                         timeout=15, headers={**common, **auth})
                     if not r.ok:
                         errors.append(f"{root} HTTP {r.status_code}")
-                        failure_kinds.append(f"http:{int(r.status_code)}")
+                        _plan = globals().get("_v146_cg_plan_kind")
+                        failure_kinds.append((_plan(root, r.status_code) if _plan else None)
+                                             or f"http:{int(r.status_code)}")
                         continue
                     try:
                         payload = r.json()
@@ -2566,10 +2571,11 @@ class Market:
                                       socket.timeout, TimeoutError, ConnectionError, OSError)
                     failure_kinds.append("network" if isinstance(e, network_errors) else "exception")
             if errors:
-                _transitorio = bool(failure_kinds) and all(
+                _reais = [k for k in failure_kinds if not k.startswith("plan:")]
+                _transitorio = bool(_reais) and all(
                     k == "network" or (k.startswith("http:") and k[5:].isdigit()
                                        and int(k[5:]) in (408, 425, 429, 500, 502, 503, 504))
-                    for k in failure_kinds)
+                    for k in _reais)
                 if not _transitorio or _v4126_quiet_ok("top_coins:cg", 300):
                     (log.info if _transitorio else log.warning)(
                         f"top_coins indisponível na CoinGecko ({'; '.join(errors)[:240]}) — a "
@@ -10949,7 +10955,9 @@ def paid_endpoint(path):
             api_key = (request.headers.get("X-API-Key")
                        or request.headers.get("X-Credit-Token")
                        or request.args.get("api_key", "")).strip()
-            if api_key and path not in CREDIT_PLANS:
+            if not api_key and path not in CREDIT_PLANS and request.headers.get("SIGN-IN-WITH-X"):
+                api_key = _v147_siwx_key(path) or ""
+            if api_key and path not in CREDIT_PLANS and request.method != "HEAD":
                 cost = get_dynamic_price(path)
                 used = LEDGER.api_key_use(api_key, cost)
                 if used is not None:
@@ -11086,6 +11094,8 @@ def paid_endpoint(path):
                    or request.headers.get("X-Payment")
                    or request.headers.get("PAYMENT-SIGNATURE")
                    or request.headers.get("Payment-Signature"))
+            if request.method == "HEAD" and (sig or auth.startswith("Payment ")):
+                return _v146_head_paid(path)
 
             _mpp_info = None
             _auth_pay = auth[8:].strip() if auth.startswith("Payment ") else ""
@@ -11144,7 +11154,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_paused_gate.get("retry_after_seconds", 3600))
                     return _r
 
-            if path == "/pyth-price" and sig and sig != "mpp-tempo":
+            if path == "/pyth-price" and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _price_gate = _v4103_pyth_price_preflight()
                 if _price_gate is not None:
                     _body, _code = _price_gate
@@ -11153,7 +11163,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path == "/analise" and sig and sig != "mpp-tempo":
+            if path == "/analise" and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _analysis_gate = _v4107_analysis_preflight()
                 if _analysis_gate is not None:
                     _body, _code = _analysis_gate
@@ -11162,7 +11172,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path == "/deep-think" and sig and sig != "mpp-tempo":
+            if path == "/deep-think" and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _deep_gate = _v4109_deep_think_preflight()
                 if _deep_gate is not None:
                     _body, _code = _deep_gate
@@ -11171,7 +11181,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path in _V4124_TOPLIST_GATED and sig and sig != "mpp-tempo":
+            if path in _V4124_TOPLIST_GATED and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _alpha_gate = _v4124_toplist_preflight(path)
                 if _alpha_gate is not None:
                     _body, _code = _alpha_gate
@@ -11180,7 +11190,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path == "/holder-concentration" and sig and sig != "mpp-tempo":
+            if path == "/holder-concentration" and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _holder_gate = _v4108_holder_preflight()
                 if _holder_gate is not None:
                     _body, _code = _holder_gate
@@ -11189,7 +11199,7 @@ def paid_endpoint(path):
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
                     return _r
 
-            if path in ("/geo-alpha", "/sentiment-consensus") and sig and sig != "mpp-tempo":
+            if path in ("/geo-alpha", "/sentiment-consensus") and sig and sig != "mpp-tempo" and _v146_pregate_ok():
                 _src_gate = _v4121_source_preflight(path)
                 if _src_gate is not None:
                     _body, _code = _src_gate
@@ -11419,7 +11429,10 @@ def paid_endpoint(path):
                         resp.headers["X-Savings-Tip"] = (
                             f"plan={_tip['plan']};price_usdc={_tip['plan_price_usdc']};"
                             f"would_have_saved_usdc={_tip['would_have_saved_usdc']};"
-                            f"buy={_tip['buy']}")
+                            f"buy={_tip['buy']}"
+                            + (f";credit_back_usdc={_tip['credit_back_now_usdc']};"
+                               f"credit_back_plan={_tip.get('credit_back_plan')}"
+                               if _tip.get("credit_back_now_usdc") else ""))
                         _b = resp.get_json(silent=True)
                         if isinstance(_b, dict):
                             _b["savings_tip"] = _tip
@@ -12784,11 +12797,16 @@ def _credits_purchase_handler(endpoint: str):
         ttl = plan["ttl_days"] * 86400
         created, is_new = LEDGER.api_key_create_idempotent(
             key, payer, plan["plan"], plan["balance_usd"], ttl, tx_sig)
+        _cb = None
         if is_new:
             _tg_sale(payer, f"💳 Novo plano {plan['plan']} vendido ({plan['bonus']}) — ${paid_amount:.6f}\nTX: {tx_sig}")
-        return _credits_payload(endpoint, plan, created["key"],
-                                created["balance_usd"], created["expires"],
-                                idempotent=not is_new)
+            _cb = _v147_credit_back(payer, endpoint, plan, created["key"])
+        _bal = created["balance_usd"]
+        if _cb and _bal is not None and float(_bal) >= 0:
+            _bal = round(float(_bal) + float(_cb.get("credited_usd") or 0), 6)
+        return _v147_with_credit_back(_credits_payload(endpoint, plan, created["key"],
+                                                       _bal, created["expires"],
+                                                       idempotent=not is_new), _cb)
     return _h
 
 def _credits_payload(endpoint, plan, key, balance_usd, expires, idempotent=False):
@@ -41608,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.145.0-SENTINEL"
+VERSION = "48.147.0-PLANS"
 
 
 import ipaddress as _ipaddr_w
@@ -45803,9 +45821,9 @@ def _v4115_top_failure_store(n, kinds):
     try:
         n = int(n)
         normalized = [str(k)[:24] for k in (kinds or [])][:8]
-        transient = bool(normalized)
+        transient = any(not k.startswith("plan:") for k in normalized)
         for kind in normalized:
-            if kind == "network":
+            if kind == "network" or kind.startswith("plan:"):
                 continue
             if kind.startswith("http:"):
                 try:
@@ -56077,6 +56095,1124 @@ for _v145_rule, _v145_name, _v145_view, _v145_methods in (
         app.add_url_rule(_v145_rule, _v145_name, _v145_view, methods=_v145_methods)
 
 
+# ─── HEAD com cabeçalho de pagamento: só o desafio, nenhum pagamento processado ───────────────
+def _v146_head_paid(path):
+    """HEAD não tem corpo: um pagamento liquidado ali seria cobrado sem entrega. Responde o 402."""
+    try:
+        r = _build_402(path)
+    except Exception as e:
+        log.debug(f"HEAD pago {path}: {e}")
+        r = jsonify({"error": "payment_required",
+                     "note": "HEAD never processes a payment; send GET or POST with the payment header"})
+        r.status_code = 402
+    try:
+        r.headers["X-Payment-Note"] = "HEAD never processes a payment; send GET or POST with the payment header"
+    except Exception:
+        pass
+    return r
+
+
+def _v146_pregate_ok() -> bool:
+    """A conferência da fonte no pré-gate só roda para pagamento que decodifica como x402:
+    cabeçalho lixo recebe o 402 do verificador, sem gastar cota da fonte e sem contar como falha."""
+    try:
+        return request.method != "HEAD" and not _v4132_pay_header_garbage()
+    except Exception:
+        return True
+
+
+# ─── CoinGecko: chave Demo recusada no pro-api não bloqueia a lista alternativa ──────────────
+_V146_CG_PRO_SKIP_S = max(600, _v4133_env_int("COINGECKO_PRO_SKIP_S", 6 * 3600))
+_V146_CG_STATS = {"plan_mismatch": 0, "pro_skipped": 0}
+
+
+def _v146_cg_plan_kind(root, status):
+    """pro-api.coingecko.com recusando a chave (400/401/403) diz que a chave é de outro plano, não que
+    o dado falhou: vira 'plan:<código>', neutro na classificação, e o pro-api sai das tentativas."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return None
+    if "pro-api.coingecko.com" not in str(root) or code not in (400, 401, 403):
+        return None
+    _V146_CG_STATS["plan_mismatch"] += 1
+    try:
+        LEDGER.cache_set("cg:pro:plan", {"ts": time.time(), "status": code})
+        if LEDGER.cache_claim("cg:pro:plan:log", _V146_CG_PRO_SKIP_S):
+            log.info(f"🔑 pro-api.coingecko.com recusou a COINGECKO_API_KEY (HTTP {code}): a chave é do "
+                     f"plano Demo e segue em api.coingecko.com; o pro-api fica fora das tentativas por "
+                     f"{_V146_CG_PRO_SKIP_S // 3600} h e a lista alternativa (CoinLore) cobre os 429")
+    except Exception:
+        pass
+    return f"plan:{code}"
+
+
+def _v146_cg_pro_skip() -> bool:
+    try:
+        rec = LEDGER.cache_get("cg:pro:plan", _V146_CG_PRO_SKIP_S)
+    except Exception:
+        return False
+    if isinstance(rec, dict):
+        _V146_CG_STATS["pro_skipped"] += 1
+        return True
+    return False
+
+
+# ─── /sentiment: a lista de mercado é conferida no pré-gate, sem settlement se faltar ───────
+def _v146_sentiment_preflight():
+    """A lista de mercado do score é validada e congelada neste pedido no pré-gate (verify e
+    settlement só vêm depois); sem ela o pedido sai 503 sem cobrança."""
+    path = "/sentiment"
+    seen = _v4124_payment_seen(path)
+    if seen is None:
+        return ({"status": "unavailable", "error": "payment_state_unavailable",
+                 "new_payment_required": False, "retry_after_seconds": 30,
+                 "note": ("The local payment state could not be checked safely. Retry "
+                          "this same request and payment payload; do not create a new payment."),
+                 "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+    if seen:
+        return None
+    top = Market.top_coins(50)
+    if isinstance(top, list) and top:
+        from flask import g as _g
+        _g.losbeto_sentiment_top = [dict(c) for c in top[:50]]
+        return None
+    log.info("pré-gate /sentiment: dataset indisponível (top_50_valid_coins); settlement não tentado")
+    return ({"status": "upstream_unavailable", "error": "required_market_data_unavailable",
+             "charged": False, "settlement_attempted": False, "missing": ["top_50_valid_coins"],
+             "note": ("No settlement was attempted; the attached payment was not verified or "
+                      "captured. Retry with the same payment after the upstream recovers."),
+             "retry_after_seconds": 60, "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+
+
+_v146_sentiment_preflight = _v4111_watch_pregate("/sentiment", _v146_sentiment_preflight)
+_V146_TOPLIST_PF_PREV = _v4124_toplist_preflight
+_V4124_TOPLIST_GATED = frozenset(set(_V4124_TOPLIST_GATED) | {"/sentiment"})
+
+
+def _v4124_toplist_preflight(path):  # noqa: F811
+    if path == "/sentiment":
+        return _v146_sentiment_preflight()
+    return _V146_TOPLIST_PF_PREV(path)
+
+
+def _v146_sentiment():
+    """O score usa a mesma lista validada no pré-gate deste pedido."""
+    from flask import g as _g, has_request_context as _hrc
+    pre = _g.get("losbeto_sentiment_top") if _hrc() else None
+    if not pre:
+        return _v4112_sentiment()
+    _V4124_TOP_PIN.coins = [dict(c) for c in pre]
+    try:
+        return _v4112_sentiment()
+    finally:
+        _V4124_TOP_PIN.coins = None
+
+
+_v4104_rebind("/sentiment", _v146_sentiment)
+
+
+# ─── /bazaar.json: montado no máximo uma vez por minuto em cada worker ──────────────────────
+_V146_BAZAAR_TTL_S = max(0, _v4133_env_int("BAZAAR_JSON_TTL_S", 60))
+_V146_BAZAAR = {}
+_V146_BAZAAR_PREV = app.view_functions.get("bazaar_manifest")
+_V146_BAZAAR_SKIP_HDR = {"content-length", "date", "set-cookie"}
+
+
+def _v146_bazaar_view():
+    """Crawler não espera a montagem dos ~100 recursos a cada visita: a cópia vale 60 s."""
+    key = (_public_base(), bytes(request.query_string or b""))
+    now = time.time()
+    hit = _V146_BAZAAR.get(key)
+    if hit and now - hit[0] < _V146_BAZAAR_TTL_S:
+        r = app.response_class(hit[1], status=hit[2], headers=list(hit[3]))
+        r.headers["X-Cache"] = "hit"
+        return r
+    resp = app.make_response(_V146_BAZAAR_PREV())
+    try:
+        if resp.status_code == 200 and _V146_BAZAAR_TTL_S > 0:
+            hdrs = [(k, v) for k, v in resp.headers.items() if k.lower() not in _V146_BAZAAR_SKIP_HDR]
+            _V146_BAZAAR[key] = (now, resp.get_data(), resp.status_code, hdrs)
+    except Exception as e:
+        log.debug(f"bazaar.json cache: {e}")
+    return resp
+
+
+if _V146_BAZAAR_PREV is not None:
+    app.view_functions["bazaar_manifest"] = _v146_bazaar_view
+
+
+# ─── Telegram compartilhado: o agente local (Sentinela) conversa pelo MESMO bot do nó ────────
+# O nó segue como o único leitor do bot (getUpdates). Texto livre, comando que o nó não conhece,
+# resposta a uma mensagem do agente e botão "sn:" vão para a caixa do agente; o agente responde
+# pelo relay (sendMessage com o token do nó, só para o chat do operador).
+import fcntl as _v146_fcntl
+
+_V146_RELAY_ON = os.environ.get("AGENT_TG_RELAY", "1").strip() != "0"
+_V146_AGENT_ONLINE_S = max(20, _v4133_env_int("AGENT_ONLINE_S", 90))
+_V146_AGENT_KNOWN_S = max(3600, _v4133_env_int("AGENT_KNOWN_S", 30 * 86400))
+_V146_INBOX_FILE = HOME_DIR / "agent_inbox.json"
+_V146_MSGS_FILE = HOME_DIR / "agent_tg_msgs.json"
+_V146_LOCK_FILE = HOME_DIR / "agent_tg.lock"
+_V146_INBOX_MAX = 300
+_V146_INBOX_KEEP_S = 7 * 86400
+_V146_SEND_MAX_MIN = max(5, _v4133_env_int("AGENT_TG_MAX_MIN", 25))
+_V146_NODE_CMDS = frozenset({"/start", "/menu", "/help", "/saude", "/hoje", "/demanda", "/links",
+                             "/alertas", "/chats", "/precos", "/sinais", "/sentiment", "/whale", "/pump",
+                             "/status", "/wallet", "/referral", "/r", "/casa"})
+_V146_SEEN = {"wrote": 0.0}
+_V146_SENDS = []
+_V146_TG_STATS = {"relayed": 0, "sent": 0, "edited": 0, "failed": 0, "offline_notices": 0}
+_V146_TG_ME = {"ts": 0.0, "username": None}
+
+
+class _V146Flock:
+    """Trava entre workers para ler-alterar-gravar os arquivos do relay."""
+
+    def __enter__(self):
+        self.fh = open(_V146_LOCK_FILE, "a+")
+        _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+        return False
+
+
+def _v146_agent_seen_ts() -> float:
+    try:
+        rec = LEDGER.cache_get("agent:seen", _V146_AGENT_KNOWN_S)
+        return float(rec.get("ts") or 0) if isinstance(rec, dict) else 0.0
+    except Exception:
+        return 0.0
+
+
+def _v146_agent_online() -> bool:
+    ts = _v146_agent_seen_ts()
+    return bool(ts) and time.time() - ts <= _V146_AGENT_ONLINE_S
+
+
+def _v146_agent_mark(ver=""):
+    now = time.time()
+    if now - _V146_SEEN["wrote"] < 10:
+        return
+    _V146_SEEN["wrote"] = now
+    try:
+        LEDGER.cache_set("agent:seen", {"ts": now, "ver": str(ver or "")[:40]})
+    except Exception as e:
+        log.debug(f"agente: presença {e}")
+
+
+def _v146_inbox_read():
+    d = _ops_read_json(_V146_INBOX_FILE, {})
+    if not d.get("epoch") or not isinstance(d.get("items"), list):
+        return None
+    return d
+
+
+def _v146_inbox_load():
+    d = _v146_inbox_read()
+    if d is not None:
+        return d
+    with _V146Flock():
+        d = _v146_inbox_read()
+        if d is None:
+            d = {"epoch": os.urandom(6).hex(), "last_id": 0, "items": []}
+            _ops_write_json(_V146_INBOX_FILE, d)
+    return d
+
+
+def _v146_inbox_add(item) -> int:
+    now = int(time.time())
+    with _V146Flock():
+        d = _v146_inbox_read() or {"epoch": os.urandom(6).hex(), "last_id": 0, "items": []}
+        nid = int(d.get("last_id") or 0) + 1
+        keep = [x for x in d["items"] if now - int(x.get("ts") or 0) <= _V146_INBOX_KEEP_S]
+        keep = keep[-(_V146_INBOX_MAX - 1):]
+        keep.append(dict(item, id=nid, ts=now))
+        d.update(last_id=nid, items=keep)
+        _ops_write_json(_V146_INBOX_FILE, d)
+    return nid
+
+
+def _v146_msgs_add(mid):
+    try:
+        with _V146Flock():
+            ids = _ops_read_json(_V146_MSGS_FILE, [])
+            ids.append(int(mid))
+            _ops_write_json(_V146_MSGS_FILE, ids[-400:])
+    except Exception as e:
+        log.debug(f"agente: ids de mensagem {e}")
+
+
+def _v146_is_agent_msg(mid) -> bool:
+    try:
+        return int(mid) in set(int(x) for x in _ops_read_json(_V146_MSGS_FILE, []))
+    except Exception:
+        return False
+
+
+def _v146_route(msg):
+    """'texto' | 'comando' | 'resposta' | None. None: a cadeia de sempre do nó trata a mensagem."""
+    text = str(msg.get("text") or "").strip()
+    if not text:
+        return None
+    rt = msg.get("reply_to_message")
+    if isinstance(rt, dict) and rt.get("message_id") is not None:
+        return "resposta" if _v146_is_agent_msg(rt.get("message_id")) else None
+    if text.startswith("/"):
+        cmd = text.split()[0].split("@")[0].lower()
+        if cmd in _V146_NODE_CMDS or cmd.startswith("/ops"):
+            return None
+        return "comando"
+    if _TG_YESNUM_RE.match(text) or _TG_NONUM_RE.match(text):
+        return None
+    if _ops_pending():
+        t = text.lower()
+        if len(t.split()) <= 12:
+            toks = set(re.findall(r"[a-zà-ÿ]+", t))
+            if toks & (set(_OPS_NO_WORDS) | set(_OPS_YES_WORDS)):
+                return None
+    return "texto"
+
+
+def _v146_relay(bot, msg, kind, data=None, msg_id=None) -> bool:
+    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+    text = str(msg.get("text") or "").strip()
+    rt = msg.get("reply_to_message")
+    item = {"kind": kind, "text": text[:4000],
+            "message_id": msg_id if msg_id is not None else msg.get("message_id"),
+            "reply_to": rt.get("message_id") if isinstance(rt, dict) else None}
+    if data is not None:
+        item["data"] = str(data)[:64]
+    fr = msg.get("from") if isinstance(msg.get("from"), dict) else {}
+    if fr.get("first_name"):
+        item["from"] = str(fr.get("first_name"))[:40]
+    iid = _v146_inbox_add(item)
+    online = _v146_agent_online()
+    _V146_TG_STATS["relayed"] += 1
+    log.info(f"🛰 TG → agente: {kind} #{iid} ({'online' if online else 'offline'})")
+    _tg_inbox_record({"ts": int(time.time()), "chat": str(chat.get("id")), "text": text[:80],
+                      "reply_to": item.get("reply_to"), "via": f"agent:{kind}"})
+    if not online and kind != "botao":
+        try:
+            if LEDGER.cache_claim("agent:offline:notice", 600):
+                _V146_TG_STATS["offline_notices"] += 1
+                ago = max(1, int((time.time() - _v146_agent_seen_ts()) // 60))
+                bot.send(chat.get("id"),
+                         f"🛰 O Sentinela (IA local) está offline — último contato há {ago} min. Sua "
+                         "mensagem ficou guardada e ele responde quando voltar. Os comandos do próprio "
+                         "nó seguem valendo: /menu", parse_mode=None)
+        except Exception as e:
+            log.debug(f"aviso agente offline: {e}")
+    return True
+
+
+_V146_TG_HANDLE_PREV = TelegramBot._handle
+
+
+def _v146_tg_handle(self, msg):
+    try:
+        if (_V146_RELAY_ON and isinstance(msg, dict) and _v4126_tg_owner(msg.get("chat"))
+                and _v146_agent_seen_ts()):
+            kind = _v146_route(msg)
+            if kind and _v146_relay(self, msg, kind):
+                return None
+    except Exception as e:
+        log.warning(f"tg → agente: {e}")
+    return _V146_TG_HANDLE_PREV(self, msg)
+
+
+TelegramBot._handle = _v146_tg_handle
+_V146_TG_BUTTON_PREV = TelegramBot._handle_button
+
+
+def _v146_tg_handle_button(self, cq):
+    try:
+        cq_ = cq if isinstance(cq, dict) else {}
+        data = str(cq_.get("data") or "")
+        m_ = cq_.get("message") if isinstance(cq_.get("message"), dict) else {}
+        if _V146_RELAY_ON and data.startswith("sn:") and _v4126_tg_owner(m_.get("chat")):
+            online = _v146_agent_online()
+            try:
+                requests.post(f"https://api.telegram.org/bot{self.token}/answerCallbackQuery",
+                              json={"callback_query_id": cq_.get("id"),
+                                    "text": ("🛰 enviado ao Sentinela" if online else
+                                             "🛰 Sentinela offline: fica guardado até ele voltar")},
+                              timeout=8)
+            except Exception:
+                pass
+            _v146_relay(self, {"chat": m_.get("chat"), "from": cq_.get("from"), "text": data},
+                        "botao", data=data[3:], msg_id=m_.get("message_id"))
+            return None
+    except Exception as e:
+        log.warning(f"tg botão → agente: {e}")
+    return _V146_TG_BUTTON_PREV(self, cq)
+
+
+TelegramBot._handle_button = _v146_tg_handle_button
+
+
+def _v146_tg_api(method, payload, timeout=15):
+    """(resultado, erro). O erro nunca carrega a URL (ela contém o token do bot)."""
+    if not TG_TOKEN:
+        return None, "telegram_not_configured"
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=payload, timeout=timeout)
+        js = r.json() if r.content else {}
+    except Exception as e:
+        return None, type(e).__name__
+    if isinstance(js, dict) and js.get("ok"):
+        return js.get("result"), ""
+    desc = str((js.get("description") if isinstance(js, dict) else "") or f"HTTP {r.status_code}")
+    return None, desc.replace(TG_TOKEN, "***")[:160]
+
+
+def _v146_bot_username():
+    now = time.time()
+    if _V146_TG_ME["username"] and now - _V146_TG_ME["ts"] < 6 * 3600:
+        return _V146_TG_ME["username"]
+    if now - _V146_TG_ME["ts"] < 300:
+        return _V146_TG_ME["username"]
+    _V146_TG_ME["ts"] = now
+    res, _err = _v146_tg_api("getMe", {}, 8)
+    if isinstance(res, dict) and res.get("username"):
+        _V146_TG_ME["username"] = str(res["username"])
+    return _V146_TG_ME["username"]
+
+
+def _v146_keyboard(buttons):
+    rows = []
+    for row in (buttons or [])[:8]:
+        out = []
+        for b in (row or [])[:4]:
+            if isinstance(b, dict):
+                label, data, url = b.get("text"), b.get("data"), b.get("url")
+            elif isinstance(b, (list, tuple)) and len(b) >= 2:
+                label, data, url = b[0], b[1], None
+            else:
+                continue
+            label = str(label or "")[:60]
+            if not label:
+                continue
+            if url and str(url).startswith("https://"):
+                out.append({"text": label, "url": str(url)[:300]})
+                continue
+            d = str(data or "")
+            d = d if d.startswith("sn:") else "sn:" + d
+            out.append({"text": label, "callback_data": d.encode("utf-8")[:64].decode("utf-8", "ignore")})
+        if out:
+            rows.append(out)
+    return {"inline_keyboard": rows}
+
+
+def _v146_chunks(text, limit=4000):
+    text = str(text)
+    out = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        cut = cut if cut > limit // 4 else limit
+        out.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    out.append(text)
+    return [p for p in out if p.strip()] or [text[:limit]]
+
+
+def _v146_send_budget() -> bool:
+    now = time.time()
+    while _V146_SENDS and now - _V146_SENDS[0] > 60:
+        _V146_SENDS.pop(0)
+    if len(_V146_SENDS) >= _V146_SEND_MAX_MIN:
+        return False
+    _V146_SENDS.append(now)
+    return True
+
+
+def _v146_relay_gate():
+    if not (_V145_AGENT_ON and _V146_RELAY_ON):
+        r = jsonify({"error": "agent_relay_disabled"})
+        r.status_code = 404
+        return r
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    _v146_agent_mark(request.headers.get("X-Agent-Version"))
+    return None
+
+
+def _v146_inbox_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    try:
+        after = int(request.args.get("after") or 0)
+    except ValueError:
+        after = 0
+    try:
+        limit = max(1, min(100, int(request.args.get("limit") or 50)))
+    except ValueError:
+        limit = 50
+    d = _v146_inbox_load()
+    epoch = str(request.args.get("epoch") or "")
+    if epoch and epoch != d["epoch"]:
+        after = 0          # caixa recriada (volume novo): o cursor antigo do agente não vale
+    items = [x for x in d["items"] if int(x.get("id") or 0) > after][:limit]
+    r = jsonify({"epoch": d["epoch"], "last_id": int(d.get("last_id") or 0), "items": items,
+                 "telegram": bool(TG_TOKEN and TG_CHAT), "ts": int(time.time())})
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _v146_tg_send_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    if not (TG_TOKEN and TG_CHAT):
+        return jsonify({"ok": False, "error": "telegram_not_configured"}), 503
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    action = str(body.get("action") or "").strip().lower()
+    if action == "typing":
+        _res, err = _v146_tg_api("sendChatAction", {"chat_id": TG_CHAT, "action": "typing"}, 8)
+        return jsonify({"ok": not err, "error": err or None})
+    if action == "remove_buttons":
+        try:
+            mid = int(body.get("message_id"))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "message_id_required"}), 400
+        _res, err = _v146_tg_api("editMessageReplyMarkup", {"chat_id": TG_CHAT, "message_id": mid,
+                                                            "reply_markup": {"inline_keyboard": []}})
+        if err and "not modified" in err.lower():
+            err = ""
+        return jsonify({"ok": not err, "message_id": mid, "error": err or None})
+    text = str(body.get("text") or "")
+    if not text.strip():
+        return jsonify({"ok": False, "error": "empty_text"}), 400
+    pm = body.get("parse_mode", "HTML")
+    pm = pm if pm in ("HTML", "Markdown", "MarkdownV2") else None
+    kb = _v146_keyboard(body.get("buttons")) if body.get("buttons") else None
+    edit = body.get("edit_message_id")
+    if edit:
+        try:
+            edit = int(edit)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "edit_message_id_invalid"}), 400
+        payload = {"chat_id": TG_CHAT, "message_id": edit, "text": text[:4096],
+                   "disable_web_page_preview": True}
+        if pm:
+            payload["parse_mode"] = pm
+        if kb is not None:
+            payload["reply_markup"] = kb
+        _res, err = _v146_tg_api("editMessageText", payload)
+        if err and pm and "parse" in err.lower():
+            payload.pop("parse_mode", None)
+            _res, err = _v146_tg_api("editMessageText", payload)
+        if err and "not modified" in err.lower():
+            err = ""
+        _V146_TG_STATS["failed" if err else "edited"] += 1
+        return jsonify({"ok": not err, "message_id": edit, "error": err or None}), (502 if err else 200)
+    if not _v146_send_budget():
+        return jsonify({"ok": False, "error": "rate_limited", "retry_after_seconds": 20}), 429
+    chunks = _v146_chunks(text)
+    mid, ids, err = None, [], ""
+    for i, part in enumerate(chunks):
+        payload = {"chat_id": TG_CHAT, "text": part, "disable_web_page_preview": True,
+                   "disable_notification": bool(body.get("silent"))}
+        if pm:
+            payload["parse_mode"] = pm
+        if kb is not None and i == len(chunks) - 1:
+            payload["reply_markup"] = kb
+        if i == 0 and body.get("reply_to"):
+            try:
+                payload["reply_parameters"] = {"message_id": int(body.get("reply_to")),
+                                               "allow_sending_without_reply": True}
+            except (TypeError, ValueError):
+                pass
+        res, err = _v146_tg_api("sendMessage", payload)
+        if err and pm and "parse" in err.lower():
+            payload.pop("parse_mode", None)
+            res, err = _v146_tg_api("sendMessage", payload)
+        if err:
+            break
+        mid = res.get("message_id") if isinstance(res, dict) else None
+        if mid:
+            ids.append(int(mid))
+            _v146_msgs_add(mid)
+    _V146_TG_STATS["failed" if err else "sent"] += 1
+    if err and not ids:
+        return jsonify({"ok": False, "error": err}), 502
+    return jsonify({"ok": not err, "message_id": mid, "message_ids": ids, "error": err or None})
+
+
+def _v146_tg_info_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    d = _v146_inbox_read() or {}
+    return jsonify({"relay": True, "telegram": bool(TG_TOKEN and TG_CHAT), "chat_id": TG_CHAT or None,
+                    "bot_username": _v146_bot_username() if TG_TOKEN else None,
+                    "agent_online_s": _V146_AGENT_ONLINE_S,
+                    "node_commands": sorted(_V146_NODE_CMDS | {"/ops"}),
+                    "relayed_to_agent": ["free text", "commands the node does not know",
+                                         "replies to agent messages", "buttons with sn: data"],
+                    "inbox_epoch": d.get("epoch"), "inbox_last_id": int(d.get("last_id") or 0),
+                    "stats": dict(_V146_TG_STATS), "ts": int(time.time())})
+
+
+_V146_SNAPSHOT_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V146_SNAPSHOT_PREV()
+    try:
+        d = _v146_inbox_read() or {}
+        seen = _v146_agent_seen_ts()
+        snap["telegram"] = {"relay": _V146_RELAY_ON, "configured": bool(TG_TOKEN and TG_CHAT),
+                            "agent_online": _v146_agent_online(),
+                            "agent_seen_s_ago": int(time.time() - seen) if seen else None,
+                            "inbox_last_id": int(d.get("last_id") or 0), "stats": dict(_V146_TG_STATS)}
+        snap["coingecko"] = dict(_V146_CG_STATS, pro_api_skipped_now=bool(
+            LEDGER.cache_get("cg:pro:plan", _V146_CG_PRO_SKIP_S)))
+    except Exception as e:
+        snap["telegram"] = {"error": str(e)[:80]}
+    return snap
+
+
+for _v146_rule, _v146_name, _v146_view, _v146_methods in (
+        ("/ops/agent/inbox", "v146_agent_inbox", _v146_inbox_view, ["GET"]),
+        ("/ops/agent/tg/send", "v146_agent_tg_send", _v146_tg_send_view, ["POST"]),
+        ("/ops/agent/tg/info", "v146_agent_tg_info", _v146_tg_info_view, ["GET"])):
+    if _v146_name not in app.view_functions:
+        app.add_url_rule(_v146_rule, _v146_name, _v146_view, methods=_v146_methods)
+
+
+# ─── Planos que a máquina usa sem chave: Sign-In-With-X (extensão oficial do x402) ──────────
+# A carteira que tem plano (ou crédito de estorno) assina uma mensagem CAIP-122 no lugar de um
+# pagamento; o nó confere a assinatura e debita o plano dessa carteira. O 402 anuncia a extensão
+# "sign-in-with-x" no formato do SDK oficial (@x402/extensions): o cliente faz tudo sozinho e a
+# chamada coberta pelo plano não conta como pagamento no orçamento do agente.
+from flask import has_request_context as _v147_hrc
+
+_V147_SIWX_ON = os.environ.get("SIWX_PLANS", "1").strip() != "0"
+_V147_SIWX_MAX_AGE_S = max(60, _v4133_env_int("SIWX_MAX_AGE_S", 300))
+_V147_SIWX_SKEW_S = 60
+_V147_SIWX_SOL = os.environ.get("SIWX_SOLANA_CHAIN", "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp").strip()
+_V147_SIWX_STATEMENT = ("Sign in with the wallet that holds your Losbeto plan or credit to use it for "
+                        "this call - no new payment.")
+_V147_SIWX_STATS = Counter()
+_V147_SIWX_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+    "properties": {"domain": {"type": "string"}, "address": {"type": "string"},
+                   "statement": {"type": "string"}, "uri": {"type": "string", "format": "uri"},
+                   "version": {"type": "string"}, "chainId": {"type": "string"}, "type": {"type": "string"},
+                   "nonce": {"type": "string"}, "issuedAt": {"type": "string", "format": "date-time"},
+                   "expirationTime": {"type": "string", "format": "date-time"},
+                   "notBefore": {"type": "string", "format": "date-time"}, "requestId": {"type": "string"},
+                   "resources": {"type": "array", "items": {"type": "string", "format": "uri"}},
+                   "signature": {"type": "string"}},
+    "required": ["domain", "address", "uri", "version", "chainId", "type", "nonce", "issuedAt", "signature"]}
+_V147_SIWX_FIELDS = ("domain", "address", "uri", "version", "chainId", "type", "nonce", "issuedAt", "signature")
+
+
+def _v147_secret() -> bytes:
+    """Segredo dos nonces, comum aos workers (arquivo em /data criado uma única vez)."""
+    p = HOME_DIR / "siwx.secret"
+    try:
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(os.urandom(32))
+    except FileExistsError:
+        pass
+    except Exception as e:
+        log.debug(f"siwx secret: {e}")
+    try:
+        b = open(p, "rb").read()
+        if len(b) >= 32:
+            return b[:32]
+    except Exception:
+        pass
+    return hashlib.sha256((str(globals().get("DASH_TOKEN") or "") + "|siwx|" + str(HOME_DIR)).encode()).digest()
+
+
+_V147_SIWX_SECRET = _v147_secret()
+
+
+def _v147_iso(ts: float) -> str:
+    d = datetime.fromtimestamp(ts, timezone.utc)
+    return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(d.microsecond / 1000):03d}Z"
+
+
+def _v147_parse_iso(s):
+    try:
+        d = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.timestamp()
+    except Exception:
+        return None
+
+
+def _v147_origin():
+    host = str(request.host or "").strip()
+    proto = str(request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip().lower()
+    return (proto if proto in ("http", "https") else "https"), host
+
+
+def _v147_nonce() -> str:
+    ts = int(time.time())
+    head = f"{ts:08x}{os.urandom(6).hex()}"
+    return head + hmac.new(_V147_SIWX_SECRET, head.encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def _v147_nonce_ok(nonce) -> bool:
+    n = str(nonce or "")
+    if not re.fullmatch(r"[0-9a-f]{32}", n):
+        return False
+    good = hmac.new(_V147_SIWX_SECRET, n[:20].encode(), hashlib.sha256).hexdigest()[:12]
+    if not hmac.compare_digest(good, n[20:]):
+        return False
+    age = time.time() - int(n[:8], 16)
+    return -_V147_SIWX_SKEW_S <= age <= _V147_SIWX_MAX_AGE_S + _V147_SIWX_SKEW_S
+
+
+def _v147_siwx_ext() -> dict:
+    proto, host = _v147_origin()
+    qs = request.query_string.decode("utf-8", "replace") if request.query_string else ""
+    uri = f"{proto}://{host}{request.path}" + (f"?{qs}" if qs else "")
+    if len(uri) > 512:
+        uri = f"{proto}://{host}{request.path}"
+    now = time.time()
+    info = {"domain": host, "uri": uri, "version": "1", "nonce": _v147_nonce(), "issuedAt": _v147_iso(now),
+            "expirationTime": _v147_iso(now + _V147_SIWX_MAX_AGE_S), "resources": [uri],
+            "statement": _V147_SIWX_STATEMENT}
+    chains = [{"chainId": BASE_CAIP2 or "eip155:8453", "type": "eip191"}]
+    if _V147_SIWX_SOL:
+        chains.append({"chainId": _V147_SIWX_SOL, "type": "ed25519"})
+    return {"info": info, "supportedChains": chains, "schema": _V147_SIWX_SCHEMA}
+
+
+def _v147_siwe_message(p) -> str:
+    """Mensagem EIP-4361 idêntica à de SiweMessage.prepareMessage() (biblioteca do SDK oficial)."""
+    st = p.get("statement")
+    prefix = (f"{p['domain']} wants you to sign in with your Ethereum account:\n{p['address']}\n\n"
+              + ("" if st is None else str(st)))
+    if st is not None:
+        prefix += "\n"
+    m = re.fullmatch(r"eip155:(\d+)", str(p.get("chainId") or ""))
+    lines = [f"URI: {p['uri']}", f"Version: {p['version']}", f"Chain ID: {int(m.group(1)) if m else 0}",
+             f"Nonce: {p['nonce']}", f"Issued At: {p['issuedAt']}"]
+    for k, label in (("expirationTime", "Expiration Time"), ("notBefore", "Not Before"),
+                     ("requestId", "Request ID")):
+        if p.get(k):
+            lines.append(f"{label}: {p[k]}")
+    if isinstance(p.get("resources"), list):
+        lines.append("\n".join(["Resources:"] + [f"- {x}" for x in p["resources"]]))
+    return prefix + "\n" + "\n".join(lines)
+
+
+def _v147_siws_message(p) -> str:
+    """Sign-In With Solana no formato de formatSIWSMessage() do SDK oficial."""
+    lines = [f"{p['domain']} wants you to sign in with your Solana account:", str(p["address"]), ""]
+    if p.get("statement"):
+        lines += [str(p["statement"]), ""]
+    lines += [f"URI: {p['uri']}", f"Version: {p['version']}",
+              f"Chain ID: {str(p.get('chainId') or '').split(':', 1)[-1]}", f"Nonce: {p['nonce']}",
+              f"Issued At: {p['issuedAt']}"]
+    for k, label in (("expirationTime", "Expiration Time"), ("notBefore", "Not Before"),
+                     ("requestId", "Request ID")):
+        if p.get(k):
+            lines.append(f"{label}: {p[k]}")
+    if p.get("resources"):
+        lines.append("Resources:")
+        lines += [f"- {x}" for x in p["resources"]]
+    return "\n".join(lines)
+
+
+def _v147_siwx_check(p) -> str:
+    """'' quando a mensagem vale para este host e este instante; senão o código do motivo."""
+    _proto, host = _v147_origin()
+    if str(p.get("domain")).lower() != host.lower():
+        return "invalid_siwx_domain_mismatch"
+    try:
+        u = urllib.parse.urlsplit(str(p.get("uri")))
+    except Exception:
+        return "invalid_siwx_uri_mismatch"
+    if u.scheme not in ("http", "https") or u.netloc.lower() != host.lower():
+        return "invalid_siwx_uri_mismatch"
+    if str(p.get("version")) != "1":
+        return "invalid_siwx_version"
+    now = time.time()
+    t = _v147_parse_iso(p.get("issuedAt"))
+    if t is None:
+        return "invalid_siwx_issued_at"
+    if now - t > _V147_SIWX_MAX_AGE_S:
+        return "invalid_siwx_issued_at_too_old"
+    if t - now > _V147_SIWX_SKEW_S:
+        return "invalid_siwx_issued_at_in_future"
+    if p.get("expirationTime"):
+        e = _v147_parse_iso(p.get("expirationTime"))
+        if e is None:
+            return "invalid_siwx_expiration_time"
+        if e < now:
+            return "invalid_siwx_expired"
+    if p.get("notBefore"):
+        nb = _v147_parse_iso(p.get("notBefore"))
+        if nb is None or nb > now + _V147_SIWX_SKEW_S:
+            return "invalid_siwx_not_yet_valid"
+    if not _v147_nonce_ok(p.get("nonce")):
+        return "invalid_siwx_nonce"
+    return ""
+
+
+def _v147_siwx_verify(p) -> str:
+    """Carteira que assinou (0x minúsculo ou base58) ou '' quando a assinatura não prova nada."""
+    chain, kind = str(p.get("chainId") or ""), str(p.get("type") or "")
+    addr, sig = str(p.get("address") or ""), str(p.get("signature") or "")
+    if chain.startswith("eip155:") and kind == "eip191":
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", addr):
+            return ""
+        try:
+            sb = bytes.fromhex(sig[2:] if sig[:2].lower() == "0x" else sig)
+        except ValueError:
+            return ""
+        owner = _v4132_sig_owner(addr.lower(), _v147_siwe_message(p), sb)
+        return addr.lower() if owner in ("eip191", "erc1271") else ""
+    if chain.startswith("solana:") and kind == "ed25519":
+        try:
+            pub, sb = base58.b58decode(addr), base58.b58decode(sig)
+        except Exception:
+            return ""
+        if len(pub) != 32 or len(sb) != 64:
+            return ""
+        try:
+            VerifyKey(pub).verify(_v147_siws_message(p).encode("utf-8"), sb)
+            return addr
+        except Exception:
+            return ""
+    return ""
+
+
+def _v147_siwx_key(path):
+    """Chave do plano da carteira que se identificou por SIGN-IN-WITH-X, ou None (segue o x402)."""
+    raw = str(request.headers.get("SIGN-IN-WITH-X") or "").strip()
+    if not (_V147_SIWX_ON and raw) or request.method == "HEAD" or len(raw) > 8192:
+        return None
+    from flask import g as _g
+    p = None
+    for dec in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            p = json.loads(dec(raw + "=" * (-len(raw) % 4)).decode("utf-8"))
+            break
+        except Exception:
+            continue
+    if not isinstance(p, dict) or not all(isinstance(p.get(k), str) and p.get(k) for k in _V147_SIWX_FIELDS):
+        _V147_SIWX_STATS["malformed"] += 1
+        _g.losbeto_siwx_state = {"status": "invalid", "reason": "invalid_siwx_header"}
+        return None
+    why = _v147_siwx_check(p)
+    wallet = "" if why else _v147_siwx_verify(p)
+    if why or not wallet:
+        _V147_SIWX_STATS["invalid"] += 1
+        _g.losbeto_siwx_state = {"status": "invalid", "reason": why or "invalid_siwx_signature"}
+        return None
+    cost = float(get_dynamic_price(path) or 0)
+    rows = _v4113_wallet_keys(wallet)
+    key = next((r[0] for r in rows if r[2] is None or float(r[2]) < 0 or float(r[2]) + 1e-9 >= cost), None)
+    if not key:
+        state = "no_active_plan" if not rows else "insufficient_credit"
+        _V147_SIWX_STATS[state] += 1
+        _g.losbeto_siwx_state = {"status": state, "wallet": wallet}
+        return None
+    if not LEDGER.cache_claim(f"siwx:n:{p['nonce']}", _V147_SIWX_MAX_AGE_S + 600):
+        _V147_SIWX_STATS["nonce_reused"] += 1
+        _g.losbeto_siwx_state = {"status": "invalid", "reason": "invalid_siwx_nonce"}
+        return None
+    _V147_SIWX_STATS["granted"] += 1
+    _g.losbeto_siwx = {"wallet": wallet}
+    return key
+
+
+def _v147_short(w) -> str:
+    w = str(w or "")
+    return (w[:6] + "..." + w[-4:]) if len(w) > 14 else w
+
+
+def _v147_siwx_explain(st) -> dict:
+    out = {"status": st.get("status")}
+    if st.get("reason"):
+        out["reason"] = st["reason"]
+    w = st.get("wallet")
+    if w:
+        out["wallet"] = w
+        q = _v147_cb_quote(w)
+        if q and q.get("best"):
+            b = q["best"]
+            out["offer"] = b
+            out["message"] = (f"This wallet has no active Losbeto plan with enough credit. Buy {b['plan_endpoint']} "
+                              f"(${b['price_usdc']:.2f}) from this same wallet: you get ${b['total_credit_usdc']:.4f} of "
+                              f"credit (plan ${b['plan_credit_usdc']:.2f} + ${b['credit_back_usdc']:.4f} back from what "
+                              "this wallet already paid per call), and every later call signed in with this wallet "
+                              "is debited from it - no on-chain payment per call.")
+    out["how"] = ("Buy any plan from the wallet you sign in with; then this same request with SIGN-IN-WITH-X is "
+                  "served from the plan. Without a plan, pay normally with PAYMENT-SIGNATURE.")
+    return out
+
+
+_V147_HDR_CACHE = {}
+
+
+def _v147_hdr_dict(hdr):
+    """Desafio decodificado, reaproveitado enquanto o cabeçalho do 402 em cache for o mesmo."""
+    d = _V147_HDR_CACHE.get(hdr)
+    if d is None:
+        d = json.loads(base64.b64decode(hdr + "=" * (-len(hdr) % 4)).decode("utf-8"))
+        if len(_V147_HDR_CACHE) >= 256:
+            _V147_HDR_CACHE.clear()
+        _V147_HDR_CACHE[hdr] = d
+    return d
+
+
+def _v147_siwx_402(resp, endpoint):
+    if getattr(resp, "status_code", 0) != 402:
+        return
+    hdr = resp.headers.get("PAYMENT-REQUIRED")
+    if not hdr:
+        return
+    d = _v147_hdr_dict(hdr)
+    if not isinstance(d, dict) or not d.get("accepts"):
+        return
+    ext = _v147_siwx_ext()
+    exts = dict(d.get("extensions") or {})
+    exts["sign-in-with-x"] = ext
+    d = dict(d, extensions=exts)
+    b64 = base64.b64encode(json.dumps(d, separators=(",", ":")).encode()).decode()
+    resp.headers["PAYMENT-REQUIRED"] = b64
+    if resp.headers.get("X-PAYMENT-REQUIRED"):
+        if len(b64) <= 2048:
+            resp.headers["X-PAYMENT-REQUIRED"] = b64
+        else:
+            del resp.headers["X-PAYMENT-REQUIRED"]
+            resp.headers["X-Payment-Required-Ref"] = "see PAYMENT-REQUIRED header"
+    from flask import g as _g
+    st = _g.get("losbeto_siwx_state")
+    if not st:
+        return
+    body = resp.get_json(silent=True)
+    if isinstance(body, dict):
+        bexts = dict(body.get("extensions") or {})
+        bexts["sign-in-with-x"] = ext
+        body["extensions"] = bexts
+        body["siwx"] = _v147_siwx_explain(st)
+        resp.set_data(json.dumps(body))
+    resp.headers["X-SIWX"] = str(st.get("status"))
+
+
+_V147_B402_PREV = _build_402
+
+
+def _build_402(endpoint: str, price_override: float = None):  # noqa: F811
+    resp = _V147_B402_PREV(endpoint, price_override)
+    try:
+        if _V147_SIWX_ON and endpoint not in CREDIT_PLANS and _v147_hrc():
+            _v147_siwx_402(resp, endpoint)
+    except Exception as e:
+        log.debug(f"402 + SIWX {endpoint}: {e}")
+    return resp
+
+
+@app.after_request
+def _v147_after(resp):
+    try:
+        if _v147_hrc():
+            from flask import g as _g
+            s = _g.get("losbeto_siwx")
+            if s:
+                resp.headers["X-SIWX"] = "granted"
+                resp.headers["X-Plan-Wallet"] = _v147_short(s.get("wallet"))
+                exp = resp.headers.get("Access-Control-Expose-Headers") or ""
+                resp.headers["Access-Control-Expose-Headers"] = (exp + "," if exp else "") + "X-SIWX,X-Plan-Wallet"
+    except Exception:
+        pass
+    return resp
+
+
+# ─── Crédito de volta na compra do plano: o que a carteira já pagou por chamada volta ──────
+_V147_CB_ON = os.environ.get("CREDIT_BACK", "1").strip() != "0"
+_V147_CB_WINDOW_S = max(86400, _v4133_env_int("CREDIT_BACK_WINDOW_S", 7 * 86400))
+try:
+    _V147_CB_FRAC = min(1.0, max(0.0, float(os.environ.get("CREDIT_BACK_MAX_FRAC", "0.5") or 0.5)))
+except ValueError:
+    _V147_CB_FRAC = 0.5
+try:
+    _V147_CB_MAX_USD = max(0.0, float(os.environ.get("CREDIT_BACK_MAX_USD", "10") or 10))
+except ValueError:
+    _V147_CB_MAX_USD = 10.0
+_V147_CB_STATS = {"applied": 0, "usd": 0.0}
+_V147_CB_RULE = (f"When a wallet buys a credit plan, what it paid per call in the previous "
+                 f"{_V147_CB_WINDOW_S // 86400} days (since its last plan) is added to the plan balance, up to "
+                 f"{int(_V147_CB_FRAC * 100)}% of the plan price. Automatic, once per payment.")
+
+
+def _v147_wallet_payer(payer) -> str:
+    p = _v4113_norm(payer)
+    if not p or p in ("unknown", "partner", "credits") or ":" in p:
+        return ""
+    try:
+        if _is_house_payer(p):
+            return ""
+    except Exception:
+        pass
+    return p
+
+
+def _v147_cb_last(p) -> float:
+    try:
+        rec = LEDGER.cache_get(f"cb:{p[:64]}", 400 * 86400)
+        return float(rec.get("ts") or 0) if isinstance(rec, dict) else 0.0
+    except Exception:
+        return 0.0
+
+
+def _v147_cb_spend(p, since):
+    plans = tuple(CREDIT_PLANS)
+    col = "lower(payer)" if p.startswith("0x") else "payer"
+    try:
+        with LEDGER._conn() as c:
+            row = c.execute(f"SELECT COUNT(*), COALESCE(SUM(amount),0) FROM revenue WHERE {col}=? AND ts>? "
+                            f"AND endpoint NOT IN ({','.join('?' * len(plans))})",
+                            (p, int(since)) + plans).fetchone()
+        return int(row[0] or 0), float(row[1] or 0)
+    except Exception as e:
+        log.debug(f"credit-back spend {p[:10]}: {e}")
+        return 0, 0.0
+
+
+def _v147_cb_quote(payer, plan_ep=None):
+    """Quanto do gasto por chamada recente da carteira vira crédito se ela comprar um plano agora."""
+    p = _v147_wallet_payer(payer)
+    if not (_V147_CB_ON and p):
+        return None
+    since = max(time.time() - _V147_CB_WINDOW_S, _v147_cb_last(p))
+    calls, spent = _v147_cb_spend(p, since)
+    base = _public_base()
+    plans = [(ep, cfg) for ep, cfg in CREDIT_PLANS.items() if cfg.get("plan") == "credits"]
+    if plan_ep and any(ep == plan_ep for ep, _c in plans):
+        plans = [(ep, cfg) for ep, cfg in plans if ep == plan_ep]
+    out = []
+    for ep, cfg in plans:
+        try:
+            price = float(get_dynamic_price(ep) or 0)
+        except Exception:
+            price = 0.0
+        if price <= 0:
+            continue
+        back = round(min(spent, price * _V147_CB_FRAC, _V147_CB_MAX_USD), 6)
+        total = round(float(cfg["balance_usd"]) + back, 6)
+        out.append({"plan_endpoint": ep, "price_usdc": round(price, 6), "plan_credit_usdc": cfg["balance_usd"],
+                    "credit_back_usdc": back, "total_credit_usdc": total,
+                    "value_ratio": round(total / price, 3), "buy": f"{base}{ep}"})
+    best = max(out, key=lambda x: (x["value_ratio"], -x["price_usdc"])) if out else None
+    return {"wallet": p, "paid_per_call_usdc": round(spent, 6), "calls": calls, "since_ts": int(since),
+            "best": best, "plans": out, "rule": _V147_CB_RULE}
+
+
+def _v147_credit_back(payer, endpoint, plan, key):
+    """Aplica o crédito de volta numa compra nova de plano de crédito (uma vez por pagamento)."""
+    if not _V147_CB_ON or (plan or {}).get("plan") != "credits":
+        return None
+    p = _v147_wallet_payer(payer)
+    if not p:
+        return None
+    q = _v147_cb_quote(p, endpoint) or {}
+    back = float(((q.get("best") or {}).get("credit_back_usdc")) or 0)
+    applied = False
+    if back >= 0.0005:
+        try:
+            with LEDGER.lock, LEDGER._conn() as c:
+                cur = c.execute("UPDATE api_keys SET balance_usd=round(balance_usd+?, 6) "
+                                "WHERE key=? AND balance_usd>=0", (back, key))
+                applied = cur.rowcount == 1
+        except Exception as e:
+            log.warning(f"crédito de volta {endpoint}: {e}")
+    try:
+        LEDGER.cache_set(f"cb:{p[:64]}", {"ts": time.time(), "usd": back if applied else 0.0, "plan": endpoint})
+    except Exception:
+        pass
+    if not applied:
+        return None
+    _V147_CB_STATS["applied"] += 1
+    _V147_CB_STATS["usd"] = round(_V147_CB_STATS["usd"] + back, 6)
+    log.info(f"🎁 crédito de volta: +${back:.4f} no plano {endpoint} de {_v147_short(p)} "
+             f"({q.get('calls')} chamada(s) pagas desde a última compra)")
+    return {"credited_usd": back, "from_paid_per_call_usd": q.get("paid_per_call_usdc"),
+            "calls": q.get("calls"), "rule": _V147_CB_RULE}
+
+
+def _v147_with_credit_back(out, cb):
+    if isinstance(out, dict) and cb:
+        out = dict(out)
+        out["credit_back"] = cb
+    return out
+
+
+_V147_UPSELL_PREV = _upsell_note
+
+
+def _upsell_note(payer):  # noqa: F811
+    tip = _V147_UPSELL_PREV(payer)
+    if not isinstance(tip, dict):
+        return tip
+    try:
+        q = _v147_cb_quote(payer, tip.get("plan_endpoint"))
+        b = (q or {}).get("best") or {}
+        if float(b.get("credit_back_usdc") or 0) > 0:
+            tip = dict(tip)
+            tip["credit_back_now_usdc"] = b["credit_back_usdc"]
+            tip["credit_back_plan"] = b["plan_endpoint"]
+            tip["plan_credit_with_credit_back_usdc"] = b["total_credit_usdc"]
+            tip["value_ratio_with_credit_back"] = b["value_ratio"]
+            tip["credit_back_rule"] = _V147_CB_RULE
+            tip["message"] = (str(tip.get("message") or "") + f" Buy {b['plan_endpoint']} now from this wallet and "
+                              f"the ${b['credit_back_usdc']:.4f} it already paid per call comes back as credit "
+                              f"(${b['total_credit_usdc']:.4f} of credit for ${b['price_usdc']:.2f}).").strip()
+    except Exception as e:
+        log.debug(f"savings tip + crédito de volta: {e}")
+    return tip
+
+
+_V147_PLAN_OPTS_PREV = _plan_options
+
+
+def _plan_options(unit_price: float) -> list:  # noqa: F811
+    out = _V147_PLAN_OPTS_PREV(unit_price)
+    try:
+        for o in out or []:
+            if not isinstance(o, dict):
+                continue
+            if _V147_CB_ON and o.get("billing_model") == "prepaid_credit":
+                o["credit_back"] = _V147_CB_RULE
+            o["use_without_api_key"] = ("Keep paying from the same wallet (the plan covers the call, nothing is "
+                                        "settled) or send SIGN-IN-WITH-X (a signature, not a payment)")
+    except Exception as e:
+        log.debug(f"plan options + crédito de volta: {e}")
+    return out
+
+
+_V147_SNAPSHOT_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V147_SNAPSHOT_PREV()
+    try:
+        snap["plans_machine"] = {"siwx_on": _V147_SIWX_ON, "siwx": dict(_V147_SIWX_STATS),
+                                 "credit_back_on": _V147_CB_ON, "credit_back": dict(_V147_CB_STATS)}
+    except Exception as e:
+        snap["plans_machine"] = {"error": str(e)[:80]}
+    return snap
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -56102,4 +57238,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.145.0-SENTINEL — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.147.0-PLANS — fim do arquivo (se esta linha faltar, a copia foi cortada)
