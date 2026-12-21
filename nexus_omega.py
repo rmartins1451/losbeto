@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.149.0-FRESH.
+Current release: 48.150.0-LINK.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.149.0-FRESH"
+VERSION = "48.150.0-LINK"
 
 
 import ipaddress as _ipaddr_w
@@ -57730,6 +57730,413 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return snap
 
 
+# ─── 48.150: arquivo de servidor de desenvolvimento não é demanda; foto do agente sem esperar a
+# varredura pesada; ficha de cada produto para o agente local ─────────────────────────────────
+# Robôs de varredura pedem /@vite/client, /@id/…, /_next/…, /node_modules/… procurando painéis
+# de desenvolvimento esquecidos no ar. Nada disso é pedido de produto: fica fora do radar de
+# demanda, do aviso "DEMANDA DETECTADA" e da lista do painel.
+_V150_DEVSERVER = re.compile(
+    r"^/(?:@[^/]*|__vite[^/]*|node_modules|\.vite|_next|__nextjs[^/]*|__webpack_hmr|sockjs-node|"
+    r"webpack-dev-server|__parcel[^/]*|\.well-known/appspecific)(?:/|$)"
+    r"|\.hot-update\.(?:js|json)$"
+    r"|^/src/(?:main|index|app)\.(?:js|jsx|ts|tsx|vue|svelte|mjs)$", re.I)
+
+
+def _v150_devserver(path) -> bool:
+    q = str(path or "").split("?", 1)[0].split("#", 1)[0]
+    if not q or not _V150_DEVSERVER.search(q):
+        return False
+    try:
+        return not _route_now_live(q)
+    except Exception:
+        return True
+
+
+_V150_SCAN_PREV = _is_scan_noise
+
+
+def _v150_is_scan_noise(path):
+    return bool(_V150_SCAN_PREV(path) or _v150_devserver(path))
+
+
+_is_scan_noise = _v150_is_scan_noise
+_V150_DEMAND_PREV = _demand_classify
+
+
+def _demand_classify(path: str) -> dict:  # noqa: F811
+    if _v150_devserver(path):
+        return {"kind": "scanner_noise", "rule": "dev_server", "closest": [],
+                "action": ("Arquivo de servidor de desenvolvimento (Vite, Next, webpack) pedido por um "
+                           "robô de varredura — não é pedido de produto")}
+    return _V150_DEMAND_PREV(path)
+
+
+# A foto do agente (/ops/agent/snapshot) lê 24 h do banco. Logo depois da limpeza periódica da
+# cache de /data a leitura vem do disco e levava ~20 s, com um worker preso. Agora a última foto
+# fica guardada para os quatro workers: até AGENT_SNAPSHOT_FRESH_S ela sai na hora; mais velha, sai
+# na hora e UM worker monta a próxima em segundo plano. Monta-se na hora só sem foto desta versão,
+# com foto além de AGENT_SNAPSHOT_MAX_STALE_S, ou com ?fresh=1 e foto de mais de 60 s.
+_V150_SNAP_KEY = "agent:snapshot:v150"
+_V150_SNAP_FRESH_S = max(30, _v4133_env_int("AGENT_SNAPSHOT_FRESH_S", 120))
+_V150_SNAP_MAX_STALE_S = max(_V150_SNAP_FRESH_S, _v4133_env_int("AGENT_SNAPSHOT_MAX_STALE_S", 1200))
+_V150_SNAP_STATS = Counter()
+
+
+def _v150_snap_build() -> dict:
+    t0 = time.time()
+    body = json.dumps(_v145_agent_snapshot(), default=str)
+    rec = {"ts": time.time(), "body": body, "ms": int((time.time() - t0) * 1000), "v": VERSION}
+    try:
+        LEDGER.cache_set(_V150_SNAP_KEY, rec)
+    except Exception as e:
+        log.debug(f"foto do agente: {e}")
+    _V145_AGENT_SNAP.update(body=body, ts=rec["ts"])
+    _V150_SNAP_STATS["built"] += 1
+    _V150_SNAP_STATS["last_build_ms"] = rec["ms"]
+    return rec
+
+
+def _v150_snap_bg():
+    try:
+        _v150_snap_build()
+        _V150_SNAP_STATS["background"] += 1
+    except Exception as e:
+        log.debug(f"foto do agente (segundo plano): {e}")
+
+
+def _v150_snap_get(fresh=False):
+    """(registro, idade_s). Nunca deixa o pedido esperando a montagem quando há foto recente."""
+    rec = None
+    try:
+        rec = LEDGER.cache_get(_V150_SNAP_KEY, int(_V150_SNAP_MAX_STALE_S) + 60)
+    except Exception:
+        rec = None
+    ok = isinstance(rec, dict) and rec.get("v") == VERSION and isinstance(rec.get("body"), str)
+    idade = (time.time() - float(rec.get("ts") or 0)) if ok else None
+    if not ok or idade >= _V150_SNAP_MAX_STALE_S or (fresh and idade >= 60):
+        _V150_SNAP_STATS["inline"] += 1
+        return _v150_snap_build(), 0.0
+    if idade >= _V150_SNAP_FRESH_S:
+        _V150_SNAP_STATS["stale_served"] += 1
+        try:
+            if LEDGER.cache_claim("agent:snapshot:claim", 90):
+                threading.Thread(target=_v150_snap_bg, daemon=True, name="foto-agente").start()
+        except Exception as e:
+            log.debug(f"foto do agente (disparo): {e}")
+    else:
+        _V150_SNAP_STATS["cached"] += 1
+    return rec, idade
+
+
+def _v150_agent_snapshot_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    rec, idade = _v150_snap_get(request.args.get("fresh") == "1")
+    r = app.response_class(rec["body"], mimetype="application/json")
+    r.headers["Cache-Control"] = "no-store"
+    r.headers["X-Snapshot-Age"] = str(int(idade or 0))
+    return r
+
+
+app.view_functions["v145_agent_snapshot"] = _v150_agent_snapshot_view
+
+
+# Ficha de produto para o agente local: preço, vitrine, pausa, vendas (orgânicas × operador) em
+# 24 h / 7 d / 30 d, pedidos de 24 h por tipo, desafios 402 e latência das entregas pagas.
+# /ops/agent/products devolve o mesmo resumo de todos os produtos (guardado por 5 min).
+def _v150_norm_path(path) -> str:
+    p = str(path or "").strip().split("?", 1)[0].split("#", 1)[0]
+    if not p:
+        return ""
+    if not p.startswith("/"):
+        p = "/" + p
+    return p[:120]
+
+
+def _v150_sales(rows, now):
+    out = {}
+    for janela, s in (("24h", 86400), ("7d", 7 * 86400), ("30d", 30 * 86400)):
+        org_n = org_usd = op_n = op_usd = 0
+        compradores = set()
+        for ts, amt, payer, src, tx, _chain in rows:
+            if now - int(ts or 0) > s:
+                continue
+            k = classify_payer(payer or "", src or "", tx or "")
+            if k == "organic":
+                org_n += 1
+                org_usd += float(amt or 0)
+                if payer:
+                    compradores.add(str(payer).lower())
+            elif k not in ("self-sweep", "unattributed"):
+                op_n += 1
+                op_usd += float(amt or 0)
+        out[janela] = {"organic_tx": org_n, "organic_usdc": round(org_usd, 6),
+                       "organic_buyers": len(compradores), "operator_tx": op_n,
+                       "operator_usdc": round(op_usd, 6)}
+    return out
+
+
+def _v150_pct(vals, q):
+    if not vals:
+        return None
+    vals = sorted(vals)
+    return int(vals[min(len(vals) - 1, int(q * (len(vals) - 1) + 0.5))])
+
+
+def _v150_product(path) -> dict:
+    p = _v150_norm_path(path)
+    now = int(time.time())
+    out = {"path": p, "ts": now, "in_catalog": p in BASE_PRICES}
+    alvo = _AUTO_ALIASES.get(p) if isinstance(_AUTO_ALIASES, dict) else None
+    if alvo:
+        out["alias_of"] = alvo
+    if p in BASE_PRICES:
+        try:
+            out["price_usdc"] = round(float(get_dynamic_price(p)), 6)
+        except Exception:
+            out["price_usdc"] = None
+        try:
+            out["sellable"] = bool(_sellable_now(p))
+        except Exception:
+            out["sellable"] = None
+        out["description"] = str(ENDPOINT_DESC.get(p, ""))[:400]
+    try:
+        pz = (_ops_paused() or {}).get(p)
+        if isinstance(pz, dict):
+            out["paused"] = {"reason": pz.get("reason"), "since": pz.get("ts"), "by": pz.get("by"),
+                             "hold": bool(pz.get("hold"))}
+    except Exception:
+        pass
+    try:
+        g = _v143_gone_reason(p)
+        if g:
+            out["gone"] = {"code": g[0], "detail": g[1]}
+    except Exception:
+        pass
+    try:
+        with LEDGER._conn() as c:
+            rows = c.execute("SELECT ts, amount, payer, source, tx_sig, chain FROM revenue "
+                             "WHERE endpoint=? AND ts>?", (p, now - 30 * 86400)).fetchall()
+            req = c.execute("SELECT kind, ok, latency_ms FROM requests WHERE ts>? AND endpoint=?",
+                            (now - 86400, p)).fetchall()
+            chal = c.execute("SELECT COUNT(*) FROM payment_challenges WHERE ts>? AND endpoint=?",
+                             (now - 86400, p)).fetchone()
+        out["sales"] = _v150_sales(rows, now)
+        org = [r for r in rows if classify_payer(r[2] or "", r[3] or "", r[4] or "") == "organic"]
+        out["last_organic_sale_ts"] = max((int(r[0]) for r in org), default=None)
+        cadeias = Counter(str(r[5] or "?") for r in rows if now - int(r[0] or 0) <= 7 * 86400)
+        out["chains_7d"] = dict(cadeias)
+        kinds = Counter(str(k or "?") for k, _ok, _ms in req)
+        out["requests_24h"] = dict(kinds.most_common(12))
+        lat = [int(ms) for k, ok, ms in req if ok and ms and int(ms) > 0 and (k or "") in ("paid", "")]
+        out["latency_paid_24h"] = {"n": len(lat), "p50_ms": _v150_pct(lat, 0.5), "p95_ms": _v150_pct(lat, 0.95)}
+        out["challenges_402_24h"] = int((chal or [0])[0] or 0)
+    except Exception as e:
+        out["error"] = str(e)[:120]
+    return out
+
+
+def _v150_products() -> dict:
+    now = int(time.time())
+    try:
+        rec = LEDGER.cache_get("agent:products:v150", 300)
+        if isinstance(rec, dict) and rec.get("v") == VERSION and isinstance(rec.get("items"), list):
+            return rec
+    except Exception:
+        pass
+    porp = defaultdict(lambda: {"organic_tx_7d": 0, "organic_usdc_7d": 0.0, "operator_tx_7d": 0,
+                                "organic_tx_30d": 0, "challenges_24h": 0, "previews_24h": 0,
+                                "probes_24h": 0, "paid_24h": 0})
+    try:
+        with LEDGER._conn() as c:
+            for ep, ts, amt, payer, src, tx in c.execute(
+                    "SELECT endpoint, ts, amount, payer, source, tx_sig FROM revenue WHERE ts>?",
+                    (now - 30 * 86400,)).fetchall():
+                k = classify_payer(payer or "", src or "", tx or "")
+                d = porp[ep]
+                if k == "organic":
+                    d["organic_tx_30d"] += 1
+                    if now - int(ts or 0) <= 7 * 86400:
+                        d["organic_tx_7d"] += 1
+                        d["organic_usdc_7d"] += float(amt or 0)
+                elif k not in ("self-sweep", "unattributed") and now - int(ts or 0) <= 7 * 86400:
+                    d["operator_tx_7d"] += 1
+            for ep, n in c.execute("SELECT endpoint, COUNT(*) FROM payment_challenges WHERE ts>? "
+                                   "GROUP BY endpoint", (now - 86400,)).fetchall():
+                porp[ep]["challenges_24h"] = int(n)
+            for ep, kind, n in c.execute("SELECT endpoint, kind, COUNT(*) FROM requests WHERE ts>? AND "
+                                         "kind IN ('preview','probe','paid') GROUP BY endpoint, kind",
+                                         (now - 86400,)).fetchall():
+                chave = {"preview": "previews_24h", "probe": "probes_24h", "paid": "paid_24h"}[kind]
+                porp[ep][chave] = int(n)
+    except Exception as e:
+        return {"error": str(e)[:120], "items": [], "ts": now, "v": VERSION}
+    itens = []
+    for p in sorted(set(BASE_PRICES) | set(porp)):
+        if p not in BASE_PRICES:
+            continue
+        d = dict(porp.get(p) or porp[p])
+        d["organic_usdc_7d"] = round(d["organic_usdc_7d"], 6)
+        try:
+            d["price_usdc"] = round(float(get_dynamic_price(p)), 6)
+            d["sellable"] = bool(_sellable_now(p))
+        except Exception:
+            d["price_usdc"], d["sellable"] = None, None
+        d["path"] = p
+        itens.append(d)
+    itens.sort(key=lambda d: (-d["organic_usdc_7d"], -d["organic_tx_30d"], -d["challenges_24h"], d["path"]))
+    rec = {"ts": now, "v": VERSION, "items": itens, "n": len(itens)}
+    try:
+        LEDGER.cache_set("agent:products:v150", rec)
+    except Exception:
+        pass
+    return rec
+
+
+def _v150_product_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    p = _v150_norm_path(request.args.get("path"))
+    if not p or len(p) < 2:
+        return jsonify({"error": "path_required", "example": "/ops/agent/product?path=/llm"}), 400
+    r = jsonify(_v150_product(p))
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _v150_products_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    r = jsonify(_v150_products())
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+for _v150_rule, _v150_name, _v150_view in (("/ops/agent/product", "v150_agent_product", _v150_product_view),
+                                           ("/ops/agent/products", "v150_agent_products", _v150_products_view)):
+    if _v150_name not in app.view_functions:
+        app.add_url_rule(_v150_rule, _v150_name, _v150_view, methods=["GET"])
+
+_V150_SNAPSHOT_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V150_SNAPSHOT_PREV()
+    try:
+        snap["agent_api"] = {"product": "/ops/agent/product?path=", "products": "/ops/agent/products",
+                             "snapshot_cache": dict(_V150_SNAP_STATS, fresh_s=_V150_SNAP_FRESH_S,
+                                                    max_stale_s=_V150_SNAP_MAX_STALE_S)}
+    except Exception as e:
+        log.debug(f"snapshot 150: {e}")
+    return snap
+
+
+# Fotos, arquivos e áudios que o dono manda no bot também vão para o agente local (antes só texto
+# ia). O item da caixa leva a legenda como texto e os dados do arquivo; o agente baixa o arquivo pelo
+# nó em /ops/agent/tg/file (o token do bot nunca sai do nó). Até 20 MB, o limite do Telegram.
+import mimetypes as _v150_mimetypes
+
+_V150_TL = threading.local()
+_V150_MEDIA_MAX = 20 * 1024 * 1024
+_V150_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{10,250}$")
+
+
+def _v150_midia(msg):
+    if not isinstance(msg, dict):
+        return None
+    fotos = [p for p in (msg.get("photo") or []) if isinstance(p, dict) and p.get("file_id")]
+    if fotos:
+        best = max(fotos, key=lambda p: (int(p.get("file_size") or 0), int(p.get("width") or 0) * int(p.get("height") or 0)))
+        return {"type": "photo", "file_id": str(best["file_id"])[:250], "size": int(best.get("file_size") or 0),
+                "mime": "image/jpeg", "name": "foto.jpg"}
+    for k in ("document", "voice", "audio", "video", "video_note"):
+        d = msg.get(k)
+        if isinstance(d, dict) and d.get("file_id"):
+            return {"type": k, "file_id": str(d["file_id"])[:250], "size": int(d.get("file_size") or 0),
+                    "mime": str(d.get("mime_type") or "")[:80], "name": str(d.get("file_name") or k)[:120],
+                    "duration": d.get("duration")}
+    return None
+
+
+_V150_ROUTE_PREV = _v146_route
+
+
+def _v146_route(msg):  # noqa: F811
+    r = _V150_ROUTE_PREV(msg)
+    if r is None and isinstance(msg, dict) and not str(msg.get("text") or "").strip() and _v150_midia(msg):
+        return "midia"
+    return r
+
+
+_V150_INBOX_ADD_PREV = _v146_inbox_add
+
+
+def _v146_inbox_add(item) -> int:  # noqa: F811
+    extra = getattr(_V150_TL, "media", None)
+    if extra:
+        item = dict(item, media=extra)
+    return _V150_INBOX_ADD_PREV(item)
+
+
+_V150_RELAY_PREV = _v146_relay
+
+
+def _v146_relay(bot, msg, kind, data=None, msg_id=None) -> bool:  # noqa: F811
+    if kind != "midia":
+        return _V150_RELAY_PREV(bot, msg, kind, data, msg_id)
+    media = _v150_midia(msg)
+    m2 = dict(msg)
+    m2["text"] = str(msg.get("caption") or "").strip() or f"[{(media or {}).get('type', 'arquivo')}]"
+    _V150_TL.media = media
+    try:
+        _V146_TG_STATS["media_relayed"] = _V146_TG_STATS.get("media_relayed", 0) + 1
+        return _V150_RELAY_PREV(bot, m2, "midia", data, msg_id)
+    finally:
+        _V150_TL.media = None
+
+
+def _v150_tg_file_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    fid = str(request.args.get("file_id") or "").strip()
+    if not _V150_FILE_ID_RE.match(fid):
+        return jsonify({"error": "file_id_invalid"}), 400
+    res, err = _v146_tg_api("getFile", {"file_id": fid}, 20)
+    if err or not isinstance(res, dict) or not res.get("file_path"):
+        return jsonify({"error": err or "telegram_sem_arquivo"}), 502
+    if int(res.get("file_size") or 0) > _V150_MEDIA_MAX:
+        return jsonify({"error": "file_too_large", "limit_bytes": _V150_MEDIA_MAX}), 413
+    caminho = str(res["file_path"])
+    try:
+        r = requests.get(f"https://api.telegram.org/file/bot{TG_TOKEN}/{caminho}", timeout=60, stream=True)
+        if r.status_code != 200:
+            return jsonify({"error": f"telegram_http_{r.status_code}"}), 502
+        corpo = b""
+        for pedaco in r.iter_content(65536):
+            corpo += pedaco
+            if len(corpo) > _V150_MEDIA_MAX:
+                return jsonify({"error": "file_too_large", "limit_bytes": _V150_MEDIA_MAX}), 413
+    except Exception as e:
+        return jsonify({"error": type(e).__name__}), 502
+    _V146_TG_STATS["media_downloaded"] = _V146_TG_STATS.get("media_downloaded", 0) + 1
+    nome = caminho.rsplit("/", 1)[-1][:120]
+    resp = app.response_class(corpo, mimetype=_v150_mimetypes.guess_type(nome)[0] or "application/octet-stream")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-File-Name"] = re.sub(r"[^A-Za-z0-9._\-]", "_", nome)
+    return resp
+
+
+if "v150_agent_tg_file" not in app.view_functions:
+    app.add_url_rule("/ops/agent/tg/file", "v150_agent_tg_file", _v150_tg_file_view, methods=["GET"])
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -57755,4 +58162,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.149.0-FRESH — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.150.0-LINK — fim do arquivo (se esta linha faltar, a copia foi cortada)
