@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.148.0-FITS.
+Current release: 48.149.0-FRESH.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.148.0-FITS"
+VERSION = "48.149.0-FRESH"
 
 
 import ipaddress as _ipaddr_w
@@ -57338,6 +57338,398 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return snap
 
 
+# ─── /forecast: histórico de preços vivo sem depender da CoinGecko, e nada liquidado sem previsão ──
+_V149_FC_MAX_AGE_S = 26 * 3600
+_V149_FC_WINDOW_H = 168
+try:
+    _V149_FC_MIN_COVER = min(1.0, max(0.5, float(os.environ.get("FORECAST_MIN_COVERAGE", "0.9") or 0.9)))
+except Exception:
+    _V149_FC_MIN_COVER = 0.9
+_V149_FC_BACKFILL_COVER = 0.98
+_V149_FC_JUMP_MAX = 0.40
+_V149_FC_STATS = Counter()
+_V149_HZ_ALIAS = {"6": "6h", "6h": "6h", "24": "24h", "24h": "24h", "1d": "24h", "72": "3d", "72h": "3d",
+                  "3d": "3d", "168": "7d", "168h": "7d", "7d": "7d", "1w": "7d"}
+
+
+def _v149_fc_horizon(raw):
+    """Chave de _FC_HORIZONS para o horizonte pedido (vazio = 24h), ou None."""
+    s = re.sub(r"\s+", "", str(raw if raw is not None else "")).lower()[:8]
+    if not s:
+        return "24h"
+    return _V149_HZ_ALIAS.get(s)
+
+
+def _v149_fc_args():
+    """(símbolo, horizonte) canônicos do pedido; None no que for inválido. Vazio = BTC, 24h."""
+    try:
+        raw_s = request.args.get("symbol")
+        raw_h = request.args.get("horizon")
+    except Exception:
+        return "BTC", "24h"
+    sym = "BTC" if raw_s is None or not str(raw_s).strip() else _v4102_px_symbol(raw_s)
+    return sym, _v149_fc_horizon(raw_h)
+
+
+def _v149_fc_hours_present(sym, first_h, last_h) -> int:
+    with LEDGER._conn() as c:
+        row = c.execute("SELECT COUNT(DISTINCT ts/3600) FROM ml_price_history "
+                        "WHERE symbol=? AND ts>=? AND ts<?",
+                        (sym, int(first_h) * 3600, (int(last_h) + 1) * 3600)).fetchone()
+    return int((row or [0])[0] or 0)
+
+
+def _v149_fc_state(sym, h) -> dict:
+    """Pronto para vender: modelo da calibração atual com este horizonte, último preço com até 26 h e
+    ao menos FORECAST_MIN_COVERAGE das últimas 168 horas no histórico — as features comparam o preço
+    com 1 h…168 h atrás por posição na série, e um buraco nela vira um retorno falso."""
+    out = {"symbol": sym, "horizon_hours": h, "ok": False}
+    try:
+        if not _ML_SK or _NP is None:
+            out["reason"] = "ml_unavailable"
+            return out
+        ent = _FC_MODELS.get(sym) or _fc_load(sym)
+        if not ent or ent.get("calib_version") != _FC_CALIB_VERSION or h not in (ent.get("models") or {}):
+            out["reason"] = "model_not_trained"
+            return out
+        _fc_ensure()
+        with LEDGER._conn() as c:
+            row = c.execute("SELECT MAX(ts), COUNT(DISTINCT ts/3600) FROM ml_price_history WHERE symbol=?",
+                            (sym,)).fetchone()
+        last_ts, n_hours = int((row or [0, 0])[0] or 0), int((row or [0, 0])[1] or 0)
+        if n_hours < _FC_MIN_POINTS:
+            out.update(reason="history_too_short", hours=n_hours)
+            return out
+        last_h = last_ts // 3600
+        age = int(time.time()) - last_h * 3600
+        out["last_point_age_hours"] = round(age / 3600.0, 1)
+        if age > _V149_FC_MAX_AGE_S:
+            out["reason"] = "price_history_stale"
+            return out
+        cover = _v149_fc_hours_present(sym, last_h - _V149_FC_WINDOW_H + 1, last_h) / float(_V149_FC_WINDOW_H)
+        out["coverage_168h"] = round(cover, 3)
+        if cover < _V149_FC_MIN_COVER:
+            out["reason"] = "price_history_gaps"
+            return out
+        out["ok"] = True
+        return out
+    except Exception as e:
+        out["reason"] = f"state_error:{type(e).__name__}"
+        return out
+
+
+def _v149_fc_reason_text(st) -> str:
+    r = str((st or {}).get("reason") or "")
+    if r == "price_history_stale":
+        return (f"forecast paused: this node's own price history for {st.get('symbol')} is "
+                f"{st.get('last_point_age_hours')} h old (limit 26 h); it resumes as soon as fresh prices land")
+    if r == "price_history_gaps":
+        return (f"forecast paused: the last 168 h of {st.get('symbol')} price history are only "
+                f"{round(100 * float(st.get('coverage_168h') or 0))}% complete; the gap is being backfilled")
+    if r in ("model_not_trained", "history_too_short"):
+        return "forecast model still training — this node collects its own price history; try again shortly"
+    return "forecast temporarily unavailable on this node"
+
+
+_V149_FC_PREDICT_PREV = _fc_predict
+
+
+def _fc_predict(sym, h):  # noqa: F811
+    """A previsão só sai com o histórico pronto (_v149_fc_state); nunca de uma série parada ou com buraco."""
+    if not _v149_fc_state(sym, h).get("ok"):
+        return None
+    return _V149_FC_PREDICT_PREV(sym, h)
+
+
+def _v149_fc_last(sym):
+    with LEDGER._conn() as c:
+        row = c.execute("SELECT ts, price FROM ml_price_history WHERE symbol=? ORDER BY ts DESC LIMIT 1",
+                        (sym,)).fetchone()
+    return (int(row[0]), float(row[1])) if row and row[1] else (0, 0.0)
+
+
+def _v149_fc_spot(missing) -> dict:
+    """Preço atual de cada símbolo pedido: tickers 24 h da Binance (uma chamada, cache de 60 s) e,
+    para o que faltar, Coinbase e Kraken à vista."""
+    got = {}
+    try:
+        rows = Market.binance_24h() or []
+        by = {str(r.get("symbol") or "").upper(): r for r in rows if isinstance(r, dict)}
+        for sym in missing:
+            try:
+                px = float((by.get(f"{sym}USDT") or {}).get("lastPrice") or 0)
+            except (TypeError, ValueError):
+                px = 0.0
+            if px > 0 and math.isfinite(px):
+                got[sym] = (px, "Binance")
+    except Exception as e:
+        log.debug(f"fc spot binance: {e}")
+    for sym in missing:
+        if sym in got:
+            continue
+        for nome, fn in _v4102_spot_sources(sym):
+            try:
+                px = float((fn() or {}).get("price") or 0)
+            except Exception:
+                continue
+            if px > 0 and math.isfinite(px):
+                got[sym] = (px, nome.split(" ")[0])
+                break
+    return got
+
+
+def _v149_fc_fill_missing() -> int:
+    """Símbolo sem ponto neste ciclo de 10 min (Pyth sem chave, CoinGecko em 429) recebe o preço à
+    vista das outras fontes. Salto acima de 40% sobre um ponto de menos de 48 h é descartado."""
+    if not _fc_ensure():
+        return 0
+    bucket = int(time.time() // 600 * 600)
+    missing, last = [], {}
+    for sym in _FC_FEEDS:
+        ts, px = _v149_fc_last(sym)
+        last[sym] = (ts, px)
+        if ts < bucket:
+            missing.append(sym)
+    if not missing:
+        return 0
+    got = _v149_fc_spot(missing)
+    n, fontes = 0, Counter()
+    with LEDGER._conn() as c:
+        for sym, (px, fonte) in got.items():
+            ts0, px0 = last.get(sym, (0, 0.0))
+            if px0 > 0 and bucket - ts0 < 48 * 3600 and abs(px / px0 - 1.0) > _V149_FC_JUMP_MAX:
+                _V149_FC_STATS["spot_jump_rejected"] += 1
+                continue
+            n += c.execute("INSERT OR IGNORE INTO ml_price_history VALUES (?,?,?)",
+                           (sym, bucket, round(px, 8))).rowcount
+            fontes[fonte] += 1
+    _V149_FC_STATS["spot_points"] += n
+    _V149_FC_STATS["spot_missing_after"] += len([s for s in missing if s not in got])
+    if n:
+        _FC_STATS["last_collect"] = int(time.time())
+        try:
+            if LEDGER.cache_claim("fc:spot:log", 6 * 3600):
+                log.info(f"🧠 /forecast: Pyth/CoinGecko sem preço neste ciclo — {n} símbolo(s) gravados por "
+                         f"{', '.join(sorted(fontes))}; o histórico do modelo segue ao vivo")
+        except Exception:
+            pass
+    return n
+
+
+def _v149_fc_klines(sym, limit=1000) -> dict:
+    """{hora: preço de abertura} dos candles de 1 h da Binance (par USDT)."""
+    for host in ("https://data-api.binance.vision", "https://api.binance.com"):
+        try:
+            r = requests.get(host + "/api/v3/klines",
+                             params={"symbol": f"{sym}USDT", "interval": "1h", "limit": int(limit)}, timeout=12)
+            if not r.ok:
+                continue
+            rows = r.json()
+        except Exception:
+            continue
+        out = {}
+        for k in rows if isinstance(rows, list) else []:
+            try:
+                t, px = int(float(k[0]) // 1000), float(k[1])
+            except (TypeError, ValueError, IndexError, OverflowError):
+                continue
+            if t > 0 and px > 0 and math.isfinite(px):
+                out[t // 3600] = px
+        if out:
+            return out
+    return {}
+
+
+def _v149_fc_backfill() -> int:
+    """Buraco nas últimas 168 horas é preenchido com candles de 1 h (até ~41 dias), no máximo uma vez a
+    cada 6 h por símbolo; o símbolo preenchido é retreinado em seguida."""
+    if not _fc_ensure():
+        return 0
+    now_h = int(time.time()) // 3600
+    total = 0
+    for sym in _FC_FEEDS:
+        try:
+            cover = _v149_fc_hours_present(sym, now_h - _V149_FC_WINDOW_H + 1, now_h) / float(_V149_FC_WINDOW_H)
+            if cover >= _V149_FC_BACKFILL_COVER or not LEDGER.cache_claim(f"fc:bf:{sym}", 6 * 3600):
+                continue
+            kl = _v149_fc_klines(sym)
+            if not kl:
+                _V149_FC_STATS["backfill_empty"] += 1
+                continue
+            with LEDGER._conn() as c:
+                have = {int(r[0]) for r in c.execute(
+                    "SELECT DISTINCT ts/3600 FROM ml_price_history WHERE symbol=? AND ts>=?",
+                    (sym, min(kl) * 3600)).fetchall()}
+                n = 0
+                for hh in sorted(kl):
+                    if hh in have or hh > now_h:
+                        continue
+                    n += c.execute("INSERT OR IGNORE INTO ml_price_history VALUES (?,?,?)",
+                                   (sym, hh * 3600, round(kl[hh], 8))).rowcount
+            total += n
+            _V149_FC_STATS["backfill_hours"] += n
+            if n:
+                treinado = False
+                try:
+                    treinado = bool(_fc_train(sym))
+                except Exception as e:
+                    log.debug(f"fc retrain {sym}: {e}")
+                log.info(f"🧠 /forecast: {sym} — {n} hora(s) sem preço preenchidas com candles de 1 h da "
+                         f"Binance{'; modelo retreinado' if treinado else ''}")
+        except Exception as e:
+            log.debug(f"fc backfill {sym}: {e}")
+    return total
+
+
+_V149_FC_COLLECT_PREV = _fc_collect
+
+
+def _v149_fc_all_fresh() -> bool:
+    bucket = int(time.time() // 600 * 600)
+    return all(_v149_fc_last(s)[0] >= bucket for s in _FC_FEEDS)
+
+
+def _fc_collect():  # noqa: F811
+    """Com PYTH_API_KEY: Pyth (e CoinGecko para o que faltar), depois as fontes à vista. Sem a chave:
+    fontes à vista primeiro e CoinGecko só para o que elas não cobrirem — a coleta de 10 em 10 min
+    poupa ~4.300 créditos/mês do plano Demo (10 mil/mês), que ficam para /geo-alpha e /sentiment-consensus."""
+    n = 0
+    if PYTH_API_KEY:
+        n += _V149_FC_COLLECT_PREV() or 0
+    try:
+        n += _v149_fc_fill_missing()
+    except Exception as e:
+        log.debug(f"fc fill: {e}")
+    if not PYTH_API_KEY:
+        try:
+            if not _v149_fc_all_fresh():
+                _V149_FC_STATS["coingecko_collect"] += 1
+                n += _V149_FC_COLLECT_PREV() or 0
+            else:
+                _V149_FC_STATS["coingecko_saved"] += 1
+        except Exception as e:
+            log.debug(f"fc collect cg: {e}")
+    try:
+        _v149_fc_backfill()
+    except Exception as e:
+        log.debug(f"fc backfill: {e}")
+    return n
+
+
+# ─── /forecast: parâmetros conferidos e previsão calculada no pré-gate, sem verify/settlement ───
+_V149_PREFLIGHT_PREV = _preflight_param_check
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    out = _V149_PREFLIGHT_PREV(path, check_required)
+    if out is not None or path != "/forecast":
+        return out
+    try:
+        sym, hz = _v149_fc_args()
+        if sym is None:
+            return _v142_param_400(path, "symbol", request.args.get("symbol"), sorted(_FC_FEEDS),
+                                   "one of " + ", ".join(sorted(_FC_FEEDS))
+                                   + " (pairs such as BTC-USD or BTCUSDT accepted)")
+        if hz is None:
+            return _v142_param_400(path, "horizon", request.args.get("horizon"), list(_FC_HORIZONS),
+                                   "one of 6h, 24h, 3d, 7d (24, 1d, 72h, 1w accepted)")
+    except Exception as e:
+        log.debug(f"preflight /forecast: {e}")
+    return None
+
+
+def _v149_forecast_preflight():
+    """A previsão é calculada e congelada neste pedido no pré-gate; sem ela o pedido sai 503 sem
+    verify nem settlement, com o motivo real (histórico parado, buraco na série, modelo em treino)."""
+    path = "/forecast"
+    seen = _v4124_payment_seen(path)
+    if seen is None:
+        return ({"status": "unavailable", "error": "payment_state_unavailable",
+                 "new_payment_required": False, "retry_after_seconds": 30,
+                 "note": ("The local payment state could not be checked safely. Retry "
+                          "this same request and payment payload; do not create a new payment."),
+                 "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+    if seen:
+        return None
+    sym, hz = _v149_fc_args()
+    if sym is None or hz is None:
+        return None
+    h = _FC_HORIZONS[hz]
+    st = _v149_fc_state(sym, h)
+    if st.get("ok"):
+        out = _V149_FC_PREDICT_PREV(sym, h)
+        if out:
+            from flask import g as _g
+            _g.losbeto_fc_pre = {"key": f"{sym}:{hz}", "out": out}
+            return None
+        st = dict(st, ok=False, reason="prediction_failed")
+    _V149_FC_STATS["pregate_refused"] += 1
+    if _v4126_quiet_ok(f"fc:pg:{st.get('reason')}", 600):
+        log.info(f"pré-gate /forecast: {sym} {hz} indisponível ({st.get('reason')}"
+                 + (f", último preço há {st.get('last_point_age_hours')} h" if st.get("last_point_age_hours") else "")
+                 + "); settlement não tentado")
+    return ({"status": "unavailable", "error": "forecast_unavailable", "reason": st.get("reason"),
+             "detail": _v149_fc_reason_text(st), "symbol": sym, "horizon": hz,
+             "charged": False, "settlement_attempted": False,
+             "note": ("No settlement was attempted; the attached payment was not verified or "
+                      "captured. Retry with the same payment once the forecast is back."),
+             "retry_after_seconds": 600, "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+
+
+_v149_forecast_preflight = _v4111_watch_pregate("/forecast", _v149_forecast_preflight)
+_V149_TOPLIST_PF_PREV = _v4124_toplist_preflight
+_V4124_TOPLIST_GATED = frozenset(set(_V4124_TOPLIST_GATED) | {"/forecast"})
+
+
+def _v4124_toplist_preflight(path):  # noqa: F811
+    if path == "/forecast":
+        return _v149_forecast_preflight()
+    return _V149_TOPLIST_PF_PREV(path)
+
+
+_V149_H_FORECAST_PREV = _h_forecast
+
+
+def _v149_forecast():
+    """GET /forecast?symbol=BTC&horizon=24h — usa a previsão congelada no pré-gate deste pedido; sem
+    ela calcula na hora. 503 explica o motivo real e o paid_endpoint não cobra 503."""
+    sym, hz = _v149_fc_args()
+    if sym is None or hz is None:
+        return _V149_H_FORECAST_PREV()
+    from flask import g as _g, has_request_context as _hrc
+    pre = _g.get("losbeto_fc_pre") if _hrc() else None
+    if isinstance(pre, dict) and pre.get("key") == f"{sym}:{hz}" and pre.get("out"):
+        return pre["out"]
+    h = _FC_HORIZONS[hz]
+    out = _fc_predict(sym, h)
+    if out:
+        return out
+    st = _v149_fc_state(sym, h)
+    return ({"error": _v149_fc_reason_text(st), "reason": st.get("reason") or "prediction_failed",
+             "symbol": sym, "horizon": hz, "retry_after_seconds": 600}, 503)
+
+
+_h_forecast = _v149_forecast
+_v4104_rebind("/forecast", _v149_forecast)
+_V149_SNAPSHOT_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V149_SNAPSHOT_PREV()
+    try:
+        syms = {}
+        for sym in _FC_FEEDS:
+            st = _v149_fc_state(sym, 24)
+            syms[sym] = {k: st.get(k) for k in ("ok", "reason", "last_point_age_hours", "coverage_168h")
+                         if st.get(k) is not None}
+        snap["forecast"] = {"ready": sum(1 for v in syms.values() if v.get("ok")), "total": len(syms),
+                            "symbols": syms, "stats": dict(_V149_FC_STATS),
+                            "pyth_key": bool(PYTH_API_KEY)}
+    except Exception as e:
+        log.debug(f"snapshot 149: {e}")
+    return snap
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -57363,4 +57755,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.148.0-FITS — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.149.0-FRESH — fim do arquivo (se esta linha faltar, a copia foi cortada)
