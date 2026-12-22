@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.151.0-PLANS.
+Current release: 48.152.0-VOICE.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.151.0-PLANS"
+VERSION = "48.152.0-VOICE"
 
 
 import ipaddress as _ipaddr_w
@@ -58337,6 +58337,590 @@ def _v145_fleet_mark(qual, now):  # noqa: F811
     return fleet, new
 
 
+# ─── banco que não trava os workers; checkpoint que não segura gravações; vigia do banco; pausa do
+# pré-gate na primeira recusa; voz e arquivos para o agente local ───────────────────────────────────
+# Um pedido 402 grava 5 vezes no SQLite (escada de preço x2, log do pedido, desafio, funil). Com o
+# busy_timeout de 30 s e o LEDGER.lock do processo seguro durante a espera, alguém segurando o banco
+# fazia cada pedido passar de 60 s: o gunicorn matava o worker e os 4 workers ficavam presos. A
+# telemetria desiste em segundos (e é pulada por DB_TELEMETRY_SKIP_S depois de uma desistência), o
+# desafio 402 espera até 3 s, as threads de fundo esperam 5 s (faxina e poda com checkpoint TRUNCATE,
+# 2 s) e o vigia registra quem segurou o banco por mais de DB_WATCH_HOLD_S, com a pilha da thread.
+import contextlib as _v152_ctx
+
+_V152_TL = threading.local()
+_V152_TELEM_MS = _v142_env_int("DB_TELEMETRY_BUSY_MS", 1500, 100, 30000)
+_V152_CHAL_MS = _v142_env_int("DB_CHALLENGE_BUSY_MS", 3000, 100, 30000)
+_V152_CACHE_REQ_MS = _v142_env_int("DB_CACHE_REQUEST_BUSY_MS", 3000, 100, 30000)
+_V152_BG_MS = _v142_env_int("DB_BACKGROUND_BUSY_MS", 5000, 100, 30000)
+_V152_CKPT_MS = _v142_env_int("DB_CHECKPOINT_BUSY_MS", 2000, 100, 30000)
+_V152_SKIP_S = _v142_env_int("DB_TELEMETRY_SKIP_S", 5, 0, 120)
+_V152_HOLD_S = max(1.0, float(os.environ.get("DB_WATCH_HOLD_S", "10") or 10))
+_V152_REQUEST_MS = 30000
+_V152_DB = {"telemetry_dropped": 0, "telemetry_skipped": 0, "challenge_save_failed": 0,
+            "cache_set_failed": 0, "holds_over": 0, "longest_hold_s": 0.0, "last_hold": None,
+            "tx_over": 0, "longest_tx_s": 0.0, "last_tx": None, "locked_until": 0.0,
+            "watch_pid": 0, "watch_checks": 0}
+_V152_CONNS = {}          # id(conexão) -> (conexão, ident da thread, nome da thread)
+_V152_TX_OPEN = {}        # id(conexão) -> desde quando está em transação
+_V152_TX_LOGGED = {}
+_V152_WATCH = {"lock_key": None}
+
+
+def _v152_thread_base_ms() -> int:
+    v = getattr(_V152_TL, "base", None)
+    if v:
+        return int(v)
+    return _V152_REQUEST_MS if threading.current_thread() is threading.main_thread() else _V152_BG_MS
+
+
+def _v152_set_busy(c, ms) -> None:
+    try:
+        c.execute(f"PRAGMA busy_timeout={int(ms)}")
+    except Exception:
+        pass
+
+
+@_v152_ctx.contextmanager
+def _v152_busy(ms):
+    """Durante o bloco, a conexão desta thread espera no máximo `ms` pelo lock do SQLite."""
+    c = None
+    try:
+        c = LEDGER._conn()
+        _v152_set_busy(c, ms)
+    except Exception:
+        c = None
+    try:
+        yield
+    finally:
+        if c is not None:
+            _v152_set_busy(c, _v152_thread_base_ms())
+
+
+def _v152_locked_err(e) -> bool:
+    return isinstance(e, sqlite3.OperationalError) and "locked" in str(e).lower()
+
+
+def _v152_mark_locked():
+    if _V152_SKIP_S > 0:
+        _V152_DB["locked_until"] = time.time() + _V152_SKIP_S
+
+
+def _v152_skip_now() -> bool:
+    return time.time() < float(_V152_DB.get("locked_until") or 0.0)
+
+
+# ─── LEDGER.lock com dono e hora (o vigia sabe quem está segurando) ───────────────────────────
+class _V152Lock:
+    """O mesmo threading.Lock do LEDGER, anotando a thread que segura e desde quando."""
+    __slots__ = ("_l", "owner", "name", "since")
+
+    def __init__(self, inner):
+        self._l, self.owner, self.name, self.since = inner, None, "", 0.0
+
+    def acquire(self, blocking=True, timeout=-1):
+        ok = self._l.acquire(blocking, timeout)
+        if ok:
+            self.owner, self.name, self.since = threading.get_ident(), threading.current_thread().name, time.time()
+        return ok
+
+    def release(self):
+        self.owner, self.since = None, 0.0
+        self._l.release()
+
+    def locked(self):
+        return self._l.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+if not isinstance(getattr(LEDGER, "lock", None), _V152Lock):
+    LEDGER.lock = _V152Lock(LEDGER.lock)
+
+_V152_CONN_PREV = LedgerV10._conn
+
+
+def _v152_conn(self):
+    c = _V152_CONN_PREV(self)
+    if self is LEDGER and id(c) not in _V152_CONNS:
+        if len(_V152_CONNS) >= 128:
+            vivas = {t.ident for t in threading.enumerate()}
+            for k, (_c, tid, _n) in list(_V152_CONNS.items()):
+                if tid not in vivas:
+                    _V152_CONNS.pop(k, None)
+                    _V152_TX_OPEN.pop(k, None)
+        _V152_CONNS[id(c)] = (c, threading.get_ident(), threading.current_thread().name)
+        _v152_set_busy(c, _v152_thread_base_ms())
+    return c
+
+
+LedgerV10._conn = _v152_conn
+
+
+# ─── gravações de telemetria no caminho do pedido: desistem rápido ───────────────────────────
+_V152_LOGREQ_PREV = LedgerV10.log_request
+
+
+def _v152_log_request(self, *a, **kw):
+    if self is not LEDGER:
+        return _V152_LOGREQ_PREV(self, *a, **kw)
+    if _v152_skip_now():
+        _V152_DB["telemetry_skipped"] += 1
+        return False
+    with _v152_busy(_V152_TELEM_MS):
+        ok = _V152_LOGREQ_PREV(self, *a, **kw)
+    if ok is False:
+        _V152_DB["telemetry_dropped"] += 1
+        _v152_mark_locked()
+    return ok
+
+
+LedgerV10.log_request = _v152_log_request
+_V152_FUNNEL_PREV = LedgerV10.funnel_challenge
+
+
+def _v152_funnel_challenge(self, *a, **kw):
+    if self is not LEDGER:
+        return _V152_FUNNEL_PREV(self, *a, **kw)
+    if _v152_skip_now():
+        _V152_DB["telemetry_skipped"] += 1
+        return None
+    with _v152_busy(_V152_TELEM_MS):
+        return _V152_FUNNEL_PREV(self, *a, **kw)
+
+
+LedgerV10.funnel_challenge = _v152_funnel_challenge
+_V152_CHAL_PREV = LedgerV10.challenge_save
+
+
+def _v152_challenge_save(self, *a, **kw):
+    if self is not LEDGER:
+        return _V152_CHAL_PREV(self, *a, **kw)
+    try:
+        with _v152_busy(_V152_CHAL_MS):
+            return _V152_CHAL_PREV(self, *a, **kw)
+    except Exception as e:
+        _V152_DB["challenge_save_failed"] += 1
+        if _v152_locked_err(e):
+            _v152_mark_locked()
+        raise
+
+
+LedgerV10.challenge_save = _v152_challenge_save
+_V152_CACHE_SET_PREV = LedgerV10.cache_set
+
+
+def _v152_cache_set(self, key, value):
+    if self is not LEDGER or not has_request_context():
+        return _V152_CACHE_SET_PREV(self, key, value)
+    try:
+        with _v152_busy(_V152_CACHE_REQ_MS):
+            return _V152_CACHE_SET_PREV(self, key, value)
+    except Exception as e:
+        _V152_DB["cache_set_failed"] += 1
+        if _v152_locked_err(e):
+            _v152_mark_locked()
+        raise
+
+
+LedgerV10.cache_set = _v152_cache_set
+_V152_RLADDER_PREV = _rladder_state
+
+
+def _rladder_state(ip, path):  # noqa: F811
+    """Contador da escada de preço por IP: telemetria; com o banco travado vale 1 visita."""
+    if _v152_skip_now():
+        _V152_DB["telemetry_skipped"] += 1
+        return 1, False
+    t0 = time.time()
+    with _v152_busy(_V152_TELEM_MS):
+        out = _V152_RLADDER_PREV(ip, path)
+    if out == (1, False) and time.time() - t0 >= _V152_TELEM_MS / 1000.0 * 0.9:
+        _V152_DB["telemetry_dropped"] += 1
+        _v152_mark_locked()
+    return out
+
+
+# ─── faxina e poda: o checkpoint TRUNCATE espera leitores com as gravações bloqueadas ─────────
+# (no SQLite, enquanto o TRUNCATE aguarda um leitor aberto, nenhuma gravação entra).
+_V152_HYGIENE_PREV = _v142_db_hygiene
+
+
+def _v142_db_hygiene():  # noqa: F811
+    with _v152_busy(_V152_CKPT_MS):
+        return _V152_HYGIENE_PREV()
+
+
+_V152_PRUNE_LOOP_PREV = ledger_prune_loop
+
+
+def ledger_prune_loop():  # noqa: F811
+    _V152_TL.base = _V152_CKPT_MS
+    try:
+        _v152_set_busy(LEDGER._conn(), _V152_CKPT_MS)
+    except Exception:
+        pass
+    return _V152_PRUNE_LOOP_PREV()
+
+
+_V152_HYG_LOOP_PREV = _v142_hygiene_loop
+
+
+def _v142_hygiene_loop():  # noqa: F811
+    _V152_TL.base = _V152_CKPT_MS
+    return _V152_HYG_LOOP_PREV()
+
+
+# ─── vigia do banco: quem segurou o LEDGER.lock ou uma transação de escrita por muito tempo ───
+def _v152_stack(tid) -> str:
+    """Onde a thread está agora: as funções deste arquivo (até 6) e, se ela estiver parada fora
+    dele (rede, SSL, SQLite, outra biblioteca), as 3 chamadas mais internas."""
+    try:
+        f = sys._current_frames().get(tid)
+        if f is None:
+            return "?"
+        me = os.path.basename(__file__)
+        tudo = traceback.extract_stack(f)
+        nossas = [f"{fr.name}:{fr.lineno}" for fr in tudo if os.path.basename(fr.filename) == me]
+        txt = " > ".join(nossas[-6:])
+        fora = []
+        for fr in reversed(tudo):
+            if os.path.basename(fr.filename) == me:
+                break
+            fora.append(f"{os.path.basename(fr.filename)}:{fr.name}:{fr.lineno}")
+        if fora:
+            txt = (txt + " ⟶ " if txt else "") + " > ".join(reversed(fora[:3]))
+        return txt or "?"
+    except Exception:
+        return "?"
+
+
+def _v152_watch_once(now=None) -> None:
+    now = time.time() if now is None else now
+    _V152_DB["watch_checks"] += 1
+    L = getattr(LEDGER, "lock", None)
+    if isinstance(L, _V152Lock) and L.owner is not None and L.since:
+        held = now - L.since
+        if held >= _V152_HOLD_S:
+            key = (L.owner, L.since)
+            _V152_DB["longest_hold_s"] = max(float(_V152_DB["longest_hold_s"]), round(held, 1))
+            if _V152_WATCH["lock_key"] != key:
+                _V152_WATCH["lock_key"] = key
+                st = _v152_stack(L.owner)
+                _V152_DB["holds_over"] += 1
+                _V152_DB["last_hold"] = {"held_s": round(held, 1), "thread": L.name, "stack": st,
+                                         "ts": int(now), "pid": os.getpid()}
+                log.warning(f"🔒 banco: o lock do LEDGER está com a thread {L.name} há {held:.0f}s "
+                            f"(pid {os.getpid()}) — {st}")
+    for k, (c, tid, tname) in list(_V152_CONNS.items()):
+        try:
+            aberta = bool(c.in_transaction)
+        except Exception:
+            _V152_CONNS.pop(k, None)
+            _V152_TX_OPEN.pop(k, None)
+            continue
+        if not aberta:
+            _V152_TX_OPEN.pop(k, None)
+            continue
+        t0 = _V152_TX_OPEN.setdefault(k, now)
+        dur = now - t0
+        if dur >= _V152_HOLD_S:
+            _V152_DB["longest_tx_s"] = max(float(_V152_DB["longest_tx_s"]), round(dur, 1))
+            if _V152_TX_LOGGED.get(k) != t0:
+                _V152_TX_LOGGED[k] = t0
+                st = _v152_stack(tid)
+                _V152_DB["tx_over"] += 1
+                _V152_DB["last_tx"] = {"open_s": round(dur, 1), "thread": tname, "stack": st,
+                                       "ts": int(now), "pid": os.getpid()}
+                log.warning(f"🔒 banco: transação de escrita aberta há {dur:.0f}s na thread {tname} "
+                            f"(pid {os.getpid()}) — {st}")
+
+
+def _v152_watch_loop():
+    while True:
+        try:
+            _v152_watch_once()
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+
+def _v152_watch_start():
+    if _V152_DB.get("watch_pid") == os.getpid():
+        return
+    _V152_DB["watch_pid"] = os.getpid()
+    try:
+        threading.Thread(target=_v152_watch_loop, daemon=True, name="v152-db-watch").start()
+    except Exception as e:
+        log.debug(f"vigia do banco: {e}")
+
+
+_V152_POSTFORK_PREV = post_fork_boot
+
+
+def post_fork_boot():  # noqa: F811
+    first = not _POSTFORK_DONE
+    if first:
+        _V152_CONNS.clear()
+        _V152_TX_OPEN.clear()
+    _V152_POSTFORK_PREV()
+    if first:
+        _v152_watch_start()
+
+
+def _v152_db_section() -> dict:
+    out = {k: v for k, v in _V152_DB.items() if k not in ("locked_until",)}
+    out["locked_now"] = _v152_skip_now()
+    out["busy_ms"] = {"telemetry": _V152_TELEM_MS, "challenge": _V152_CHAL_MS, "cache_in_request": _V152_CACHE_REQ_MS,
+                      "background": _V152_BG_MS, "checkpoint": _V152_CKPT_MS, "request_default": _V152_REQUEST_MS}
+    out["watch_hold_s"] = _V152_HOLD_S
+    out["note"] = ("numbers are per worker (this process); holders over watch_hold_s are logged with the thread "
+                   "stack as '🔒 banco'")
+    return out
+
+
+# ─── /geo-alpha: sem leitura boa há mais de 1 h, a primeira recusa já tira da vitrine ─────────
+# A recusa do pré-gate do /geo-alpha só acontece quando a CoinGecko falha E não há leitura boa da
+# última hora: a fonte está fora há tempo. Com a regra geral (3 recusas em 30 min) o produto seguia
+# na vitrine e cada indexador que passava levava 503 — o da AgentCash para na primeira falha.
+_V152_PREGATE_FIRST = frozenset(p.strip() for p in os.environ.get("PREGATE_PAUSE_FIRST", "/geo-alpha").split(",")
+                                if p.strip().startswith("/"))
+_V152_PREGATE_PREV = _v4111_pregate_record
+
+
+def _v4111_pregate_record(path, failed):  # noqa: F811
+    _V152_PREGATE_PREV(path, failed)
+    if not failed or path not in _V152_PREGATE_FIRST:
+        return
+    try:
+        if path in (_ops_paused() or {}):
+            return
+    except Exception:
+        return
+    reason = ("pré-gate recusou o pagamento: a fonte obrigatória está fora e não há leitura boa da "
+              "última hora (nada foi cobrado)")
+    try:
+        applied, _msg = _ops_pause(path, reason, "pregate-watch")
+    except Exception as e:
+        log.debug(f"pausa do pré-gate {path}: {e}")
+        return
+    if applied:
+        log.warning(f"⏸ {path} saiu da vitrine na primeira recusa do pré-gate (fonte fora há mais de 1 h); "
+                    f"a sonda do ops traz de volta quando entregar")
+        try:
+            LEDGER.cache_set("pregate:" + path, {"fails": [], "paused_at": int(time.time())})
+        except Exception:
+            pass
+        if TG_BOT and TG_CHAT:
+            txt = (f"⏸ *AUTO-PAUSA (pré-gate)*\n\n`{path}` saiu da vitrine: {TelegramBot.esc(reason)}.\n"
+                   f"Compradores recebem 503 grátis e o endpoint some dos catálogos (indexadores não param "
+                   f"mais nele). Sonda automática em {OPS_PAUSE_COOLDOWN_S // 60} min; retoma sozinho se entregar.")
+            try:
+                threading.Thread(target=TG_BOT.send, args=(TG_CHAT, txt),
+                                 kwargs={"buttons": [[{"text": "▶ Retomar agora",
+                                                       "callback_data": f"/ops resume {path}"}]]},
+                                 daemon=True).start()
+            except Exception:
+                pass
+
+
+# ─── voz e arquivos para o agente local: envio (voz, documento, áudio, foto) e transcrição ─────
+_V152_UPLOAD_KINDS = {"voice": ("sendVoice", "voice"), "audio": ("sendAudio", "audio"),
+                      "document": ("sendDocument", "document"), "photo": ("sendPhoto", "photo")}
+_V152_UPLOAD_MAX = _v142_env_int("AGENT_UPLOAD_MAX_MB", 2, 1, 20) * 1024 * 1024
+_V152_STT_MODEL = (os.environ.get("STT_MODEL", "whisper-large-v3-turbo") or "whisper-large-v3-turbo").strip()
+_V152_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+_V152_VOICE = {"uploads": 0, "upload_failed": 0, "stt": 0, "stt_failed": 0, "stt_seconds": 0.0}
+
+
+def _v152_tg_upload_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    if not (TG_TOKEN and TG_CHAT):
+        return jsonify({"ok": False, "error": "telegram_not_configured"}), 503
+    kind = str(request.form.get("kind") or "document").strip().lower()
+    if kind not in _V152_UPLOAD_KINDS:
+        return jsonify({"ok": False, "error": "kind_invalid", "kinds": sorted(_V152_UPLOAD_KINDS)}), 400
+    f = request.files.get("file")
+    if f is None:
+        return jsonify({"ok": False, "error": "file_required"}), 400
+    data = f.read(_V152_UPLOAD_MAX + 1)
+    if not data:
+        return jsonify({"ok": False, "error": "empty_file"}), 400
+    if len(data) > _V152_UPLOAD_MAX:
+        return jsonify({"ok": False, "error": "file_too_large", "limit_bytes": _V152_UPLOAD_MAX}), 413
+    metodo, campo = _V152_UPLOAD_KINDS[kind]
+    nome = re.sub(r"[^A-Za-z0-9._\-]", "_", str(f.filename or f"{kind}.bin"))[:120] or f"{kind}.bin"
+    mime = str(f.mimetype or "application/octet-stream")[:80]
+    form = {"chat_id": TG_CHAT}
+    caption = str(request.form.get("caption") or "")[:1024]
+    pm = str(request.form.get("parse_mode") or "HTML")
+    if caption:
+        form["caption"] = caption
+        if pm in ("HTML", "Markdown", "MarkdownV2"):
+            form["parse_mode"] = pm
+    try:
+        rt = int(request.form.get("reply_to") or 0)
+    except (TypeError, ValueError):
+        rt = 0
+    if rt > 0:
+        form["reply_parameters"] = json.dumps({"message_id": rt, "allow_sending_without_reply": True})
+    if kind == "voice":
+        try:
+            dur = int(float(request.form.get("duration") or 0))
+            if dur > 0:
+                form["duration"] = str(dur)
+        except (TypeError, ValueError):
+            pass
+
+    def _enviar(campos):
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{metodo}", data=campos,
+                          files={campo: (nome, data, mime)}, timeout=90)
+        js = r.json() if r.content else {}
+        return r, (js if isinstance(js, dict) else {})
+
+    try:
+        r, js = _enviar(form)
+        if not js.get("ok") and caption and "parse" in str(js.get("description") or "").lower():
+            form.pop("parse_mode", None)
+            r, js = _enviar(form)
+    except Exception as e:
+        _V152_VOICE["upload_failed"] += 1
+        return jsonify({"ok": False, "error": type(e).__name__}), 502
+    if not js.get("ok"):
+        _V152_VOICE["upload_failed"] += 1
+        desc = str(js.get("description") or f"HTTP {getattr(r, 'status_code', '?')}").replace(TG_TOKEN, "***")
+        return jsonify({"ok": False, "error": desc[:160]}), 502
+    mid = (js.get("result") or {}).get("message_id")
+    if mid is not None:
+        _v146_msgs_add(mid)
+    _V152_VOICE["uploads"] += 1
+    _V146_TG_STATS["sent"] = _V146_TG_STATS.get("sent", 0) + 1
+    return jsonify({"ok": True, "message_id": mid, "kind": kind, "bytes": len(data)})
+
+
+def _v152_tg_bytes(fid):
+    """(bytes, nome, erro) de um arquivo do Telegram pelo file_id."""
+    res, err = _v146_tg_api("getFile", {"file_id": fid}, 20)
+    if err or not isinstance(res, dict) or not res.get("file_path"):
+        return None, "", err or "telegram_sem_arquivo"
+    if int(res.get("file_size") or 0) > _V150_MEDIA_MAX:
+        return None, "", "file_too_large"
+    caminho = str(res["file_path"])
+    try:
+        r = requests.get(f"https://api.telegram.org/file/bot{TG_TOKEN}/{caminho}", timeout=60, stream=True)
+        if r.status_code != 200:
+            return None, "", f"telegram_http_{r.status_code}"
+        corpo = b""
+        for pedaco in r.iter_content(65536):
+            corpo += pedaco
+            if len(corpo) > _V150_MEDIA_MAX:
+                return None, "", "file_too_large"
+    except Exception as e:
+        return None, "", type(e).__name__
+    return corpo, caminho.rsplit("/", 1)[-1][:120], ""
+
+
+def _v152_stt_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    if not GROQ_KEY:
+        return jsonify({"error": "stt_unavailable", "detail": "GROQ_API_KEY is not set on the node"}), 503
+    body = request.get_json(silent=True) if request.is_json else None
+    body = body if isinstance(body, dict) else {}
+    lang = re.sub(r"[^a-z]", "", str(body.get("language") or request.form.get("language") or "pt").lower())[:5] or "pt"
+    up = request.files.get("file")
+    if up is not None:
+        data = up.read(_V152_UPLOAD_MAX + 1)
+        nome = re.sub(r"[^A-Za-z0-9._\-]", "_", str(up.filename or "audio.ogg"))[:120] or "audio.ogg"
+        if len(data) > _V152_UPLOAD_MAX:
+            return jsonify({"error": "file_too_large", "limit_bytes": _V152_UPLOAD_MAX}), 413
+    else:
+        fid = str(body.get("file_id") or request.args.get("file_id") or "").strip()
+        if not _V150_FILE_ID_RE.match(fid):
+            return jsonify({"error": "file_id_invalid"}), 400
+        if not TG_TOKEN:
+            return jsonify({"error": "telegram_not_configured"}), 503
+        data, nome, err = _v152_tg_bytes(fid)
+        if err:
+            return jsonify({"error": err}), (413 if err == "file_too_large" else 502)
+    if not data:
+        return jsonify({"error": "empty_audio"}), 400
+    if "." not in nome:
+        nome += ".ogg"
+    nome = nome.rsplit(".", 1)[0] + "." + nome.rsplit(".", 1)[1].replace("oga", "ogg").replace("opus", "ogg")
+    t0 = time.time()
+    try:
+        r = requests.post(_V152_STT_URL, headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                          data={"model": _V152_STT_MODEL, "language": lang, "response_format": "json",
+                                "temperature": "0"},
+                          files={"file": (nome, data, "audio/ogg")}, timeout=90)
+        js = r.json() if r.content else {}
+    except Exception as e:
+        _V152_VOICE["stt_failed"] += 1
+        return jsonify({"error": type(e).__name__}), 502
+    dt = round(time.time() - t0, 2)
+    if r.status_code != 200 or not isinstance(js, dict) or "text" not in js:
+        _V152_VOICE["stt_failed"] += 1
+        e = js.get("error") if isinstance(js, dict) else None
+        e = (e.get("message") if isinstance(e, dict) else e) or f"HTTP {r.status_code}"
+        return jsonify({"error": str(e).replace(GROQ_KEY, "***")[:200], "provider": "groq"}), 502
+    _V152_VOICE["stt"] += 1
+    _V152_VOICE["stt_seconds"] = round(_V152_VOICE["stt_seconds"] + dt, 2)
+    log.info(f"🎙 voz do operador transcrita para o agente ({len(data)} bytes, {dt}s, {_V152_STT_MODEL})")
+    return jsonify({"text": str(js.get("text") or "").strip(), "language": lang, "model": _V152_STT_MODEL,
+                    "provider": "groq", "seconds": dt, "bytes": len(data)})
+
+
+for _v152_rule, _v152_name, _v152_view in (("/ops/agent/tg/upload", "v152_agent_tg_upload", _v152_tg_upload_view),
+                                           ("/ops/agent/stt", "v152_agent_stt", _v152_stt_view)):
+    if _v152_name not in app.view_functions:
+        app.add_url_rule(_v152_rule, _v152_name, _v152_view, methods=["POST"])
+
+_V152_INFO_PREV = _v146_tg_info_view
+
+
+def _v152_tg_info_view():
+    r = _V152_INFO_PREV()
+    try:
+        resp = r[0] if isinstance(r, tuple) else r
+        if getattr(resp, "status_code", 200) == 200:
+            js = resp.get_json(silent=True)
+            if isinstance(js, dict):
+                js["upload"] = {"route": "/ops/agent/tg/upload", "kinds": sorted(_V152_UPLOAD_KINDS),
+                                "max_bytes": _V152_UPLOAD_MAX}
+                js["stt"] = {"route": "/ops/agent/stt", "available": bool(GROQ_KEY), "provider": "groq",
+                             "model": _V152_STT_MODEL}
+                js["voice_stats"] = dict(_V152_VOICE)
+                out = jsonify(js)
+                out.headers["Cache-Control"] = "no-store"
+                return out
+    except Exception:
+        pass
+    return r
+
+
+app.view_functions["v146_agent_tg_info"] = _v152_tg_info_view
+_V152_SNAP_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    out = _V152_SNAP_PREV()
+    try:
+        out["db"] = _v152_db_section()
+        out["voice"] = {"stt_available": bool(GROQ_KEY), "upload_route": True, **_V152_VOICE}
+    except Exception as e:
+        out["db"] = {"error": str(e)[:120]}
+    return out
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -58362,4 +58946,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.151.0-PLANS — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.152.0-VOICE — fim do arquivo (se esta linha faltar, a copia foi cortada)
