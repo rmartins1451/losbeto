@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.150.0-LINK.
+Current release: 48.151.0-PLANS.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.150.0-LINK"
+VERSION = "48.151.0-PLANS"
 
 
 import ipaddress as _ipaddr_w
@@ -58137,6 +58137,206 @@ if "v150_agent_tg_file" not in app.view_functions:
     app.add_url_rule("/ops/agent/tg/file", "v150_agent_tg_file", _v150_tg_file_view, methods=["GET"])
 
 
+# ─── 48.151: a foto do agente montada em segundo plano volta a trazer a saúde do nó; carteiras da
+# casa pagam na blockchain em vez de gastar plano por SIGN-IN-WITH-X; os planos entram na foto do
+# agente; robô de catálogo que troca de IP não vira "lead quente" ────────────────────────────────
+# Na 48.150 a foto passou a ser remontada numa thread, fora de pedido do Flask. A seção "health"
+# chama a rota de saúde (jsonify), que precisa do contexto da aplicação: em segundo plano ela virava
+# {"error": "Working outside of application context"}, e o agente lia "IA do nó FORA ()",
+# premium_ready=None e fontes "?" com a IA e as fontes no ar.
+def _v151_health_json() -> dict:
+    fn = app.view_functions.get("health_providers") or health_providers
+    r = fn()
+    if isinstance(r, tuple):
+        r = r[0]
+    js = r.get_json(silent=True) if hasattr(r, "get_json") else r
+    return js if isinstance(js, dict) else {"error": "health sem JSON"}
+
+
+def _v151_ctx():
+    """Contexto de pedido para montar a foto fora de um pedido (thread de segundo plano)."""
+    base = (_public_base() or "https://api.losbeto.xyz").rstrip("/")
+    return app.test_request_context("/ops/agent/snapshot", base_url=base)
+
+
+_V151_SNAP_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    from flask import has_request_context
+    if not has_request_context():
+        with _v151_ctx():
+            return _v145_agent_snapshot()
+    out = _V151_SNAP_PREV()
+    h = out.get("health")
+    if not isinstance(h, dict) or "error" in h or "ai" not in h:
+        try:
+            out["health"] = _v151_health_json()
+        except Exception as e:
+            out["health"] = {"error": str(e)[:120]}
+    try:
+        out["plans"] = _v151_plans()
+    except Exception as e:
+        out["plans"] = {"error": str(e)[:120]}
+    return out
+
+
+def _v150_snap_bg():  # noqa: F811
+    try:
+        with _v151_ctx():
+            _v150_snap_build()
+        _V150_SNAP_STATS["background"] += 1
+    except Exception as e:
+        log.debug(f"foto do agente (segundo plano): {e}")
+
+
+# ─── planos na foto do agente: o que está à venda, quem comprou e quem está usando ─────────────
+def _v151_plans() -> dict:
+    now = int(time.time())
+    casa = {str(w).lower() for w in (_self_pay_wallets() or ())}
+    offers = []
+    for ep, cfg in CREDIT_PLANS.items():
+        if ep not in BASE_PRICES:
+            continue
+        preco = _charged_price(ep, None)
+        offers.append({"endpoint": ep, "plan": cfg.get("plan"),
+                       "price_usdc": round(float(preco if preco is not None else cfg.get("anchor_price") or 0), 4),
+                       "credit_usd": cfg.get("balance_usd"), "unlimited": float(cfg.get("balance_usd") or 0) < 0,
+                       "ttl_days": cfg.get("ttl_days"), "bonus": cfg.get("bonus"),
+                       "sellable": bool(_sellable_now(ep))})
+    eps = [o["endpoint"] for o in offers]
+    vendas = {ep: {"organic_tx": 0, "organic_usdc": 0.0, "operator_tx": 0} for ep in eps}
+    ativos = {"organic": 0, "house": 0, "unknown": 0}
+    usados = {"organic": 0, "house": 0, "unknown": 0}
+    saldo = {"organic": 0.0, "house": 0.0, "unknown": 0.0}
+    with LEDGER._conn() as c:
+        if eps:
+            ph = ",".join("?" * len(eps))
+            rows = c.execute(f"SELECT endpoint, amount, payer, source, tx_sig FROM revenue "
+                             f"WHERE ts>? AND endpoint IN ({ph})", [now - 30 * 86400] + eps).fetchall()
+            for ep, amt, payer, src, tx in rows:
+                d = vendas.get(ep)
+                if d is None:
+                    continue
+                if classify_payer(payer or "", src or "", tx or "") == "organic":
+                    d["organic_tx"] += 1
+                    d["organic_usdc"] = round(d["organic_usdc"] + float(amt or 0), 4)
+                else:
+                    d["operator_tx"] += 1
+        krows = c.execute("SELECT payer, plan, balance_usd, expires, calls_used FROM api_keys "
+                          "WHERE expires IS NULL OR expires>?", (now,)).fetchall()
+    planos_ativos = Counter()
+    for payer, plan, bal, _exp, calls in krows:
+        p = str(payer or "").lower()
+        quem = "unknown" if not p or p in ("credits", "partner", "unknown") else ("house" if p in casa else "organic")
+        ativos[quem] += 1
+        usados[quem] += int(calls or 0)
+        if bal is not None and float(bal) > 0:
+            saldo[quem] = round(saldo[quem] + float(bal), 4)
+        if quem == "organic":
+            planos_ativos[str(plan or "?")] += 1
+    return {"offers": offers, "sales_30d": vendas,
+            "active_keys": ativos, "active_keys_organic_by_plan": dict(planos_ativos),
+            "calls_used_active_keys": usados, "credit_left_usd": saldo,
+            "siwx_this_worker": dict(_V147_SIWX_STATS),
+            "siwx_house_uses_plans": _V151_SIWX_HOUSE,
+            "public_offers": f"{_public_base()}/plans"}
+
+
+# ─── carteira da casa não gasta plano por SIGN-IN-WITH-X ──────────────────────────────────────
+# O indexador do operador paga cada endpoint para gerar liquidação na blockchain (é o que mantém
+# a listagem no Bazaar). Quando a carteira dele tem um plano, o cliente x402 manda SIGN-IN-WITH-X e
+# o nó servia a chamada pelo crédito do plano: sem liquidação, o indexador marcava
+# "settled_uncertain" e parava na primeira chamada. Carteira da casa (OPERATOR_WALLETS,
+# BUYER_WALLETS, /casa) agora paga normalmente; SIWX_HOUSE_PLANS=1 devolve o comportamento antigo.
+_V151_SIWX_HOUSE = os.environ.get("SIWX_HOUSE_PLANS", "0").strip() == "1"
+_V151_SIWX_KEY_PREV = _v147_siwx_key
+
+
+def _v147_siwx_key(path):  # noqa: F811
+    key = _V151_SIWX_KEY_PREV(path)
+    if not key or _V151_SIWX_HOUSE:
+        return key
+    from flask import g as _g
+    s = _g.get("losbeto_siwx") or {}
+    w = str(s.get("wallet") or "")
+    try:
+        casa = bool(w) and w.lower() in {str(x).lower() for x in (_self_pay_wallets() or ())}
+    except Exception:
+        casa = False
+    if not casa:
+        return key
+    _g.pop("losbeto_siwx", None)
+    _g.losbeto_siwx_state = {"status": "house_wallet_pays_onchain", "wallet": w}
+    _V147_SIWX_STATS["granted"] -= 1
+    _V147_SIWX_STATS["house_pays_onchain"] += 1
+    return None
+
+
+_V151_SIWX_EXPLAIN_PREV = _v147_siwx_explain
+
+
+def _v147_siwx_explain(st):  # noqa: F811
+    if (st or {}).get("status") == "house_wallet_pays_onchain":
+        return {"status": "house_wallet_pays_onchain", "wallet": st.get("wallet"),
+                "message": ("This is one of the operator's own wallets: its plan is not used through "
+                            "SIGN-IN-WITH-X, so the call settles on-chain like any buyer's. Pay with "
+                            "PAYMENT-SIGNATURE."),
+                "how": "SIWX_HOUSE_PLANS=1 on the node lets house wallets spend their plans by sign-in."}
+    return _V151_SIWX_EXPLAIN_PREV(st)
+
+
+# ─── alerta de lead: robô de catálogo que troca de IP ou de versão do navegador ────────────────
+# A frota é marcada quando vários atores varrem o mesmo conjunto na mesma janela. Duas horas
+# depois o mesmo robô volta sozinho, com outro IP (ou outra versão no User-Agent), varrendo o mesmo
+# roteiro — e virava "🔥 LEAD QUENTE". O roteiro da frota fica guardado por LEAD_FLEET_UA_S; um ator
+# sozinho que repete esse roteiro (Jaccard ≥ LEAD_FLEET_JACCARD, 8+ endpoints) é robô.
+_V151_ROUTES_KEY = "lead:fleet:routes:v151"
+_V151_ROUTE_MIN_EPS = max(3, _v4133_env_int("LEAD_FLEET_ROUTE_MIN_EPS", 8))
+_V151_FLEET_MARK_PREV = _v145_fleet_mark
+
+
+def _v151_routes() -> list:
+    ttl = int(LEAD_FLEET_UA_S or 86400)
+    try:
+        r = LEDGER.cache_get(_V151_ROUTES_KEY, ttl)
+    except Exception:
+        r = None
+    now = time.time()
+    return [x for x in (r if isinstance(r, list) else [])
+            if isinstance(x, dict) and now - float(x.get("ts") or 0) < ttl and x.get("eps")]
+
+
+def _v145_fleet_mark(qual, now):  # noqa: F811
+    fleet, new = _V151_FLEET_MARK_PREV(qual, now)
+    try:
+        rotas = _v151_routes()
+        conhecidos = set((fleet or {}).get("actor") or {})
+        mudou_rotas = mudou_frota = False
+        for (ip, ua), eps in qual.items():
+            if _v145_actor_id(ip, ua) in conhecidos and len(eps) >= _V151_ROUTE_MIN_EPS:
+                rotas.append({"eps": sorted(eps)[:300], "ts": now})
+                mudou_rotas = True
+        for (ip, ua), eps in qual.items():
+            aid = _v145_actor_id(ip, ua)
+            if aid in conhecidos or len(eps) < _V151_ROUTE_MIN_EPS:
+                continue
+            if any(_v145_jaccard(set(eps), set(r.get("eps") or ())) >= LEAD_FLEET_JACCARD for r in rotas):
+                fleet["actor"][aid] = now
+                conhecidos.add(aid)
+                mudou_frota = True
+                if all(u != ua for u, _w in new):
+                    new.append((ua, "o mesmo roteiro de uma frota de robôs vista nas últimas horas"))
+        if mudou_rotas:
+            LEDGER.cache_set(_V151_ROUTES_KEY, rotas[-40:])
+        if mudou_frota:
+            _v145_fleet_save(fleet)
+            _V145_FLEET["mtime"] = -1.0
+    except Exception as e:
+        log.debug(f"lead fleet routes: {e}")
+    return fleet, new
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -58162,4 +58362,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.150.0-LINK — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.151.0-PLANS — fim do arquivo (se esta linha faltar, a copia foi cortada)
