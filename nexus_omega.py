@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.152.0-VOICE.
+Current release: 48.153.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.152.0-VOICE"
+VERSION = "48.153.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -58921,6 +58921,261 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return out
 
 
+# ─── áudio, foto e arquivo do dono chegam ao agente local; IA reserva do nó para o agente; alerta de
+# lead quente uma vez por janela no nó inteiro ───────────────────────────────────────────────────────
+# O laço do Telegram entrega à caixa do agente local a mensagem do dono que não tem texto (áudio, foto,
+# documento, vídeo), com o aviso de agente offline de sempre; sem agente conectado, o dono recebe um
+# aviso curto. Mensagem com texto segue a cadeia de tratamento de sempre.
+_V153 = {"media_in": 0, "media_relayed": 0, "media_no_agent": 0,
+         "llm_calls": 0, "llm_fail": 0, "llm_blocked": 0, "llm_chars_in": 0, "llm_chars_out": 0,
+         "llm_last_provider": None, "llm_last_s": None, "llm_last_ts": None,
+         "lead_dup_blocked": 0}
+_V153_TL = threading.local()
+
+
+def _v153_tg_media(bot, msg) -> bool:
+    """Mensagem sem texto do dono (áudio, foto, documento, vídeo): vai para o agente local."""
+    media = _v150_midia(msg)
+    if not media or not _v4126_tg_owner(msg.get("chat")):
+        return False
+    _V153["media_in"] += 1
+    if _V146_RELAY_ON and _V145_AGENT_ON and _v146_agent_seen_ts():
+        ok = bool(_v146_relay(bot, msg, "midia"))
+        if ok:
+            _V153["media_relayed"] += 1
+        return ok
+    _V153["media_no_agent"] += 1
+    log.info(f"📨 TG in: {media.get('type')} do dono sem agente local conectado")
+    try:
+        if LEDGER.cache_claim("tg:media:no-agent", 600):
+            chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+            bot.send(chat.get("id"),
+                     "📎 Recebi, mas quem ouve áudio e lê foto e arquivo é a Sentinela (o agente local no "
+                     "seu PC), e ela ainda não se conectou a este nó. Mande por texto ou ligue a Sentinela.",
+                     parse_mode=None)
+    except Exception as e:
+        log.debug(f"aviso de mídia sem agente: {e}")
+    return False
+
+
+def _v153_tg_poll(self):
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{self.token}/getUpdates",
+            params={"offset": self.last_update + 1, "timeout": 30}, timeout=35)
+        if not r.ok:
+            _tg5xx = 500 <= int(r.status_code) <= 599
+            self._poll_net_errs = (getattr(self, "_poll_net_errs", 0) + 1) if _tg5xx else 0
+            (log.info if (_tg5xx and self._poll_net_errs < 3) else log.warning)(
+                f"TG getUpdates HTTP {r.status_code}: {r.text[:120]}")
+            time.sleep(5)
+            return
+        self._poll_net_errs = 0
+        _us = r.json().get("result", [])
+        if _us:
+            try:
+                _types = [next((k for k in u if k != "update_id"), "?")
+                          for u in _us]
+                log.info(f"📨 TG poll: {len(_us)} update(s): "
+                         f"{','.join(_types)}")
+            except Exception:
+                pass
+        for u in _us:
+            self.last_update = u["update_id"]
+            if "callback_query" in u:
+                self._handle_button(u["callback_query"])
+                continue
+            msg = u.get("message")
+            if not msg:
+                continue
+            if "text" not in msg:
+                try:
+                    _v153_tg_media(self, msg)
+                except Exception as e:
+                    log.warning(f"tg mídia → agente: {e}")
+                continue
+            self._handle(msg)
+    except Exception as e:
+        _net = isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+        self._poll_net_errs = (getattr(self, "_poll_net_errs", 0) + 1) if _net else 0
+        (log.info if (_net and self._poll_net_errs < 3) else log.warning)(
+            f"TG poll: {str(e).replace(self.token, '***')}"
+            + (f" (falha de rede nº {self._poll_net_errs} seguida)" if _net else ""))
+        time.sleep(5)
+
+
+TelegramBot.poll = _v153_tg_poll
+
+# IA reserva para o agente local: quando o LM Studio do PC está fechado ou sem modelo, a Sentinela
+# conversa e investiga pela cadeia de IA do próprio nó (Groq, depois Gemini). Rota com o token do
+# agente, teto de AGENT_LLM_MAX_H pedidos por hora em cada worker, prompt de até AGENT_LLM_MAX_CHARS
+# caracteres; o log registra só tamanhos e o provedor, nunca o texto.
+_V153_LLM_MAX_H = _v142_env_int("AGENT_LLM_MAX_H", 60, 1, 2000)
+_V153_LLM_MAX_CHARS = _v142_env_int("AGENT_LLM_MAX_CHARS", 48000, 4000, 400000)
+_V153_LLM_USO = deque()
+_V153_LLM_LOCK = threading.Lock()
+_V153_ROTULOS = {"system": "INSTRUÇÕES", "assistant": "ASSISTENTE (resposta anterior)", "user": "USUÁRIO"}
+_V153_MARK_PREV = _llm_mark
+
+
+def _llm_mark(provider: str, ok: bool, detail: str = "") -> None:  # noqa: F811
+    if ok:
+        _V153_TL.prov = provider
+    return _V153_MARK_PREV(provider, ok, detail)
+
+
+def _v153_prompt(msgs, idioma, json_mode):
+    partes = []
+    for m in msgs[-60:]:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = "\n".join(str(p.get("text") or "") for p in c
+                          if isinstance(p, dict) and p.get("type") in (None, "text"))
+        c = str(c or "").strip()
+        if not c:
+            continue
+        partes.append(f"[{_V153_ROTULOS.get(str(m.get('role') or 'user').lower(), 'USUÁRIO')}]\n{c}")
+    if not partes:
+        return ""
+    prompt = "\n\n".join(partes)
+    if len(prompt) > _V153_LLM_MAX_CHARS:
+        cab = partes[0][:_V153_LLM_MAX_CHARS // 3]
+        prompt = (cab + "\n\n[… parte do meio cortada para caber …]\n\n"
+                  + prompt[-(_V153_LLM_MAX_CHARS - len(cab) - 60):])
+    fim = (f"\n\n[Responda agora, como a ASSISTENTE, à última mensagem do USUÁRIO.] "
+           f"Respond ONLY in {idioma}.")
+    if json_mode:
+        fim += " Output ONLY one valid JSON object, with no text before or after it."
+    return prompt + fim
+
+
+def _v153_agent_llm_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return jsonify({"error": "messages_required"}), 400
+    idioma = re.sub(r"[^\w ()\-]", "", str(body.get("language") or "Brazilian Portuguese (pt-BR)"))[:48]
+    prompt = _v153_prompt(msgs, idioma or "Brazilian Portuguese (pt-BR)", bool(body.get("json")))
+    if not prompt:
+        return jsonify({"error": "messages_without_text"}), 400
+    try:
+        mt = max(64, min(int(body.get("max_tokens") or 900), 4000))
+    except (TypeError, ValueError):
+        mt = 900
+    try:
+        temp = max(0.0, min(float(body.get("temperature") if body.get("temperature") is not None else 0.5), 1.2))
+    except (TypeError, ValueError):
+        temp = 0.5
+    if not llm_healthy():
+        return jsonify({"error": "llm_unavailable", "providers": llm_providers_configured()}), 503
+    agora = time.time()
+    with _V153_LLM_LOCK:
+        while _V153_LLM_USO and agora - _V153_LLM_USO[0] > 3600:
+            _V153_LLM_USO.popleft()
+        if len(_V153_LLM_USO) >= _V153_LLM_MAX_H:
+            _V153["llm_blocked"] += 1
+            espera = int(3600 - (agora - _V153_LLM_USO[0])) + 1
+            r = jsonify({"error": "agent_llm_rate_limited", "retry_after_s": espera,
+                         "max_per_hour": _V153_LLM_MAX_H})
+            r.status_code = 429
+            r.headers["Retry-After"] = str(espera)
+            return r
+        _V153_LLM_USO.append(agora)
+    ordem = ["groq", "gemini"] if len(prompt) <= 20000 else ["gemini", "groq"]
+    _V153_TL.prov = None
+    t0 = time.time()
+    try:
+        ans = LLM.ask(prompt, max_tokens=mt, temperature=temp, cache=False, order=ordem)
+    except Exception as e:
+        log.warning(f"IA reserva do agente: {type(e).__name__}")
+        ans = ""
+    dt = round(time.time() - t0, 2)
+    prov = getattr(_V153_TL, "prov", None)
+    if not ans:
+        _V153["llm_fail"] += 1
+        return jsonify({"error": "no_provider_answered", "seconds": dt}), 502
+    _V153["llm_calls"] += 1
+    _V153["llm_chars_in"] += len(prompt)
+    _V153["llm_chars_out"] += len(ans)
+    _V153.update(llm_last_provider=prov, llm_last_s=dt, llm_last_ts=int(time.time()))
+    log.info(f"🧠 IA reserva do agente: {len(prompt)} → {len(ans)} caracteres via {prov or '?'} em {dt}s")
+    return jsonify({"text": ans, "provider": prov or "?", "seconds": dt,
+                    "chars_in": len(prompt), "chars_out": len(ans)})
+
+
+if "v153_agent_llm" not in app.view_functions:
+    app.add_url_rule("/ops/agent/llm", "v153_agent_llm", _v153_agent_llm_view, methods=["POST"])
+
+# O alerta "🔥 LEAD QUENTE" do placar de avaliações respeita uma janela de 12 h no nó inteiro (marca no
+# banco, vista por todos os workers), e não uma janela por worker.
+_V153_LEAD_PREV = _ml_lead_score
+
+
+def _ml_lead_score(path, ip, ua, args):  # noqa: F811
+    _V153_TL.lead = True
+    try:
+        return _V153_LEAD_PREV(path, ip, ua, args)
+    finally:
+        _V153_TL.lead = False
+
+
+_V153_NOTIFY_PREV = _notify_telegram
+
+
+def _notify_telegram(text: str):  # noqa: F811
+    if getattr(_V153_TL, "lead", False) and str(text or "").startswith("🔥 *LEAD QUENTE*\n"):
+        try:
+            if not LEDGER.cache_claim("lead:hot:alert", 12 * 3600):
+                _V153["lead_dup_blocked"] += 1
+                return False
+        except Exception as e:
+            log.debug(f"janela do alerta de lead: {e}")
+    return _V153_NOTIFY_PREV(text)
+
+
+_V153_INFO_PREV = app.view_functions["v146_agent_tg_info"]
+
+
+def _v153_tg_info_view():
+    r = _V153_INFO_PREV()
+    try:
+        resp = r[0] if isinstance(r, tuple) else r
+        if getattr(resp, "status_code", 200) == 200:
+            js = resp.get_json(silent=True)
+            if isinstance(js, dict):
+                js["llm"] = {"route": "/ops/agent/llm", "available": bool(llm_healthy()),
+                             "providers": llm_providers_configured(), "max_per_hour": _V153_LLM_MAX_H,
+                             "max_chars": _V153_LLM_MAX_CHARS}
+                js["media"] = {"relay": True, **{k: v for k, v in _V153.items() if k.startswith("media")}}
+                out = jsonify(js)
+                out.headers["Cache-Control"] = "no-store"
+                return out
+    except Exception:
+        pass
+    return r
+
+
+app.view_functions["v146_agent_tg_info"] = _v153_tg_info_view
+_V153_SNAP_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    out = _V153_SNAP_PREV()
+    try:
+        out["agent_llm"] = {"available": bool(llm_healthy()), "max_per_hour": _V153_LLM_MAX_H,
+                            **{k: v for k, v in _V153.items() if k.startswith("llm")}}
+        out["media_relay"] = {k: v for k, v in _V153.items() if k.startswith("media")}
+        out["lead_alerts"] = {"duplicates_blocked": _V153["lead_dup_blocked"]}
+    except Exception as e:
+        out["agent_llm"] = {"error": str(e)[:120]}
+    return out
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -58946,4 +59201,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.152.0-VOICE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.153.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
