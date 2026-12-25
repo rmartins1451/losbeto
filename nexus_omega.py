@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.153.0-RELAY.
+Current release: 48.154.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.153.0-RELAY"
+VERSION = "48.154.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -59176,6 +59176,71 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return out
 
 
+# ─── caminhos de protocolo fora da demanda; /live/api sem espera ─────────────────────────────────────────────
+# /message/... e /messages/... são o transporte SSE antigo do MCP (POST /message?sessionId=...) e o binding A2A
+# com a URL base errada (".../message" + "/mcp"). Não são pedido de produto: não entram no radar de demanda, no
+# backlog do CORTEX, nas propostas do planejador nem na fila de produto. A faxina de governança roda no boot com
+# esta regra: item desse tipo sai da fila marcado como recusado (30 d) e o planejador não o propõe outra vez. As
+# rotas que existem (/message responde 501 com o caminho certo; /messages é o MCP) seguem iguais.
+_V154_PROTOCOLO = re.compile(r"(?:^|/)(?:message|messages)(?:/|$)", re.I)
+_V154_SCAN_PREV = _is_scan_noise
+
+
+def _v154_is_scan_noise(path):
+    if _V154_SCAN_PREV(path):
+        return True
+    q = str(path or "").split("?", 1)[0].split("#", 1)[0]
+    if not q or not _V154_PROTOCOLO.search(q):
+        return False
+    try:
+        return not _route_now_live(q)
+    except Exception:
+        return True
+
+
+_is_scan_noise = _v154_is_scan_noise
+try:
+    _V154_GOV_ANTES = _v142_scanner_proposals_snapshot()
+    _v4842_sanitize_governance()
+    if _V154_GOV_ANTES:
+        log.info("🧹 governança: propostas com caminho de protocolo/scanner saíram da fila: "
+                 + ", ".join(f"#{k} {v}" for k, v in sorted(_V154_GOV_ANTES.items())[:6]))
+except Exception as _e:
+    log.debug(f"governança (protocolo): {_e}")
+
+
+# /live/api: com uma foto desta versão guardada, o painel nunca espera a montagem: a foto vai na hora, com a idade
+# em X-Cache-Age, e UM worker monta a nova em segundo plano; o /live pergunta de novo a cada 30 s. Montagem na hora
+# só quando não existe foto desta versão (LIVE_API_FOTO_MAX_S, padrão 30 dias, é o teto da foto servida).
+_V154_LIVE_FOTO_MAX_S = max(86400, _v4133_env_int("LIVE_API_FOTO_MAX_S", 30 * 86400))
+_V154_LIVE_PREV = app.view_functions.get("live_api")
+
+
+def _v154_live_api():
+    c = _LIVE_API_CACHE
+    try:
+        rec = LEDGER.cache_get(_V4131_LIVE_KEY, int(_V154_LIVE_FOTO_MAX_S))
+        if (isinstance(rec, dict) and rec.get("v") == VERSION and rec.get("body")
+                and float(rec.get("ts") or 0) > float(c["ts"] or 0)):
+            c["body"], c["ts"] = str(rec["body"]).encode("utf-8"), float(rec["ts"])
+    except Exception:
+        pass
+    idade = time.time() - float(c["ts"] or 0)
+    if c["body"] is not None and idade >= _V4131_LIVE_MAX_STALE:
+        try:
+            if LEDGER.cache_claim("live:api:claim", max(5, int(LIVE_API_TTL))):
+                threading.Thread(target=_v4131_live_refresh, daemon=True).start()
+        except Exception:
+            pass
+        return app.response_class(c["body"], mimetype="application/json",
+                                  headers={"X-Cache": "stale", "X-Cache-Age": str(int(idade))})
+    return _V154_LIVE_PREV()
+
+
+if _V154_LIVE_PREV is not None:
+    app.view_functions["live_api"] = _v154_live_api
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -59201,4 +59266,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.153.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.154.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
