@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.154.0-RELAY.
+Current release: 48.155.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.154.0-RELAY"
+VERSION = "48.155.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -59241,6 +59241,230 @@ if _V154_LIVE_PREV is not None:
     app.view_functions["live_api"] = _v154_live_api
 
 
+# ─── termos em /legal/*, OpenAPI nos caminhos de ferramentas, planejador sem redução recusada, vitrine por
+# endpoint e descrições "Use when" ────────────────────────────────────────────────────────────────────────
+# /legal/terms, /legal/tos e /legal/privacy são os caminhos que diretórios e agentes tentam para achar os termos
+# do serviço: servem as mesmas páginas de /terms e /privacy. /v3/api-docs é a convenção springdoc das ferramentas
+# de API: serve o OpenAPI do nó. Caminho que já tem rota (como /legal e /api-docs) fica como está.
+def _v155_rota(regra, endpoint, view):
+    if view is None or any(r.rule == regra for r in app.url_map.iter_rules()):
+        return
+    app.add_url_rule(regra, endpoint, view, methods=["GET", "HEAD"])
+
+
+for _v155_r, _v155_e, _v155_v in (
+        ("/legal/terms", "v155_legal_terms", app.view_functions.get("terms_page")),
+        ("/legal/tos", "v155_legal_tos", app.view_functions.get("terms_page")),
+        ("/legal/privacy", "v155_legal_privacy", app.view_functions.get("privacy_page")),
+        ("/v3/api-docs", "v155_v3_api_docs", app.view_functions.get("openapi_spec"))):
+    _v155_rota(_v155_r, _v155_e, _v155_v)
+
+
+# Preço para baixo é decisão do operador:
+# - o planejador não propõe redução com OPS_PRICE_CUTS=0, e depois de uma redução recusada pelo operador não
+#   propõe outra por OPS_PRICE_CUT_COOLDOWN_D dias (padrão 30) em nenhum endpoint;
+# - proposta de redução que expira sem resposta não é aplicada pelo piloto automático (silêncio não é sim).
+# O operador segue mudando qualquer preço pelo painel, pelo /ops price do Telegram ou aprovando propostas.
+_V155_TL = threading.local()
+_V155_CORTES_ON = os.environ.get("OPS_PRICE_CUTS", "1").strip().lower() not in ("0", "off", "false", "no", "nao", "não")
+_V155_CORTE_DIAS = max(1, _v4133_env_int("OPS_PRICE_CUT_COOLDOWN_D", 30))
+
+
+def _v155_e_corte(action):
+    """A ação baixa o preço atual do endpoint?"""
+    try:
+        if not isinstance(action, dict) or action.get("action") != "adjust_price":
+            return False
+        ep = str(action.get("endpoint") or action.get("target") or "")
+        return float(action.get("new_price")) < float(get_dynamic_price(ep)) - 1e-12
+    except Exception:
+        return False
+
+
+def _v155_corte_recusado():
+    """A redução de preço recusada pelo operador mais recente dentro da janela, ou None."""
+    agora = time.time()
+    try:
+        decisoes = list(_ops_decisions())
+    except Exception:
+        return None
+    for d in reversed(decisoes):
+        if not isinstance(d, dict) or d.get("action") != "adjust_price" or d.get("status") != "rejected":
+            continue
+        if agora - float(d.get("ts") or 0) > _V155_CORTE_DIAS * 86400:
+            continue
+        if _v155_e_corte({"action": "adjust_price", "endpoint": d.get("target"), "new_price": d.get("new_price")}):
+            return d
+    return None
+
+
+_V155_PLANNER_PREV = _ops_llm_planner
+
+
+def _ops_llm_planner():  # noqa: F811
+    _V155_TL.planner = True
+    try:
+        return _V155_PLANNER_PREV()
+    finally:
+        _V155_TL.planner = False
+
+
+_V155_VALIDATE_PREV = _ops_validate
+
+
+def _ops_validate(action, candidates):  # noqa: F811
+    if getattr(_V155_TL, "planner", False) and _v155_e_corte(action):
+        if not _V155_CORTES_ON:
+            return False, "o operador desligou as propostas de redução de preço (OPS_PRICE_CUTS=0)"
+        d = _v155_corte_recusado()
+        if d:
+            quando = time.strftime("%d/%m", time.gmtime(float(d.get("ts") or 0)))
+            return False, (f"o operador recusou reduzir {d.get('target')} em {quando}: sem novas propostas de "
+                           f"redução por {_V155_CORTE_DIAS} dias")
+    return _V155_VALIDATE_PREV(action, candidates)
+
+
+_V155_AUTODECIDE_PREV = _ops_autodecide_ok
+
+
+def _ops_autodecide_ok(action):  # noqa: F811
+    if _v155_e_corte(action):
+        return False
+    return _V155_AUTODECIDE_PREV(action)
+
+
+# Vitrine por endpoint para o agente local: a última liquidação de cada produto por rede nos últimos 45 dias,
+# de qualquer pagador. Os diretórios x402 tiram da busca o recurso que passa 30 dias sem liquidação; com isto a
+# Sentinela avisa com dias de folga quais endpoints vão sair da busca e quando.
+def _v155_ultimas_liquidacoes() -> dict:
+    try:
+        rec = LEDGER.cache_get("agent:vitrine:v155", 300)
+        if isinstance(rec, dict) and rec.get("v") == VERSION and isinstance(rec.get("m"), dict):
+            return rec["m"]
+    except Exception:
+        pass
+    agora = int(time.time())
+    m = {}
+    with LEDGER._conn() as c:
+        for ep, rede, ts in c.execute("SELECT endpoint, chain, MAX(ts) FROM revenue WHERE ts>? "
+                                      "GROUP BY endpoint, chain", (agora - 45 * 86400,)).fetchall():
+            m.setdefault(str(ep or ""), {})[str(rede or "?")] = int(ts or 0)
+    try:
+        LEDGER.cache_set("agent:vitrine:v155", {"v": VERSION, "m": m})
+    except Exception:
+        pass
+    return m
+
+
+def _v155_vitrine(d: dict, m: dict) -> dict:
+    d = dict(d)
+    u = dict(m.get(str(d.get("path") or "")) or {})
+    d["last_settle_ts"] = max(u.values()) if u else None
+    d["last_settle_by_chain"] = u
+    return d
+
+
+_V155_PRODUCTS_PREV = _v150_products
+
+
+def _v150_products():  # noqa: F811
+    rec = _V155_PRODUCTS_PREV()
+    try:
+        if isinstance(rec, dict) and isinstance(rec.get("items"), list) and rec["items"]:
+            m = _v155_ultimas_liquidacoes()
+            rec = dict(rec)
+            rec["items"] = [_v155_vitrine(d, m) for d in rec["items"] if isinstance(d, dict)]
+            rec["vitrine"] = {"window_days": 30, "lookback_days": 45,
+                              "note": "last settlement of any payer (organic or operator), per chain"}
+    except Exception as e:
+        log.debug(f"vitrine por endpoint: {e}")
+    return rec
+
+
+_V155_PRODUCT_PREV = _v150_product
+
+
+def _v150_product(path) -> dict:  # noqa: F811
+    out = _V155_PRODUCT_PREV(path)
+    try:
+        if isinstance(out, dict) and out.get("in_catalog"):
+            out = _v155_vitrine(out, _v155_ultimas_liquidacoes())
+    except Exception as e:
+        log.debug(f"vitrine do endpoint: {e}")
+    return out
+
+
+# Descrições que começam pela necessidade do agente ("Use when ..."): a busca semântica dos diretórios casa a
+# intenção do agente com a primeira frase. Vale para os produtos mais vendidos e mais procurados; o resto da
+# descrição continua igual e o total fica em até 480 caracteres (o facilitador recusa acima de 500).
+_V155_USE_WHEN = {
+    "/v1/chat/completions": "Use when an agent needs OpenAI-compatible chat completions paid per call, with no API key.",
+    "/llm": "Use when an agent needs a one-off LLM answer (?q=) paid per call, without managing provider keys.",
+    "/chain-block": "Use when an agent needs the latest Base block (number, timestamp, gas) as a cheap live-chain check.",
+    "/gas-price": "Use when an agent must decide when to send a Base transaction (gas now plus a 10-minute forecast).",
+    "/chain-balance": "Use when an agent must check the ETH and token balances of an address on Base.",
+    "/chain-tx": "Use when an agent must confirm a Base transaction's status, fee and confirmations.",
+    "/chain-ens": "Use when an agent must resolve an ENS name to an address, or an address to its primary name.",
+    "/pyth-price": "Use when an agent needs a live USD price for a major crypto asset (SOL, BTC, ETH and others).",
+    "/fear-greed": "Use when an agent needs the current crypto Fear & Greed reading before deciding.",
+    "/regime": "Use when an agent needs to know whether crypto is in a bull, bear or chop regime right now.",
+    "/rugcheck": "Use when an agent must screen a Solana token for rug-pull red flags before buying it.",
+    "/token-intel": "Use when an agent must vet a token (liquidity, flow, risk flags) before executing a trade.",
+    "/job/token-research": "Use when an agent must decide in one call whether a token is AVOID, CAUTION or OK.",
+    "/wallet-scan": "Use when an agent must profile a Solana or EVM wallet (holdings, risk flags) before trusting it.",
+    "/wallet-verdict": "Use when an agent wants a quick shareable grade for an EVM wallet on Base.",
+    "/jupiter-swap": "Use when an agent must price a Solana swap (best route and slippage) before executing it.",
+    "/cross-chain": "Use when an agent needs the live Solana DEX versus CEX spread and its direction.",
+    "/alpha-signal": "Use when an agent needs high-confidence momentum signals on top market-cap crypto assets.",
+    "/market-brief": "Use when an agent needs its morning market check (regime, sentiment, signals, risk) in one call.",
+    "/agent-composable": "Use when an agent wants regime, sentiment, signals, whale flow and risk in one call.",
+    "/thesis-engine": "Use when an agent needs a ready trading thesis with conviction, entry, invalidation and hedge.",
+    "/portfolio-copilot": "Use when an agent needs an allocation view from DeFi yields, market regime and credit profile.",
+    "/council": "Use when an agent wants a multi-agent consensus market view (five specialist votes and a synthesis).",
+    "/backtest": "Use when an agent must test a trading strategy's PnL, win rate and drawdown before using it.",
+    "/global-morning-brief": "Use when an agent needs a daily cross-asset briefing (FX, commodities, equities, crypto, macro).",
+    "/sanctions": "Use when an agent must screen a wallet or a name against the official OFAC SDN list before transacting.",
+    "/x402-audit": "Use when an agent must check that an x402 endpoint is safe to pay before sending money to it.",
+    "/agent-reputation": "Use when an agent must check another AI agent's on-chain ERC-8004 identity and reputation.",
+    "/agent-call": "Use when an agent knows its task but not the endpoint: describe it in plain English and get the data.",
+    "/api/v1/best": "Use when an agent does not know which endpoint fits its task and wants one ranked pick.",
+    "/web-search": "Use when an agent needs current web results beyond its training cutoff.",
+    "/fetch": "Use when an agent must read a public web page or API mid-task and get it back as JSON.",
+    "/extract": "Use when an agent must turn messy text into strict JSON fields with no invented values.",
+    "/weather": "Use when an agent needs a live weather forecast for a city or for coordinates.",
+    "/commodity-price": "Use when an agent needs a live price for gold, silver, oil, copper or natural gas.",
+    "/forex-rate": "Use when an agent needs a live FX rate for a major currency pair.",
+    "/stock-quote": "Use when an agent needs a live quote for a US-listed stock.",
+    "/world-quote": "Use when an agent needs an equity quote from any of 16 global exchanges in one schema.",
+    "/global-rates": "Use when an agent needs the six major central-bank policy rates in one call.",
+    "/br-doc": "Use when an agent must check that a Brazilian CNPJ or CPF is well-formed before using it.",
+    "/br-cnpj": "Use when an agent must look up a Brazilian company in the federal CNPJ registry.",
+    "/br-cep": "Use when an agent must turn a Brazilian postal code (CEP) into an address.",
+    "/br-macro-snapshot": "Use when an agent needs Brazil's key macro numbers (Selic, CDI, IPCA, PTAX) cheaply.",
+    "/br-macro": "Use when an agent needs Brazil's official macro series (Selic, CDI, IPCA, IGP-M, PTAX) with a read.",
+    "/br-curve": "Use when an agent needs Brazil's interest-rate structure (Selic, CDI, TJLP, IPCA, real rate).",
+}
+_V155_DESC_MAX = 480
+
+
+def _v155_use_when(lead, original):
+    lead = lead.strip()
+    base = str(original or "").strip()
+    if not base or base.lower().startswith("use when"):
+        return base or lead
+    espaco = _V155_DESC_MAX - len(lead) - 1
+    if len(base) > espaco:
+        corte = base[:espaco]
+        ponto = max(corte.rfind(". "), corte.rfind("? "), corte.rfind("! "))
+        base = corte[:ponto + 1] if ponto > 40 else corte.rstrip() + "…"
+    return f"{lead} {base}"
+
+
+for _v155_p, _v155_lead in _V155_USE_WHEN.items():
+    if _v155_p in ENDPOINT_DESC:
+        ENDPOINT_DESC[_v155_p] = _v155_use_when(_v155_lead, ENDPOINT_DESC.get(_v155_p))
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -59266,4 +59490,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.154.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.155.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
