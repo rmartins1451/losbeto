@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.155.0-RELAY.
+Current release: 48.156.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41626,7 +41626,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.155.0-RELAY"
+VERSION = "48.156.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -56246,7 +56246,10 @@ if _V146_BAZAAR_PREV is not None:
 # O nó segue como o único leitor do bot (getUpdates). Texto livre, comando que o nó não conhece,
 # resposta a uma mensagem do agente e botão "sn:" vão para a caixa do agente; o agente responde
 # pelo relay (sendMessage com o token do nó, só para o chat do operador).
-import fcntl as _v146_fcntl
+try:
+    import fcntl as _v146_fcntl
+except ImportError:  # Windows (teste de fumaça da Sentinela no PC): a trava entre workers vira no-op
+    _v146_fcntl = None
 
 _V146_RELAY_ON = os.environ.get("AGENT_TG_RELAY", "1").strip() != "0"
 _V146_AGENT_ONLINE_S = max(20, _v4133_env_int("AGENT_ONLINE_S", 90))
@@ -56271,12 +56274,14 @@ class _V146Flock:
 
     def __enter__(self):
         self.fh = open(_V146_LOCK_FILE, "a+")
-        _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_EX)
+        if _v146_fcntl is not None:
+            _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *exc):
         try:
-            _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_UN)
+            if _v146_fcntl is not None:
+                _v146_fcntl.flock(self.fh, _v146_fcntl.LOCK_UN)
         finally:
             self.fh.close()
         return False
@@ -59465,6 +59470,147 @@ for _v155_p, _v155_lead in _V155_USE_WHEN.items():
         ENDPOINT_DESC[_v155_p] = _v155_use_when(_v155_lead, ENDPOINT_DESC.get(_v155_p))
 
 
+# ─── IA do nó protegida do agente local e de pedido grande demais; ficha de produto com tipo e métodos ───
+# Pedido grande demais para o provedor (HTTP 413, "request too large", contexto estourado) é erro do PEDIDO, não
+# do provedor: não tira o provedor do ar nem conta no bandit. E o que a Sentinela pede pela IA reserva
+# (/ops/agent/llm) nunca mexe no estado que decide a venda dos produtos de IA: nem quarentena, nem "fora do ar",
+# nem bandit. Sem isso, um prompt de engenharia de 48 mil caracteres estourava o limite por minuto do Groq e
+# deixava os endpoints de IA recusando clientes por 5 minutos.
+_V156_TL = threading.local()
+_V156_PEDIDO_GRANDE = re.compile(r"http 413|request too large|request entity too large|context[_ ]length|"
+                                 r"maximum context|too many tokens|reduce the length|prompt is too long", re.I)
+if not os.environ.get("AGENT_LLM_MAX_CHARS"):
+    _V153_LLM_MAX_CHARS = 20000
+_V156_PULADOS = {"agente": 0, "pedido_grande": 0}
+
+
+def _v156_erro_do_pedido(detail) -> bool:
+    return bool(_V156_PEDIDO_GRANDE.search(str(detail or "")))
+
+
+_V156_MARK_PREV = _llm_mark
+
+
+def _llm_mark(provider: str, ok: bool, detail: str = "") -> None:  # noqa: F811
+    if not ok:
+        agente = getattr(_V156_TL, "agente", False)
+        if agente or _v156_erro_do_pedido(detail):
+            _V156_TL.pular_bandit = True
+            _V156_PULADOS["agente" if agente else "pedido_grande"] += 1
+            log.info(f"IA {provider}: falha {'do pedido do agente local' if agente else 'de pedido grande demais'} "
+                     "— o provedor segue no ar para os clientes")
+            return None
+    return _V156_MARK_PREV(provider, ok, detail)
+
+
+_V156_BANDIT_PREV = _llm_bandit_update
+
+
+def _llm_bandit_update(provider: str, ok: bool, lat_s: float) -> None:  # noqa: F811
+    if getattr(_V156_TL, "agente", False):
+        return None
+    if not ok and getattr(_V156_TL, "pular_bandit", False):
+        _V156_TL.pular_bandit = False
+        return None
+    _V156_TL.pular_bandit = False
+    return _V156_BANDIT_PREV(provider, ok, lat_s)
+
+
+_V156_AGENT_LLM_PREV = app.view_functions.get("v153_agent_llm")
+
+
+def _v156_agent_llm_view():
+    _V156_TL.agente = True
+    try:
+        return _V156_AGENT_LLM_PREV()
+    finally:
+        _V156_TL.agente = False
+        _V156_TL.pular_bandit = False
+
+
+if _V156_AGENT_LLM_PREV is not None:
+    app.view_functions["v153_agent_llm"] = _v156_agent_llm_view
+
+
+# Ficha de produto para o agente local: 'kind' (plan = plano/crédito/passe, data = endpoint de dado) e os métodos
+# HTTP da rota. A vigia da vitrine do Bazaar só conta o que o indexador da casa compra (GET de dado até $0,50).
+_V156_ADMIN = frozenset({"/bootstrap-trust", "/force-register-tx", "/register-marketplaces"})
+
+
+def _v156_metodos(path) -> list:
+    try:
+        ms = set()
+        for r in app.url_map.iter_rules():
+            if r.rule == path:
+                ms |= set(r.methods or ())
+        return sorted(ms - {"HEAD", "OPTIONS"})
+    except Exception:
+        return []
+
+
+def _v156_tipo(path) -> str:
+    if path in CREDIT_PLANS:
+        return "plan"
+    if path in _V156_ADMIN:
+        return "admin"
+    return "data"
+
+
+_V156_VITRINE_PREV = _v155_vitrine
+
+
+def _v155_vitrine(d: dict, m: dict) -> dict:  # noqa: F811
+    d = _V156_VITRINE_PREV(d, m)
+    p = str(d.get("path") or "")
+    d["kind"] = _v156_tipo(p)
+    d["methods"] = _v156_metodos(p)
+    return d
+
+
+# Carteiras da casa que mais pagaram em cada rede nos últimos 30 dias: são as do indexador (indexar.bat na Base,
+# indexar-algorand.bat na Algorand). A Sentinela lê o saldo delas na rede (consulta pública, sem chave) e avisa
+# quando não cobre a próxima rodada. Só endereços; a ficha segue atrás do token do painel.
+def _v156_compradoras_da_casa() -> dict:
+    try:
+        rec = LEDGER.cache_get("agent:casa:v156", 600)
+        if isinstance(rec, dict) and rec.get("v") == VERSION and isinstance(rec.get("m"), dict):
+            return rec["m"]
+    except Exception:
+        pass
+    agora = int(time.time())
+    out = {}
+    with LEDGER._conn() as c:
+        linhas = c.execute("SELECT chain, payer, COUNT(*), MAX(ts) FROM revenue WHERE ts>? AND payer IS NOT NULL "
+                           "AND payer<>'' GROUP BY chain, payer", (agora - 30 * 86400,)).fetchall()
+    for rede, pagador, n, ts in linhas:
+        if str(rede or "") not in ("base", "algorand") or not _is_house_payer(pagador):
+            continue
+        out.setdefault(str(rede), []).append({"wallet": str(pagador), "tx_30d": int(n or 0),
+                                              "last_ts": int(ts or 0)})
+    for lista in out.values():
+        lista.sort(key=lambda x: (-x["tx_30d"], -x["last_ts"]))
+    out = {k: v[:3] for k, v in out.items()}
+    try:
+        LEDGER.cache_set("agent:casa:v156", {"v": VERSION, "m": out})
+    except Exception:
+        pass
+    return out
+
+
+_V156_PRODUCTS_PREV = _v150_products
+
+
+def _v150_products():  # noqa: F811
+    rec = _V156_PRODUCTS_PREV()
+    try:
+        if isinstance(rec, dict) and isinstance(rec.get("items"), list):
+            rec = dict(rec)
+            rec["house_buyers"] = _v156_compradoras_da_casa()
+    except Exception as e:
+        log.debug(f"compradoras da casa: {e}")
+    return rec
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -59490,4 +59636,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.155.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.156.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
