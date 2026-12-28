@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.3-RELAY.
+Current release: 48.158.4-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.3-RELAY"
+VERSION = "48.158.4-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65817,6 +65817,71 @@ except Exception as _e:
     log.warning(f"/deploy-source: rota não registrada ({type(_e).__name__}: {str(_e)[:60]})")
 
 
+# ─── camada da Sentinela ───
+# ─── camada da Sentinela: plano dentro do 402 ──────────────────────────────────────────────────
+# No corpo do desafio 402 dos produtos que custam $0,10 ou mais entra UMA linha: /buy-credits
+# $0,99 dá 25% de bônus e cobre N chamadas deste endpoint. Feita no hook, e não no handler do 402,
+# porque o handler não está entre os recortes e qualquer 'antigo' precisaria ser conferido com
+# `codigo`. O hook só age depois que a resposta já foi montada: muda preço, carteira, rede, chave,
+# portão de administração e verificação de pagamento (tudo isso já decidiu antes dele). Se o corpo
+# já menciona /buy-credits (o desafio já traz plano pré-pago), nada é escrito.
+
+_V160_BONUS_EP = "/buy-credits"
+
+
+def _v160_bonus_linha(ep):
+    """Texto da linha de crédito pré-pago de `ep`, ou '' quando não há oferta que valha dizer."""
+    try:
+        cfg = CREDIT_PLANS.get(_V160_BONUS_EP) or {}
+        bal = float(cfg.get("balance_usd") or 0)
+        bonus = float(cfg.get("bonus") or 0)
+        plano = float(get_dynamic_price(_V160_BONUS_EP) or 0)
+        unit = float(get_dynamic_price(ep) or 0)
+        if bal <= 0 or plano <= 0 or unit <= 0 or bonus < 0.24:
+            return ""
+        n = int((bal + 1e-9) // unit)
+        if n < 2:
+            return ""
+        return (f"Prepaid credit: pay ${plano:.2f} at {_public_base()}{_V160_BONUS_EP} for ${bal:.4f} "
+                f"of credit ({bonus * 100:.0f}% bonus) — {n} calls to {ep} at ${unit:.4f} each, with no "
+                f"per-call settlement. Send the returned key as X-API-Key on this endpoint.")
+    except Exception:
+        return ""
+
+
+def _v160_402_plano(resp):
+    """Acrescenta `prepaid_bonus` ao corpo do 402 dos produtos de $0,10 ou mais. Passa direto em
+    qualquer outra resposta (corpo que não é JSON, streaming, plano, preço abaixo do corte)."""
+    try:
+        if (resp is None or resp.status_code != 402 or getattr(resp, "is_streamed", False)
+                or not str(resp.headers.get("Content-Type") or "").startswith("application/json")):
+            return resp
+        corpo = resp.get_json(silent=True)
+        if not isinstance(corpo, dict):
+            return resp
+        ep = _v150_norm_path(request.path or "")
+        if not ep or ep in CREDIT_PLANS or ep not in BASE_PRICES:
+            return resp
+        unit = float(get_dynamic_price(ep) or 0)
+        if unit < 0.10:
+            return resp
+        if _V160_BONUS_EP in json.dumps(corpo, default=str):
+            return resp                      # o desafio já fala de plano pré-pago
+        linha = _v160_bonus_linha(ep)
+        if not linha:
+            return resp
+        corpo["prepaid_bonus"] = linha
+        resp.set_data(json.dumps(corpo, default=str), mimetype="application/json")
+        resp.headers["Content-Length"] = str(len(resp.get_data()))
+    except Exception as e:
+        log.debug(f"plano no 402: {type(e).__name__}: {str(e)[:80]}")
+    return resp
+
+
+app.after_request(_v160_402_plano)
+log.info("💰 402 com linha de plano pré-pago para produtos >= $0,10 (se o corpo ainda não a trouxer)")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -65842,4 +65907,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.3-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.4-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
