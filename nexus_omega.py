@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.2-RELAY.
+Current release: 48.158.3-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.2-RELAY"
+VERSION = "48.158.3-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65751,6 +65751,72 @@ else:
     log.warning("/nova: rota não achada no url_map — entrega segue como estava")
 
 
+# ─── camada da Sentinela ───
+# ─── camada da Sentinela (48.158.2) ───────────────────────────────────────────────────────────
+# ─── /deploy-source: de onde nasceu o build que está no ar ─────────────────────────────────────
+# Fecha a prova do gatilho automático commit→deploy. Depois de publicar pelo canal /codigo, a
+# mesma informação que o painel do Railway mostra (deploy vindo de um commit, e não de
+# 'Add files via upload') passa a poder ser lida de fora, pelo próprio processo que atende.
+# Só metadados de build que o Railway já injeta no ambiente do container — lista fechada de
+# nomes, nenhum valor de segredo — mais o marcador de cauda do arquivo. GET livre, sem x402:
+# a rota é nova, não entra em BASE_PRICES, nenhuma carteira, rede, chave, preço, verificação
+# de pagamento ou portão de administração muda.
+
+_V159_DEPLOY_ENV_SHA = ("RAILWAY_GIT_COMMIT_SHA", "GITHUB_SHA", "SOURCE_COMMIT",
+                        "GIT_REVISION", "COMMIT_SHA")
+_V159_DEPLOY_ENV_MSG = ("RAILWAY_GIT_COMMIT_MESSAGE", "RAILWAY_GIT_COMMIT_SUBJECT",
+                        "GIT_MESSAGE")
+_V159_DEPLOY_ENV_BR = ("RAILWAY_GIT_BRANCH", "GITHUB_REF_NAME")
+_V159_DEPLOY_ENV_RP = ("RAILWAY_GIT_REPO_FULL_NAME", "GITHUB_REPOSITORY")
+_V159_DEPLOY_ENV_DP = ("RAILWAY_DEPLOYMENT_ID", "RAILWAY_DEPLOYMENT_NAME")
+
+
+def _v159_deploy_env(nomes):
+    for _n in nomes:
+        _v = (os.environ.get(_n) or "").strip()
+        if _v:
+            return _v[:200]
+    return ""
+
+
+def _v159_deploy_source():
+    """GET /deploy-source — build origin probe: version, tail marker and the git metadata the
+    platform injected in this container. Read-only, no secrets, free."""
+    try:
+        _p = os.path.abspath(__file__)
+        _st = os.stat(_p)
+        _arquivo = {"path": _p, "size": _st.st_size,
+                    "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_st.st_mtime))}
+    except Exception as _e:
+        _arquivo = {"error": str(_e)[:80]}
+    _sha = _v159_deploy_env(_V159_DEPLOY_ENV_SHA)
+    return jsonify({
+        "ok": True,
+        "version": VERSION,
+        "deploy_origin": "git_commit" if _sha else "no_git_metadata",
+        "deploy_origin_note": ("the running build carries the git commit metadata injected by "
+                               "the platform — this deploy was born from a repository commit" if _sha
+                               else "no git metadata in this container — the build did not come "
+                                    "from a repository commit (manual upload or local build)"),
+        "commit_sha": _sha,
+        "commit_short": _sha[:7] if _sha else "",
+        "commit_message": _v159_deploy_env(_V159_DEPLOY_ENV_MSG),
+        "branch": _v159_deploy_env(_V159_DEPLOY_ENV_BR),
+        "repo": _v159_deploy_env(_V159_DEPLOY_ENV_RP),
+        "deployment_id": _v159_deploy_env(_V159_DEPLOY_ENV_DP),
+        "tail_marker": _v4885_tail_check(),
+        "file": _arquivo,
+        "ts": int(time.time()),
+    })
+
+
+try:
+    app.add_url_rule("/deploy-source", "deploy_source", _v159_deploy_source, methods=["GET"])
+    log.info("🔎 /deploy-source — build origin probe registered")
+except Exception as _e:
+    log.warning(f"/deploy-source: rota não registrada ({type(_e).__name__}: {str(_e)[:60]})")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -65776,4 +65842,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.3-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
