@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.0-RELAY.
+Current release: 48.158.1-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.0-RELAY"
+VERSION = "48.158.1-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65521,6 +65521,71 @@ def _build_openapi():  # noqa: F811
         return pronto
 
 
+# ─── camada da Sentinela ───
+# Produto da fábrica da Sentinela. Fonte: date.nager.at (Nager.Date, uso livre).
+def _fab_holidays():
+    caminho = '/holidays'
+
+    def fonte(url, params=None):
+        if not str(url).startswith("https://date.nager.at/"):
+            raise _V157Fora("address outside the source of this product")
+        return _v157_json(url, params=params, timeout=8)
+
+    def arg(nome, padrao=""):
+        return _v157_arg(nome, padrao=padrao)
+
+    def inteiro(nome, padrao, menor, maior):
+        return _v157_int(nome, padrao, menor, maior)
+
+    def decimal(nome, padrao, menor, maior):
+        return _v157_float(nome, padrao, menor, maior)
+
+    def numero(v, casas=None):
+        f = _v157_num(v)
+        return None if f is None else round(f, casas) if casas else int(f) if f == int(f) and abs(f) < 1e15 else round(f, 6)
+
+    def inteiro_de(v, divisor=1):
+        f = _v157_num(v)
+        return None if f is None else int(f / divisor)
+
+    def agora():
+        return int(time.time())
+
+    def sem_resultado(texto):
+        return _v157_sem_resultado(caminho, texto)
+
+    def parametro_ruim(nome, texto):
+        return _v157_parametro(caminho, nome, _v157_arg(nome), texto)
+    try:
+        def produto():
+            cc = arg("cc", "").upper().strip()
+            if not re.fullmatch(r"[A-Z]{2}", cc):
+                return parametro_ruim("cc", "must be a 2-letter ISO 3166-1 alpha-2 country code (e.g. US, BR, GB)")
+            ano = inteiro("year", None, 2000, 2100)
+            if ano is None:
+                ano = int(agora()[:4])
+            lista = fonte("https://date.nager.at/api/v3/PublicHolidays/" + str(ano) + "/" + cc, {}) or []
+            if not lista:
+                return sem_resultado("No public holidays found for " + cc + " in " + str(ano) + ".")
+            holidays = []
+            for h in lista:
+                holidays.append({"date": h.get("date"), "name": h.get("name"), "local_name": h.get("localName"), "country_code": h.get("countryCode"), "fixed": h.get("fixed"), "global": h.get("global"), "counties": h.get("counties"), "launch_year": h.get("launchYear"), "types": h.get("types")})
+            return {"country_code": cc, "year": ano, "total_holidays": len(holidays), "holidays": holidays, "source": "Nager.Date"}
+        saida = produto()
+        return dict(saida, ts=agora()) if isinstance(saida, dict) and "ts" not in saida else saida
+    except _V157Fora as e:
+        return _v157_sem_fonte(caminho, e)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        log.warning(f"{caminho}: a fonte mudou de formato ({type(e).__name__}: {e})")
+        return _v157_sem_fonte(caminho, 'date.nager.at: unexpected format')
+
+
+_FAB_OK_HOLIDAYS = _v157_produto_novo('/holidays', _fab_holidays, 0.005, 'Use when an agent needs the official public holidays for a given country and year. A single call returns every holiday with its date, name, local name, whether it is a national or county-level observance, and the holiday types (Public, School, Bank, etc.).', params=(
+    ('cc', 'US', '*', '2-letter ISO 3166-1 alpha-2 country code (e.g. US, BR, GB, DE)', ('US', 'BR', 'GB', 'DE', 'FR', 'JP', 'AU', 'CA')),
+    ('year', '2027', '+', '4-digit year to query (2000–2100); defaults to current year', ('2025', '2026', '2027', '2028')),
+), campos='s:country_code,source n:year,total_holidays a:holidays', tags=('Nager.Date',))
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -65546,4 +65611,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
