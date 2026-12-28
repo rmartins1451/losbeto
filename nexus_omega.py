@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.5-RELAY.
+Current release: 48.158.6-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.5-RELAY"
+VERSION = "48.158.6-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65748,7 +65748,8 @@ if _V159_NOVA_EP:
     _V159_NOVA_PREV = app.view_functions[_V159_NOVA_EP]
     app.view_functions[_V159_NOVA_EP] = _v159_nova_view
 else:
-    log.warning("/nova: rota não achada no url_map — entrega segue como estava")
+    _V159_NOVA_AUSENTE = True
+    log.debug("/nova: no url_map yet at this point of the import; the layer at the end of the file checks again")
 
 
 # ─── camada da Sentinela ───
@@ -66038,6 +66039,74 @@ except Exception:
 log.info("📊 /mempool: percentis de prioridade derivados dos últimos 150 blocos (fee − 5000/assinatura, por CU)")
 
 
+# ─── camada da Sentinela ───
+# ─── camada da Sentinela ───────────────────────────────────────────────────────────
+# ─── duas correções de ruído, nenhuma toca preço, carteira, rede, chave, verificação
+# de pagamento ou portão ─────────────────────────────────────────────────────────────
+# 1) "database is locked": com 4 workers gunicorn escrevendo no LEDGER, o lock deixa de ser erro
+# e passa a ser esperado. Toda conexão SQLite que nascer a partir daqui sai com busy_timeout de
+# 15 s e journal_mode=WAL. Quem já liga WAL (PIT) continua WAL; quem passa timeout próprio —
+# positional ou por palavra — não é tocado; quem chama connect de outra forma não é tocado.
+# O journal_mode que de fato vale é logado uma vez por arquivo.
+# 2) "/nova: rota não achada no url_map": a conferência antiga roda no meio do import, antes de
+# as camadas de baixo registrarem rota, e avisa 4× (uma por worker) sem dizer nada. O aviso ali
+# virou marcador; aqui, com o url_map completo, a rota é procurada de novo por caminho normalizado:
+# se existe e ainda não aponta para _v159_nova_view, é ligada; se não existe, o log diz quantas
+# regras há, quais contêm "nova" e se a view está no globals — a origem fica isolada.
+
+_v162_sqlite_connect = sqlite3.connect
+_V162_WAL_VISTO = set()
+
+
+def _v162_connect(database, *a, **kw):
+    """sqlite3.connect com busy_timeout e WAL para toda conexão nova; o resto passa igual."""
+    try:
+        if not a and "timeout" not in kw:
+            kw["timeout"] = 15
+        conn = _v162_sqlite_connect(database, *a, **kw)
+    except Exception:
+        return _v162_sqlite_connect(database, *a, **kw)
+    try:
+        linha = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        modo = str((linha or [""])[0]).strip().lower()
+        chave = str(database)
+        if chave not in _V162_WAL_VISTO:
+            _V162_WAL_VISTO.add(chave)
+            tmo = "caller" if (a or "timeout" in kw) else "15"
+            log.info(f"sqlite {os.path.basename(chave) or chave}: journal_mode={modo or 'unknown'} "
+                     f"busy_timeout={tmo}s")
+    except Exception as e:
+        log.debug(f"sqlite journal_mode=WAL: {type(e).__name__}: {str(e)[:60]}")
+    return conn
+
+
+sqlite3.connect = _v162_connect
+log.info("🗄️  sqlite: busy_timeout 15s + journal_mode=WAL em toda conexão nova (4 workers, LEDGER)")
+
+_v162_nova_view = globals().get("_v159_nova_view")
+_v162_regras = list(app.url_map.iter_rules())
+_v162_nova_ep = None
+for _r in _v162_regras:
+    try:
+        if _v150_norm_path(_r.rule) == "/nova":
+            _v162_nova_ep = _r.endpoint
+            break
+    except Exception:
+        continue
+_v162_nova_cands = sorted({str(r.rule) for r in _v162_regras if "nova" in str(r.rule).lower()})
+if _v162_nova_ep and _v162_nova_view is not None:
+    if app.view_functions.get(_v162_nova_ep) is _v162_nova_view:
+        log.info(f"/nova: route present (endpoint {_v162_nova_ep}) and already serving the enrichment; "
+                 f"{len(_v162_regras)} rules in the url_map")
+    else:
+        app.view_functions[_v162_nova_ep] = _v162_nova_view
+        log.info(f"/nova: route present (endpoint {_v162_nova_ep}) bound to the enrichment at the end of the "
+                 f"import; {len(_v162_regras)} rules, candidates {_v162_nova_cands or '-'}")
+else:
+    log.info(f"/nova: no route in the url_map at the end of the import ({len(_v162_regras)} rules, "
+             f"candidates {_v162_nova_cands or '-'}, view {'present' if _v162_nova_view else 'missing'})")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -66063,4 +66132,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.5-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.6-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
