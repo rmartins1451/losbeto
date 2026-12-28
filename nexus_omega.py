@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.1-RELAY.
+Current release: 48.158.2-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.1-RELAY"
+VERSION = "48.158.2-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65586,6 +65586,171 @@ _FAB_OK_HOLIDAYS = _v157_produto_novo('/holidays', _fab_holidays, 0.005, 'Use wh
 ), campos='s:country_code,source n:year,total_holidays a:holidays', tags=('Nager.Date',))
 
 
+# ─── camada da Sentinela ───
+# ─── /nova: o campo 'data' entregava só a designação ────────────────────────────────────────────
+# A descrição promete nome, flag de perigosidade e dados de aproximação próxima (close-approach);
+# a entrega trazia 'data': "(2010 PK9)" — uma única string escalar, e o próprio pedido declara
+# "campos sem valor: nenhum", ou seja, o payload não chegou vazio: o corte é do nó. Camada no fim
+# do arquivo: se a resposta de /nova é um JSON com 'data' escalar, re-consulta api.nasa.gov/neows
+# pelo asteroid-id do pedido e entrega o objeto serializado (name, designation, hazardous,
+# close_approach{date, epoch, miss_distance, relative_velocity}). Se a fonte não responder ou a
+# resposta não for 200 JSON, a resposta original passa intacta. Carteira, redes, chaves, preço,
+# verificação de pagamento e portões ficam onde estão: o invólucro só reescreve o corpo já pago.
+
+_NOVA_ENRICH_TTL = 300
+_NOVA_ENRICH_MEMO = {}
+
+
+def _v159_nasa_get(url):
+    now = time.time()
+    hit = _NOVA_ENRICH_MEMO.get(url)
+    if hit and now - hit[0] < _NOVA_ENRICH_TTL:
+        return hit[1]
+    out = None
+    try:
+        r = requests.get(_v4125_nasa_url(url), timeout=(3, 6))
+        out = r.json() if r.ok else None
+    except Exception as e:
+        log.debug(f"/nova: fonte {url.split('?')[0]} ({type(e).__name__}: {str(e)[:60]})")
+    _NOVA_ENRICH_MEMO[url] = (now, out)
+    return out
+
+
+def _v159_nasa_achar(node, depth=0):
+    """primeiro dict da resposta que traz os campos que a descrição promete"""
+    if depth > 5:
+        return None
+    if isinstance(node, dict):
+        if ("close_approach_data" in node or "is_potentially_hazardous_asteroid" in node
+                or "hazardous" in node or "nasa_hazardous" in node):
+            return node
+        for v in node.values():
+            r = _v159_nasa_achar(v, depth + 1)
+            if r is not None:
+                return r
+    elif isinstance(node, list):
+        for v in node[:10]:
+            r = _v159_nasa_achar(v, depth + 1)
+            if r is not None:
+                return r
+    return None
+
+
+def _v159_nasa_serializar(d):
+    ca = d.get("close_approach_data")
+    ca0 = ca[0] if isinstance(ca, list) and ca and isinstance(ca[0], dict) else {}
+    md = ca0.get("miss_distance") if isinstance(ca0.get("miss_distance"), dict) else {}
+    rv = ca0.get("relative_velocity") if isinstance(ca0.get("relative_velocity"), dict) else {}
+    haz = None
+    for k in ("hazardous", "nasa_hazardous", "is_potentially_hazardous_asteroid"):
+        if k in d:
+            haz = bool(d[k])
+            break
+    return {"name": d.get("name") or d.get("fullName") or "",
+            "designation": d.get("designation") or d.get("name") or "",
+            "hazardous": haz,
+            "absolute_magnitude": d.get("absolute_magnitude"),
+            "estimated_diameter": d.get("estimated_diameter"),
+            "close_approach": {"date": ca0.get("date"),
+                               "epoch_date_close_approach": ca0.get("epoch_date_close_approach"),
+                               "orbiting_body": ca0.get("orbiting_body"),
+                               "miss_distance": {k: md.get(k) for k in ("astronomical", "lunar",
+                                                                       "kilometers", "miles")},
+                               "relative_velocity": {k: rv.get(k) for k in ("kilometers_per_hour",
+                                                                           "kilometers_per_second",
+                                                                           "miles_per_hour")}}}
+
+
+def _v159_nova_id(data_txt):
+    try:
+        for k, v in request.args.items():
+            lk = str(k).lower()
+            if any(t in lk for t in ("asteroid", "neo", "designation", "name", "id")) and str(v).strip():
+                return str(v).strip()[:48]
+    except Exception:
+        pass
+    return str(data_txt or "").strip().strip("()").strip()[:48]
+
+
+def _v159_nova_completa(aid):
+    if not aid:
+        return None
+    from urllib.parse import quote
+    bruto = _v159_nasa_get("https://api.nasa.gov/neows?asteroid-id=" + quote(str(aid)))
+    d = _v159_nasa_achar(bruto) if bruto is not None else None
+    if d is None and str(aid).isdigit():
+        bruto = _v159_nasa_get(f"https://api.nasa.gov/neo/rest/v1/neo/{aid}")
+        d = _v159_nasa_achar(bruto) if bruto is not None else None
+    if d is None:
+        return None
+    cheio = _v159_nasa_serializar(d)
+    return cheio if cheio.get("name") else None
+
+
+def _v159_nova_body(body):
+    """troca 'data' escalar pelo objeto completo; True se mudou algo"""
+    contes = [body]
+    for chave in ("result", "payload", "response", "data"):
+        if isinstance(body, dict) and isinstance(body.get(chave), dict):
+            contes.append(body[chave])
+    pai = None
+    for cont in contes:
+        if isinstance(cont, dict) and isinstance(cont.get("data"), str):
+            pai = cont
+            break
+    if pai is None:
+        return False
+    txt = pai["data"].strip()
+    cheio = _v159_nova_completa(_v159_nova_id(txt))
+    if not isinstance(cheio, dict):
+        return False
+    cheio["designation"] = cheio.get("designation") or txt
+    pai["data"] = cheio
+    return True
+
+
+_V159_NOVA_PREV = None
+
+
+def _v159_nova_view(*a, **kw):
+    resp = _V159_NOVA_PREV(*a, **kw)
+    try:
+        if isinstance(resp, tuple):
+            if resp and isinstance(resp[0], dict) and _v159_nova_body(resp[0]):
+                return resp
+            return resp
+        if not isinstance(resp, Response) or resp.status_code != 200:
+            return resp
+        if "json" not in (resp.headers.get("Content-Type") or "").lower():
+            return resp
+        body = json.loads(resp.get_data(as_text=True) or "")
+        if not _v159_nova_body(body):
+            return resp
+        saida = app.response_class(json.dumps(body), status=200, mimetype="application/json")
+        for k, v in dict(resp.headers).items():
+            if k.lower() in ("content-length", "content-type", "content-encoding",
+                             "transfer-encoding"):
+                continue
+            saida.headers[k] = v
+        return saida
+    except Exception as e:
+        log.debug(f"/nova: entrega não enriquecida ({type(e).__name__}: {str(e)[:60]})")
+        return resp
+
+
+_V159_NOVA_EP = None
+for _r in app.url_map.iter_rules():
+    if _r.rule == "/nova":
+        _V159_NOVA_EP = _r.endpoint
+        break
+
+if _V159_NOVA_EP:
+    _V159_NOVA_PREV = app.view_functions[_V159_NOVA_EP]
+    app.view_functions[_V159_NOVA_EP] = _v159_nova_view
+else:
+    log.warning("/nova: rota não achada no url_map — entrega segue como estava")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -65611,4 +65776,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
