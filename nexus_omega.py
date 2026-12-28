@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.4-RELAY.
+Current release: 48.158.5-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41632,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.4-RELAY"
+VERSION = "48.158.5-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65882,6 +65882,162 @@ app.after_request(_v160_402_plano)
 log.info("💰 402 com linha de plano pré-pago para produtos >= $0,10 (se o corpo ainda não a trouxer)")
 
 
+# ─── camada da Sentinela ───
+# ─── camada da Sentinela: /mempool com preço de prioridade de verdade ───────────────────────────
+# `getRecentPrioritizationFees` devolve a taxa bruta dos slots recentes e, no RPC que só conhece as
+# entradas com compute budget, os 150 valores vêm zerados: p50/p75/p90/max degenerados e as faixas de
+# custo colapsadas em 5000 lamports. Agora o nó lê os últimos 150 blocos e deriva o preço por
+# transação: prioridade = meta.fee − 5000 * nº de assinaturas, e micro-lamports/CU = prioridade*1000/CU,
+# com o valor do slot sendo a mediana das transações que pagaram prioridade (CU ou fee zero descartados).
+# O nº de assinaturas sai de message.header.numRequiredSignatures — presente tanto em transação legada
+# quanto em versionada — e só quando falta cai para o comprimento de `signatures` (lista, das
+# versionadas); `transaction.signature` é string nas legadas e nunca é contado. Os percentis saem só
+# dos slots com valor > 0, e slots_with_a_fee_pct continua dividido pelos 150 slots pedidos. Bloco lido
+# mas sem nenhuma prioridade é resposta honesta (zeros + denominador 0.0); RPC que não devolve blocos
+# volta ao caminho antigo e, sem dado em nenhum dos dois, o pagamento é estornado como antes.
+# /mev-flow não é tocado: continua chamando `_v157_taxas_sol`.
+
+_V161_MEMPOOL_SLOTS = 150
+_V161_MEMPOOL_WORKERS = 8
+_V161_MEMPOOL_TTL = 240.0
+_V161_MEMPOOL_CACHE = {"ts": 0.0, "data": None}
+_V161_TAXAS_PREV = _v157_taxas_sol
+_V161_MEMPOOL_PREV = _v157_mempool
+
+
+def _v161_slot_fees(bloco):
+    """micro-lamports por CU da mediana das transações do bloco que pagaram prioridade (None se nenhuma)."""
+    micros = []
+    for item in ((bloco or {}).get("transactions") or []):
+        if not isinstance(item, dict):
+            continue
+        meta, tx = item.get("meta"), item.get("transaction")
+        if not isinstance(meta, dict) or not isinstance(tx, dict):
+            continue
+        try:
+            fee = int(float(meta.get("fee") or 0))
+            cu = int(float(meta.get("computeUnitsConsumed") or 0))
+        except (TypeError, ValueError):
+            continue
+        if fee <= 0 or cu <= 0:
+            continue
+        n = 0
+        try:
+            n = int(((tx.get("message") or {}).get("header") or {}).get("numRequiredSignatures") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n < 1:
+            sigs = tx.get("signatures")
+            n = len(sigs) if isinstance(sigs, list) and sigs else 1
+        prio = fee - 5000 * n
+        if prio <= 0:
+            continue
+        micros.append(prio * 1000.0 / cu)
+    if not micros:
+        return None
+    micros.sort()
+    m, meio = len(micros), len(micros) // 2
+    return micros[meio] if m % 2 else (micros[meio - 1] + micros[meio]) / 2.0
+
+
+def _v161_taxas_bloco():
+    """Percentis de prioridade dos últimos 150 blocos (micro-lamports por CU) ou _V157Fora."""
+    cache = _V161_MEMPOOL_CACHE
+    if cache.get("data") and time.time() - float(cache.get("ts") or 0) < _V161_MEMPOOL_TTL:
+        return dict(cache["data"])
+    altura = 0
+    for met in ("getSlot", "getBlockHeight"):
+        try:
+            altura = int((SOL._post(met, []) or {}).get("result") or 0)
+        except Exception:
+            altura = 0
+        if altura > 0:
+            break
+    if altura <= 0:
+        raise _V157Fora("solana rpc: no slot height")
+    slots = list(range(max(1, altura - _V161_MEMPOOL_SLOTS + 1), altura + 1))
+    valores, lidos, ex = [], 0, None
+    try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        ex = ThreadPoolExecutor(max_workers=_V161_MEMPOOL_WORKERS)
+        cfg = {"transactionDetails": "full", "rewards": False, "maxSupportedTransactionVersion": 0}
+        futuros = [ex.submit(SOL._post, "getBlock", [s, cfg]) for s in slots]
+        try:
+            for fut in as_completed(futuros, timeout=35):
+                try:
+                    b = (fut.result() or {}).get("result")
+                except Exception:
+                    continue
+                if not isinstance(b, dict):
+                    continue
+                lidos += 1
+                v = _v161_slot_fees(b)
+                if v:
+                    valores.append(v)
+        except Exception as e:
+            log.debug(f"mempool block scan: {type(e).__name__} após {lidos} blocos")
+    except Exception as e:
+        log.debug(f"mempool block scan: {type(e).__name__}: {str(e)[:80]}")
+    finally:
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+    if lidos < 5:
+        raise _V157Fora(f"solana rpc: {lidos} of {len(slots)} blocks readable")
+    valores.sort()
+    pega = (lambda q: valores[min(len(valores) - 1, int(q * len(valores)))])
+    out = {"p50": round(pega(.5), 4), "p75": round(pega(.75), 4), "p90": round(pega(.9), 4),
+           "max": round(valores[-1], 4), "slots_sampled": len(slots), "blocks_read": lidos,
+           "slots_with_a_fee_pct": round(100.0 * len(valores) / len(slots), 1),
+           "basis": "per transaction: fee minus 5000 lamports per signature, over compute units consumed; "
+                    "a slot counts as its median paying transaction", "unit": "micro-lamports per cu"}
+    cache["ts"] = time.time()
+    cache["data"] = dict(out)
+    return dict(out)
+
+
+def _v161_mempool():  # noqa: F811
+    path = "/mempool"
+    try:
+        f = _v161_taxas_bloco()
+    except _V157Fora as e:
+        log.debug(f"mempool: fee por bloco indisponível ({str(e)[:80]})")
+        try:
+            f = _V161_TAXAS_PREV()
+        except _V157Fora:
+            return _v157_sem_fonte(path, e, 60)
+    except Exception as e:
+        log.warning(f"mempool fee por bloco: {type(e).__name__}: {str(e)[:80]}")
+        f = None
+    if not isinstance(f, dict):
+        return _V161_MEMPOOL_PREV()
+    amostra = (SOL._post("getRecentPerformanceSamples", [4]) or {}).get("result") or []
+    tx = sum(int(x.get("numTransactions") or 0) for x in amostra if isinstance(x, dict))
+    seg = sum(int(x.get("samplePeriodSecs") or 0) for x in amostra if isinstance(x, dict))
+    slots = sum(int(x.get("numSlots") or 0) for x in amostra if isinstance(x, dict))
+    cu, usd = 200000, _v157_sol_usd()
+    custo = (lambda micro: int(5000 + math.ceil(micro * cu / 1e6)))
+    niveis = {"economy": custo(f["p50"]), "standard": custo(f["p75"]), "fast": custo(max(f["p90"], 1000))}
+    return {"network": "solana", "priority_fee_micro_lamports_per_cu": f, "tps": round(tx / seg, 1) if seg else None,
+            "slot_time_ms": round(1000.0 * seg / slots) if slots else None,
+            "network_load": ("high" if f["p75"] > 50000 else "elevated" if f["p75"] > 5000 else "normal"),
+            "fee_guidance_lamports": niveis, "guidance_assumes_compute_units": cu,
+            "fee_guidance_usd": {k: round(v / 1e9 * usd, 8) for k, v in niveis.items()} if usd else None,
+            "sol_usd": usd, "source": "solana rpc", "ts": int(time.time()), "provider": "Losbeto/Solana",
+            "version": VERSION}
+
+
+_v157_mempool = _v161_mempool  # noqa: F811
+try:
+    if isinstance(_V157_CONFERIDOS, dict):
+        _V157_CONFERIDOS["/mempool"] = _v161_mempool
+except Exception:
+    pass
+log.info("📊 /mempool: percentis de prioridade derivados dos últimos 150 blocos (fee − 5000/assinatura, por CU)")
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -65907,4 +66063,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.4-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.5-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
