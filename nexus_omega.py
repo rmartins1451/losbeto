@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.157.0-RELAY.
+Current release: 48.158.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -2092,7 +2092,8 @@ class FacilitatorClient:
         }
         try:
             hdrs = self._headers("POST", "/verify")
-            r = requests.post(f"{self.url}/verify", json=body, headers=hdrs, timeout=FAC_VERIFY_TIMEOUT)
+            r = (_v158_cdp(self, "verify", body, FAC_VERIFY_TIMEOUT) if self.is_cdp else
+                 requests.post(f"{self.url}/verify", json=body, headers=hdrs, timeout=FAC_VERIFY_TIMEOUT))
             if r.status_code >= 500:
                 time.sleep(1.5)
                 hdrs = self._headers("POST", "/verify")
@@ -2575,7 +2576,7 @@ class Market:
                     k == "network" or (k.startswith("http:") and k[5:].isdigit()
                                        and int(k[5:]) in (408, 425, 429, 500, 502, 503, 504))
                     for k in _reais)
-                if not _transitorio or _v4126_quiet_ok("top_coins:cg", 300):
+                if not _transitorio or globals().get("_v158_avisar", _v4126_quiet_ok)("top_coins:cg", 6 * 3600):
                     (log.info if _transitorio else log.warning)(
                         f"top_coins indisponível na CoinGecko ({'; '.join(errors)[:240]}) — a "
                         "fonte alternativa e a última lista validada decidem a seguir")
@@ -8717,8 +8718,8 @@ def _build_402(endpoint: str, price_override: float = None):
         _ex = info_out.get("example")
         if _ex is not None:
             try:
-                if len(json.dumps(_ex, default=str)) > 480:
-                    info_out.pop("example", None)
+                if len(json.dumps(_ex, default=str)) > _V158_EX_MAX:
+                    info_out["example"] = _v158_amostra(_ex)
             except Exception:
                 info_out.pop("example", None)
         _res = dict(p.get("resource") or {})
@@ -11268,8 +11269,11 @@ def paid_endpoint(path):
             if _mpp_info is not None:
                 ok, reason, info = True, "mpp", _mpp_info
             else:
+                _v158_preparar(path, handler)
                 ok, reason, info = _verify_payment(path, sig)
             if not ok:
+                if isinstance(info, dict) and info.get("nao_preparado"):
+                    return _v158_recusa(path, info["nao_preparado"], t0, ip)
                 if isinstance(info, dict) and info.get("verify_throttled"):
                     retry_after = max(1, int(info.get("retry_after_seconds", 30)))
                     _limited_body = {"error": "invalid_payment_rate_limited",
@@ -15264,8 +15268,8 @@ body.show-agent .tab-a{display:block}
 <p class="sub">Signed point-in-time Brazil macro archives, global equities and FX,
 counterparty and wallet risk checks, x402 diagnostics and OpenAI-compatible
 inference. Pay per task in USDC or use prepaid credit — no account, no vendor
-lock-in and no provider key to manage. Start with a free live sample, then
-choose the pricing model that fits your workload.</p>
+lock-in and no provider key to manage. Each answer is prepared before the
+payment is captured: when a source is down, nothing is charged.</p>
 <a class="pill8004" href="https://8004scan.io/agents/base/87048">✓&nbsp; ERC-8004 registered on-chain · agent #87048 on Base&nbsp;↗</a>
 <div class="cta">
   <a class="p" href="/try">Try free — 6 live samples</a>
@@ -15336,7 +15340,7 @@ prices are published in the machine-readable catalog.</p>
        Registry, for any registered agent. This node is agent #87048.</p>
     <code>GET /agent-reputation?agentId=87048</code></a>
   <a class="card" href="/wallet-verdict?preview=1"><span class="p">__P_WV__</span>
-    <h3>Wallet Verdict <em>viral</em></h3>
+    <h3>Wallet Verdict</h3>
     <p>A graded verdict on any wallet — WHALE to GHOST — with an LLM roast,
        idempotent via requestKey, plus a free shareable SVG card built to be
        posted.</p>
@@ -15395,10 +15399,9 @@ maintains about this node. Every seal below opens the public proof.</p>
      Human/Agent nunca escondeu nada. Sistema novo por classes (.tab-h/.tab-a
      + body.show-agent), ids duplicados eliminados. -->
 <section class="band alt tab-h"><div class="wrap">
-<h2 id="top">Brazil — the deepest coverage on x402</h2>
+<h2 id="top">Brazil — macro, rates and equities</h2>
 <p class="lede">Central-bank macro, B3 equities and the real interest rate,
-assembled for an international desk. These four are where most of this node's
-revenue actually comes from, assembled with point-in-time vintages and signed daily archives — a depth rarely found on x402.</p>
+assembled for an international desk, with point-in-time vintages and signed daily archives.</p>
 <div class="grid">
   <a class="card" href="/br-brief?preview=1"><span class="p">__P_BRIEF_BR__</span>
     <h3>Brazil Brief <em>flagship</em></h3>
@@ -15459,7 +15462,7 @@ revenue actually comes from, assembled with point-in-time vintages and signed da
     <code>GET /launch-risk</code></a>
   <a class="card" href="/weather?preview=1"><span class="p">__P_WEATHER__</span>
     <h3>Live Weather</h3>
-    <p>The most requested path on this node’s demand radar, now a product: current
+    <p>Current
     conditions (WMO-decoded), the next 24 hours and a 7-day outlook for any city or
     lat/lon on Earth — fused national weather-model grid, no upstream key to manage.</p>
     <code>GET /weather?city=Tokyo</code></a>
@@ -40547,11 +40550,15 @@ def _v4842_fac_settle(self, payment_payload: dict, requirements: dict,
         req_saved = json.loads(json.dumps(requirements))
         _V4842_FAC_CTX.op = {"payload": payload_saved, "requirement": req_saved,
                              "facilitator": self.tag, "facilitator_url": self.url.rstrip("/")}
-        r = requests.post(f"{self.url}/settle", json={
+        corpo = {
             "x402Version": pp.get("x402Version", 2),
             "paymentPayload": pp,
             "paymentRequirements": requirements,
-        }, headers=self._headers("POST", "/settle"), timeout=FAC_SETTLE_TIMEOUT)
+        }
+        r = (_v158_cdp(self, "settle", corpo, FAC_SETTLE_TIMEOUT) if self.is_cdp else
+             requests.post(f"{self.url}/settle", json=corpo, headers=self._headers("POST", "/settle"), timeout=FAC_SETTLE_TIMEOUT))
+        if self.is_cdp and _v158_borda(r):
+            return False, {"error": "facilitator-403:<html> edge", "_http": 403}
         try:
             data = r.json() if r.text else {}
         except Exception:
@@ -41625,7 +41632,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.157.0-RELAY"
+VERSION = "48.158.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -47882,7 +47889,7 @@ def _v4124_rl_send(self, req, **kw):
         if bucket == host:
             log.info(f"⏳ {host} respondeu 429 — novas chamadas a esse host aguardam {wait}s "
                      f"(nesse intervalo elas recebem 429 local, sem ir à rede)")
-        else:
+        elif _v158_avisar("429:" + bucket, 6 * 3600):
             log.info(f"⏳ {host} respondeu 429 à chave COINGECKO_API_KEY — novas chamadas com a chave "
                      f"aguardam {wait}s (as sem chave seguem a própria cota)")
     return r
@@ -48040,7 +48047,7 @@ def _v4125_top_coins_base(n=20):
     except Exception:
         pass
     try:
-        if LEDGER.cache_claim("top_alt:served:log", 600):
+        if LEDGER.cache_claim("top_alt:served:log", 6 * 3600):
             log.info(f"🪙 top_coins({k}): CoinGecko indisponível ({', '.join(kinds) or 'rede'}) — "
                      f"lista AO VIVO da CoinLore ({len(coins)} moedas), fonte declarada em "
                      f"input_sources da resposta")
@@ -53847,7 +53854,8 @@ def _v142_groq_after_429(model, resp, prompt, max_tokens, temperature):
                 txt = ""
             if txt.strip():
                 _V142_GROQ["switches"] += 1
-                log.info(f"Groq: '{model}' em limite de taxa — resposta veio de '{alt}'")
+                if _v158_avisar("groq:troca:" + str(model), 3600):
+                    log.info(f"Groq: '{model}' em limite de taxa — resposta veio de '{alt}' (próximo aviso em 1 h)")
                 return txt, None
             continue
         if r.status_code == 429:
@@ -64151,6 +64159,1368 @@ def _v157_produto_novo(path, fn, preco, texto, params=(), campos="", tags=("Data
 _V146_SEND_MAX_MIN = max(5, _v4133_env_int("AGENT_TG_MAX_MIN", 60))
 
 
+# ═══ Só é cobrado o que já está pronto para entregar ══════════════════════════════════════════
+# Ordem do padrão x402: confere a assinatura → prepara a resposta → liquida → entrega. Se a preparação falha, o cliente
+# recebe o motivo e o mesmo pagamento continua valendo para outra tentativa. Ficam fora os itens cujo conteúdo é o próprio
+# pagamento (planos, recibo, pacote com estorno por item) e os que registram algo para o comprador.
+_V158_FORA = frozenset(CREDIT_PLANS) | {"/bundle", "/bootstrap-trust", "/x402-watch"}
+_V158_STATS = {"preparados": 0, "recusados": 0, "exemplo_casa": 0, "cdp_enxuto": 0, "cdp_enxuto_ok": 0}
+_V158_TENTATIVAS = 6
+_V158_DO_PAGADOR = frozenset(("/wallet-scan", "/job/wallet-audit", "/sanctions", "/onchain-credit"))   # sem parâmetro, leem quem paga
+
+
+def _v158_preparar(path, handler):
+    """Guarda no pedido quem monta o produto; quem confere o pagamento chama e só então liquida."""
+    from flask import g as _g
+    _g._v158 = {"path": path, "fn": handler}
+
+
+def _v158_muitas(digital):
+    """Mesma assinatura preparada vezes demais sem liquidar: para de gastar fonte com ela por 10 min."""
+    if not digital:
+        return False
+    try:
+        n = int((LEDGER.cache_get("prep:" + digital, 600) or {}).get("n") or 0)
+        if n >= _V158_TENTATIVAS:
+            return True
+        LEDGER.cache_set("prep:" + digital, {"n": n + 1})
+    except Exception as e:
+        log.debug(f"contagem de preparos: {e}")
+    return False
+
+
+def _v158_montar(endpoint, payload, vdata, digital):
+    """None = pode liquidar; senão (corpo, código) da recusa, sem cobrança."""
+    from flask import g as _g
+    st = getattr(_g, "_v158", None)
+    if not isinstance(st, dict) or st.get("path") != endpoint or endpoint in _V158_FORA or "res" in st:
+        return None
+    if _v158_muitas(digital):
+        return ({"status": "unavailable", "error": "preparation_retry_limited", "retry_after_seconds": 600, "ts": int(time.time()),
+                 "detail": "This payment was prepared several times without settling. Wait before trying it again."}, 429)
+    _g.losbeto_payer = _v4113_signed_payer(payload, vdata)
+    try:
+        res = _v4104_call(st["fn"], endpoint)
+    except LLMUnavailable:
+        res = _unavailable_body("The AI engine did not answer while this call was being prepared.", 120)
+    except Exception as e:
+        log.error(f"preparo de {endpoint}: {e}\n{traceback.format_exc()}")
+        res = ({"status": "error", "error": "endpoint_failed", "ts": int(time.time())}, 500)
+    if isinstance(res, Response) and res.status_code >= 400:
+        res = (res.get_json(silent=True) or {"status": "error", "error": "endpoint_failure"}, res.status_code)
+    if not _is_error_result(res):
+        _V158_STATS["preparados"] += 1
+        st["res"] = res
+        _v158_anotar(endpoint, False)
+        if (isinstance(res, dict) and endpoint not in _V158_DO_PAGADOR and _is_house_payer(_g.losbeto_payer)
+                and (getattr(_g, "_v158_exemplo", False) or not _request_has_user_input())):
+            _v158_guardar_exemplo(endpoint, res)
+        return None
+    _g.losbeto_payer = ""
+    _V158_STATS["recusados"] += 1
+    corpo, cod = (res[0], res[1]) if isinstance(res, tuple) and len(res) > 1 and isinstance(res[1], int) else (res, 502)
+    _v158_anotar(endpoint, cod >= 500)
+    return corpo if isinstance(corpo, dict) else {"status": "error", "error": "endpoint_failure"}, cod
+
+
+def _v158_anotar(path, falhou):
+    """Falha repetida na preparação tira o produto da vitrine pela mesma regra das conferências de fonte."""
+    if path in _V152_PREGATE_FIRST:
+        return
+    try:
+        _v4111_pregate_record(path, falhou)
+    except Exception as e:
+        log.debug(f"registro do preparo {path}: {e}")
+
+
+_V158_COVER_PREV = _v4113_wallet_cover
+
+
+def _v4113_wallet_cover(endpoint, payload, req, vdata, fingerprint):  # noqa: F811
+    coberto = _V158_COVER_PREV(endpoint, payload, req, vdata, fingerprint)
+    if coberto is not None:
+        return coberto
+    recusa = _v158_montar(endpoint, payload, vdata, fingerprint)
+    return None if recusa is None else (False, "not-prepared", {"nao_preparado": recusa})
+
+
+_V158_CALL_PREV = _v4104_call
+
+
+def _v4104_call(fn, path: str = "", quiet: bool = False):  # noqa: F811
+    """Depois de liquidar, entrega o que foi preparado neste mesmo pedido."""
+    from flask import g as _g, has_request_context as _hrc
+    st = getattr(_g, "_v158", None) if _hrc() else None
+    if isinstance(st, dict) and "res" in st and st.get("path") == path and st.get("fn") is fn:
+        return st.pop("res")
+    return _V158_CALL_PREV(fn, path, quiet)
+
+
+def _v158_recusa(path, recusa, t0, ip):
+    """Resposta de quem pagaria por algo que não dá para entregar agora."""
+    corpo, cod = dict(recusa[0]), int(recusa[1])
+    cod = cod if 400 <= cod <= 599 and cod != 402 else 503
+    for k in ("refunded", "refund_credit_usd", "refund_api_key", "refund_note", "delivery_complete"):
+        corpo.pop(k, None)
+    corpo.update(charged=False, settlement_attempted=False, new_payment_required=False, delivered=False,
+                 note=("Nothing was settled: the answer is prepared before the payment is captured. "
+                       + ("Fix the request and send it again." if cod < 500 and cod != 429 else
+                          "Send this same request with the same payment payload later; do not create another payment.")))
+    if cod >= 500 or cod == 429:
+        try:
+            corpo["retry_after_seconds"] = max(5, min(3600, int(corpo.get("retry_after_seconds") or 60)))
+        except (TypeError, ValueError):
+            corpo["retry_after_seconds"] = 60
+    LEDGER.log_request(path, False, int((time.time() - t0) * 1000), ip, kind="unavailable" if cod >= 500 else "param_rejected",
+                       ua=request.headers.get("User-Agent", ""), params=_clean_params())
+    _v4132_pre_log(path, cod, corpo)
+    r = jsonify(corpo)
+    r.status_code = cod
+    if corpo.get("retry_after_seconds"):
+        r.headers["Retry-After"] = str(corpo["retry_after_seconds"])
+    return r
+
+
+_V158_REJ_PREV = _v4118_note_rejected
+
+
+def _v4118_note_rejected(endpoint, header, reason):  # noqa: F811
+    return False if reason == "not-prepared" else _V158_REJ_PREV(endpoint, header, reason)
+
+
+# ─── carteira da casa sem parâmetro obrigatório: vale o exemplo do catálogo ──────────────────
+# Quem indexa a própria vitrine compra cada produto novo sem conhecer os parâmetros dele. Cliente continua recebendo o
+# 400 grátis com o jeito certo de chamar.
+def _v158_pagador(cab):
+    """Carteira que assinou o pagamento anexado, lida da própria autorização (Base/Polygon e Algorand)."""
+    try:
+        p = json.loads(base64.b64decode(str(cab or "").strip()).decode())
+        inner = p.get("payload") if isinstance(p.get("payload"), dict) else {}
+        aut = inner.get("authorization") if isinstance(inner.get("authorization"), dict) else {}
+        if aut.get("from"):
+            return str(aut["from"])
+        grupo = [x for x in (inner.get("paymentGroup") or []) if isinstance(x, str)]
+        i = inner.get("paymentIndex")
+        if grupo and isinstance(i, int) and 0 <= i < len(grupo):
+            bruto = base64.b64decode(grupo[i])
+            k = bruto.find(b"\xa3snd\xc4\x20")
+            return _v4137_algo_addr(bruto[k + 6:k + 38]) if k >= 0 else ""
+    except Exception:
+        pass
+    return ""
+
+
+_V158_PPC_PREV = _preflight_param_check
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    ruim = _V158_PPC_PREV(path, check_required)
+    if ruim is None or not check_required or not isinstance(ruim[0], dict) or ruim[0].get("error") != "missing_param":
+        return ruim
+    exemplos = ruim[0].get("valid_examples") or {}
+    if not exemplos or not _is_house_payer(_v158_pagador(_pay_sig())):
+        return ruim
+    from werkzeug.datastructures import ImmutableMultiDict, MultiDict
+    args = MultiDict(request.args)
+    nome, valor = next(iter(exemplos.items()))
+    args[nome] = str(valor)
+    request.__dict__["args"] = ImmutableMultiDict(args)
+    from flask import g as _g
+    _g._v158_exemplo = True
+    _V158_STATS["exemplo_casa"] += 1
+    return _V158_PPC_PREV(path, check_required)
+
+
+# ─── carteira do comprador como padrão só quando o produto sabe ler a rede dela ───────────────
+_V158_EVM_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def _v158_carteira_do_pagador():
+    from flask import g as _g, has_request_context as _hrc
+    p = str(getattr(_g, "losbeto_payer", "") or "").strip() if _hrc() else ""
+    return p if _V158_EVM_RE.fullmatch(p) or _V4137_ADDR_RE.match(p) or _V157_MINT_RE.fullmatch(p) else ""
+
+
+
+
+# ═══ O que a máquina lê para decidir a compra ═════════════════════════════════════════════════
+# Texto: quando usar e o que uma chamada devolve, em inglês simples, até 390 caracteres. Sem sinal de igual nem trecho de URL:
+# parâmetro mora no esquema de entrada, e o firewall de quem liquida confunde "palavra=1" com ataque.
+_V158_TEXTO = {
+    "/fear-greed": "Use when an agent needs the crypto Fear and Greed reading before deciding. Index from 0 to 100 with its classification, what "
+                   "that zone has meant and the time of the reading. Source: alternative.me, public and free; here it comes in one schema with a "
+                   "signed receipt. No reading, no charge.",
+    "/pyth-price": "Use when an agent needs a live USD price for a major crypto asset. SOL, BTC, ETH, BNB, XRP, DOGE, ADA or LINK, from Pyth with "
+                   "its confidence interval when available, otherwise CoinGecko, Coinbase or Kraken spot. The source is named in every answer and "
+                   "an unsupported symbol is refused before payment.",
+    "/weather": "Use when an agent needs a weather forecast for a city or for coordinates. Current conditions, the next 24 hours and up to 7 days "
+                "with temperature, precipitation and wind. MET Norway Locationforecast data, CC BY 4.0 attribution included.",
+    "/trust-hash": "Use when an agent needs a signed and timestamped attestation for an audit trail. Ed25519 signature of this node over the time "
+                   "and an optional SHA-256 content hash you supply. Anyone can verify it offline with the key published in the DID document.",
+    "/agent-market": "Use when an agent plans its budget and wants the whole catalog in one machine-readable map. Featured endpoints, cheapest "
+                     "calls, what is free and the prepaid credit plans, in one request.",
+    "/bootstrap-trust": "Use when a developer must test an x402 client end to end and keep a signed receipt. GET or POST answers the standard "
+                        "402 challenge, any x402 v1 or v2 client pays it in USDC on Base, Solana or Algorand, and the answer is an "
+                        "Ed25519-signed receipt with payer, transaction, network and amount.",
+    "/regime": "Use when an agent needs to know whether crypto is in a bull, bear or chop regime right now. Regime from 24h and 7d momentum and "
+               "volatility of the top ten coins, with confidence. Send a symbol to add the regime of that asset against its 20, 50 and 200-day "
+               "averages, RSI and ATR.",
+    "/web-search": "Use when an agent needs current web results beyond its training data. Up to ten results for any query, each with title, link "
+                   "and text snippet, and the search provider named. No result, no charge.",
+    "/ai-news": "Use when an agent needs the latest crypto and markets headlines. Title, link, source and time of each headline, newest first.",
+    "/geo-alpha": "Use when an agent compares the price of bitcoin between countries. Price on a domestic exchange in local currency, the same "
+                  "price in USD, the premium or discount to the global market and the 24h volume of that pair. Brazil, South Korea, Turkey, "
+                  "Mexico, India, Japan, euro area, UK, Australia, South Africa and Indonesia.",
+    "/sentiment": "Use when an agent needs the sentiment bias of one coin with the inputs behind it. Bullish, bearish or neutral with a score, "
+                  "from its 24h and 7d price change and the Fear and Greed index, each input and source named.",
+    "/anomalias": "Use when an agent wants what is moving abnormally right now. Every liquid USDT pair on Binance measured against the median "
+                  "move of the whole market: 24h change, volume and deviation score, largest first. A minimum move in percent can be set.",
+    "/forex-rate": "Use when an agent needs a live FX rate for any pair of major currencies. Rate, inverse and date for two ISO 4217 codes such "
+                   "as EUR/USD, USD/JPY or USD/BRL, with the provider named. Source: ExchangeRate-API, public reference table.",
+    "/commodity-price": "Use when an agent needs a live price for gold, silver, oil, copper or natural gas. Front-month futures price in USD "
+                        "with unit, contract and daily change; the source is named in every answer.",
+    "/stock-quote": "Use when an agent needs a live quote for a US-listed stock. Last price in USD with previous close and daily change, taken "
+                    "from the first live provider that answers and named in the response.",
+    "/jupiter-swap": "Use when an agent must price a Solana swap before executing it. Jupiter quote for the pair and size you send, or for any "
+                     "two mints: output, minimum received at your slippage, price impact and the DEXs on the route.",
+    "/sinais": "Use when an agent needs a ranked momentum feed. Top-20 coins scored against each other on 1h, 24h and 7d moves: direction, "
+               "confidence, relative strength and whether the horizons agree. Pick one horizon or the blend. Heuristic, with the method in the "
+               "answer.",
+    "/analise": "Use when an agent wants a short written read of the market or of one asset. AI analysis grounded only in live numbers returned "
+                "with it: top five coins, Fear and Greed and the daily levels of the asset. Ends with bias, confidence and the level that "
+                "invalidates it.",
+    "/macro-calendar": "Use when an agent must know the next macro decision that moves markets. Upcoming FOMC, US payrolls, US CPI and Copom "
+                       "dates with UTC time, timestamp and hours left, from the official published schedules. Can be limited to US or Brazil. "
+                       "No forecasts.",
+    "/earnings-whisper": "Use when an agent needs the recent earnings of a US company against estimates. Reported EPS, estimated EPS and the "
+                         "surprise in percent for the last four quarters, with the data provider named.",
+    "/token-intel": "Use when an agent must vet a token before executing a trade. Contract address or ticker in; liquidity, volume, pair age, "
+                    "buy and sell flow, risk flags by declared rules (honeypot pattern, wash-trading signature, thin liquidity) and a short AI "
+                    "verdict.",
+    "/research-brief": "Use when an agent needs a sourced written answer to a research question. Live web sources are gathered first, then an AI "
+                       "synthesis gives the answer, the key points and the list of sources used.",
+    "/deep-think": "Use when an agent must reason through a market question. Hypothesis, evidence for and against, bull, base and bear scenarios "
+                   "with probabilities and what would prove it wrong, grounded in live prices and Fear and Greed, in the language of the question.",
+    "/agent-call": "Use when an agent knows its task but not the endpoint. Describe the task in plain English: this node picks the best endpoint "
+                   "of its own catalog within the budget, runs it and returns the data with a routing receipt that names the endpoint chosen.",
+    "/wallet-scan": "Use when an agent must profile a wallet before trusting it. Solana, Algorand, Base, Ethereum, Arbitrum, Optimism or Polygon "
+                    "address in; native balance, known tokens with USD value, activity, risk flags by declared rules and a short AI profile. "
+                    "Without an address it reads the wallet that pays.",
+    "/sanctions": "Use when an agent must screen a wallet or a name against the OFAC SDN list before transacting. The list comes from the US "
+                  "Treasury and is refreshed daily: status, matching entries and the time of the copy used. Informational screening, not legal "
+                  "advice.",
+    "/relatorio": "Use when an agent needs a written market report for the day, the week or the month. AI report over live data returned with it: "
+                  "top ten, regime, Fear and Greed, anomalies and the next macro events; sections for macro, sectors, risks and three trade "
+                  "ideas with triggers.",
+    "/market-brief": "Use when an agent needs its morning market check in one call. Risk-on, risk-off or selective verdict with regime, Fear and "
+                     "Greed, top signals, largest anomalies and the next macro events. A focus on BTC, ETH, SOL, macro or rotation can be added.",
+    "/portfolio-copilot": "Use when an agent needs an allocation view from DeFi yields, market regime and credit profile. Target weights by "
+                          "regime, best yields with at least $1M of liquidity, stablecoin yields, exchange gaps and, when a wallet is sent, an "
+                          "on-chain credit score.",
+    "/launch-risk": "Use when an agent must decide AVOID, WATCH or SIZE on a new Solana token. Mint and freeze authority, holder concentration, "
+                    "liquidity and flow read live, the rules that fired and an AI verdict with its reasons.",
+    "/council": "Use when an agent wants several independent market views and a synthesis in one call. Five specialist AI agents (risk, regime, "
+                "launches, liquidity and contrarian) vote in parallel over live data and a chair writes the consensus; every vote is returned.",
+    "/launch-sniper": "Use when an agent needs one call to pick or reject new Solana launches. Newest launches, or the one token you send, with "
+                      "liquidity, age, flow and triage, mint and freeze authority read on-chain for the top three, the current Jito tip for "
+                      "inclusion and execution rules.",
+    "/ping402": "Use when an agent must test the full x402 payment loop for a tenth of a cent. Challenge, wallet signature, settlement and JSON "
+                "delivery against a live seller. Returns a signed liveness receipt, the node version and where the free samples and the catalog "
+                "are.",
+    "/gas-price": "Use when an agent must decide when to send a Base transaction. Current gas price and a forecast for about ten minutes ahead "
+                  "(Holt double exponential smoothing over the readings of this node), with a send-now or wait recommendation and the sample "
+                  "size.",
+    "/chain-balance": "Use when an agent must check the native and token balances of an address. Up to 20 ERC-20 tokens by contract or symbol, "
+                      "transaction count, wallet class with its rule and ENS name, on Base, Ethereum, Arbitrum, Optimism or Polygon.",
+    "/chain-tx": "Use when an agent must confirm the status, fee and confirmations of a transaction. Also the token transfers inside it, pending "
+                 "state and an optional plain-English explanation, on Base, Ethereum, Arbitrum, Optimism and Polygon. Unknown hash, no charge.",
+    "/chain-supply": "Use when an agent needs the exact total supply of an ERC-20. Supply as an exact decimal and in raw units, plus name, symbol "
+                     "and decimals read from the contract, sent as an address or a known symbol. Base, Ethereum, Arbitrum, Optimism, Polygon.",
+    "/agent-reputation": "Use when an agent must check the on-chain ERC-8004 identity and reputation of another AI agent. Owner, agent URI and "
+                         "the feedback summary read from the registries on Base for any agent id. Unknown id, no charge.",
+    "/wallet-verdict": "Use when an agent wants a quick shareable grade for an EVM wallet on Base. Grade from GHOST to WHALE with the facts behind "
+                       "it, a one-line roast and a card image to share. Entertainment, not financial advice.",
+    "/global-morning-brief": "Use when an agent needs a daily cross-asset briefing. FX, commodities, equities, crypto and macro numbers with an "
+                             "AI strategist synthesis, generated once a day; the answer carries the time of the run.",
+    "/equity-dossier": "Use when an agent needs a full written report on one US stock. Live quote, recent earnings, macro context and an AI "
+                       "analyst verdict with levels, with the data used returned next to the text.",
+    "/event-playbook": "Use when an agent must prepare for a macro event: FOMC, payrolls, CPI or Copom. Official date, live baseline for gold, "
+                       "EUR/USD, BTC and SPY, a hawkish, in-line and dovish grid across USD, gold, equities and crypto, and an AI strategist note.",
+    "/council-deep": "Use when an agent wants the five-agent council with a full action plan. The five votes plus thesis, action plan with ranges, "
+                     "risk map, the conditions that would flip the verdict and a 24-hour watchlist.",
+    "/correlation-matrix": "Use when an agent must see how crypto, equities, gold, oil, the dollar and bonds move together. 90-day correlation "
+                           "matrix of BTC, ETH, SOL, S&P 500, Nasdaq, gold, oil, the dollar index and 20-year bonds, the best diversifier and a "
+                           "short AI read.",
+    "/sector-rotation": "Use when an agent must see which sectors lead and what stage of the cycle that suggests. Eleven S&P 500 sectors, BTC and "
+                        "gold ranked by 1 and 3-month returns, cyclicals against defensives, cycle stage and an AI read.",
+    "/x402-audit": "Use when an agent must check that an x402 endpoint is safe to pay before sending money to it. Probes the URL and returns a "
+                   "verdict with every finding: shape of the 402 challenge, networks, price, receiver, discovery metadata and latency, each with "
+                   "its severity.",
+    "/world-quote": "Use when an agent needs an equity quote from a global exchange in one schema. NYSE, Nasdaq, B3, Tokyo, Shanghai, "
+                    "Shenzhen, Hong Kong, London, Xetra, Paris, Amsterdam, Milan, Madrid, SIX, Toronto, Sydney or India: price, currency and "
+                    "daily change for a ticker and a market.",
+    "/llm": "Use when an agent needs a one-off LLM answer paid per call, without managing provider keys. Ask anything in plain language and get "
+            "the first answer from several providers with automatic failover; the model that answered is named. Flat price.",
+    "/v1/chat/completions": "Use when an agent needs OpenAI-compatible chat completions paid per call, with no API key. Standard request body in, "
+                            "standard chat completion out: any OpenAI SDK works by changing the base URL. USDC on Base, Solana or Algorand is "
+                            "the only credential.",
+    "/extract": "Use when an agent must turn messy text into strict JSON fields with no invented values. Send the text and the fields you want: "
+                "exactly those keys come back, null for what the text does not state. Works on invoices, emails, contracts and scraped pages. "
+                "No valid JSON, no charge.",
+    "/translate": "Use when an agent must translate text and keep numbers, URLs and names intact. Any language pair; only the translation comes "
+                  "back, with currency, code and line breaks untouched.",
+    "/br-cnpj": "Use when an agent must look up a Brazilian company in the federal CNPJ registry. Legal name, registry status, opening date, main "
+                "activity, size, city, state and number of partners. Shows whether a supplier is active before it is paid. Unknown number, no "
+                "charge.",
+    "/br-cep": "Use when an agent must turn a Brazilian postal code (CEP) into an address. Street, neighborhood, city, state and coordinates when "
+               "available. A CEP resolves to a street, not to a door number. Unknown CEP, no charge.",
+    "/classify": "Use when an agent must route text into one of your labels. The answer is exactly one label from the closed set you send, copied "
+                 "verbatim, with a confidence from 0 to 1. Support triage, intent routing, spam checks. No valid label, no charge.",
+    "/summarize": "Use when an agent must shrink a page, thread or filing before spending context on it. One to eight sentences in the language "
+                  "you choose, using only facts stated in the text, with numbers kept exact.",
+    "/prompt-guard": "Use when an agent is about to read text it did not write: a web page, an email, a tool result. Returns allow, review or "
+                     "block, a risk score from 0 to 100 and which of 12 declared safety rules matched, hidden characters included. Rule-based, "
+                     "no model call.",
+    "/sentiment-consensus": "Use when an agent wants to know whether four sentiment measures agree. Fear and Greed survey, market-cap momentum, "
+                            "breadth of the top 50 and realized volatility: composite score, the spread between them as a confidence signal and "
+                            "a note when survey and breadth contradict each other.",
+    "/oracle-consensus": "Use when an agent must not trust a single price feed before executing. Median price of SOL, BTC or ETH across Coinbase, "
+                         "Kraken, Bitstamp, Binance.US and other live feeds, with the spread in basis points, outliers, latency per source and an execution "
+                         "verdict.",
+    "/br-macro": "Use when an agent needs the official macro series of Brazil with a read. Selic target, CDI, 12-month IPCA, IGP-M, USD/BRL PTAX "
+                 "and EUR/BRL from the Central Bank, plus the real interest rate and what it means for positioning.",
+    "/br-equity": "Use when an agent needs a B3 stock or the Ibovespa in BRL and USD. Last price in BRL with previous close and daily change, and "
+                  "the same value in USD at the PTAX rate of the Central Bank. PETR4, VALE3, ITUB4, IBOV and other B3 tickers.",
+    "/br-curve": "Use when an agent needs the interest-rate structure of Brazil. Selic target, CDI annualised on 252 business days, TJLP and "
+                 "12-month IPCA, the real rate by the Fisher relation, the CDI to Selic spread as a data check and a carry-trade reading.",
+    "/job/token-research": "Use when an agent must decide in one call whether a token is AVOID, CAUTION or OK. One payment covers the resolved "
+                           "address, liquidity and flow flags, contract authority checks on Solana, tradable pairs and market regime, with the "
+                           "rule that produced the verdict.",
+    "/job/wallet-audit": "Use when an agent must vet a counterparty wallet before trusting it. One payment covers balances and holdings, OFAC "
+                         "sanctions screening and risk flags, composed into one verdict: BLOCK, CAUTION or CLEAR. Without an address it checks "
+                         "the wallet that pays.",
+    "/job/br-market-brief": "Use when an agent needs the Brazilian market briefing in one payment. Central Bank macro series, yield curve, "
+                            "Ibovespa and crypto regime, with the real interest rate and a short written brief.",
+    "/br-archive": "Use when an agent must prove what Brazilian markets looked like on a past day. One signed snapshot per day: Selic, CDI, IPCA, "
+                   "IGP-M, PTAX, the Ibovespa close and Fear and Greed, frozen as published and signed with the Ed25519 key of this node. "
+                   "Verify it offline. No snapshot, no charge.",
+    "/br-asof": "Use when a backtest needs a Brazilian macro series as it was known on a past date. Selic, CDI, 12-month IPCA, IGP-M, PTAX and "
+                "EUR/BRL at the vintage published on the date you send, so later revisions do not leak into the test. Each value carries its "
+                "Merkle leaf and the signed root of the day.",
+    "/br-revisions": "Use when an agent needs how Brazilian statistics were revised over time. First print, every correction, the size of each "
+                     "revision in basis points and when this node observed it, recorded as published by the source.",
+    "/br-pix-parse": "Use when an agent must check a Pix code before paying it. Decodes the full BR Code string of a QR: key, amount, merchant, "
+                     "city and txid, and whether the CRC16 checksum matches, so a truncated or altered code is caught before money moves.",
+    "/br-pix-code": "Use when an agent must be paid in Brazil and needs a Pix copy-and-paste code. Static BR Code for a Pix key, with optional "
+                    "name, city, amount and txid, a correct CRC16 and a self-check that parses back what was built.",
+    "/br-bizdays": "Use when an agent must count Brazilian business days or annualize a rate on 252. Days between two dates in the ANBIMA "
+                   "convention and the year fraction ready for the exponent, or the full list of bank holidays of a year with the movable ones "
+                   "computed.",
+    "/global-rates": "Use when an agent needs the six major central-bank policy rates in one call. Federal Reserve, ECB, PBoC, Bank of Japan, "
+                     "Central Bank of Russia and the Selic, from the BIS series checked against primary sources, with the differential to the "
+                     "Fed in percentage points.",
+    "/forecast": "Use when an agent needs a price range for a major crypto asset. Quantile gradient boosting trained on this node gives p10, p50 "
+                 "and p90 for 6h, 24h, 3d or 7d on BTC, ETH, SOL, BNB, XRP, DOGE, ADA and LINK, with its walk-forward error in every answer. "
+                 "Not financial advice.",
+    "/ecosystem-pulse": "Use when an agent or builder sizes demand for x402 services from real request traffic. Most requested endpoints of this "
+                        "node with a heat score, 7-day trends, distinct agent addresses, share of monitoring traffic and themes emerging in the "
+                        "requests.",
+    "/x402-watch": "Use when a seller or buyer must be told when an x402 endpoint breaks or changes price. Measured now and every 30 minutes for "
+                   "30 days: status, latency, shape of the 402 and price in USDC. Changes are posted to the webhook you send, and the current "
+                   "state is free to read at any time.",
+    "/br-macro-snapshot": "Use when an agent needs the key macro numbers of Brazil at the lowest price. Selic target, daily CDI, 12-month IPCA, "
+                          "IGP-M, USD/BRL PTAX and EUR/BRL in one call, plus the real interest rate, from the Central Bank of Brazil.",
+    "/fetch": "Use when an agent must read a public web page or API mid-task and get it back as JSON. Status, content type, final URL after "
+              "redirects and the text of the page, with a size limit. Private addresses are refused.",
+    "/api/v1/best": "Use when an agent does not know which endpoint fits its task and wants one ranked pick. Describe the task in plain English: "
+                    "the best endpoint of this catalog comes back with its price, free sample, payment link and what other buyers of it also "
+                    "bought.",
+    "/bundle": "Use when an agent needs two to five endpoints and wants to pay once. List the paths, or omit them and the node picks from what "
+               "you probed before. A set that would cost less bought one by one is refused without charge, and items that fail are credited "
+               "back. Fixed price.",
+}
+for _v158_p, _v158_t in _V158_TEXTO.items():
+    if _v158_p in BASE_PRICES or _v158_p in ENDPOINT_DESC:
+        ENDPOINT_DESC[_v158_p] = _v158_t
+
+# Etiquetas: como quem procura descreve a tarefa. Até cinco, minúsculas, com hífen.
+_V158_ETIQUETAS = {
+    "/fear-greed": "fear-and-greed-index crypto-sentiment market-mood bitcoin-sentiment",
+    "/pyth-price": "crypto-price bitcoin-price ethereum-price solana-price price-oracle",
+    "/weather": "weather-forecast city-weather current-weather temperature rain-forecast",
+    "/trust-hash": "timestamp-proof signed-attestation audit-trail content-hash notarization",
+    "/agent-market": "api-catalog service-directory agent-budget pricing-list",
+    "/bootstrap-trust": "x402-test payment-test signed-receipt client-integration",
+    "/regime": "market-regime bull-or-bear trend-detection rsi moving-average",
+    "/mempool": "solana-priority-fee transaction-fee network-congestion solana-tps",
+    "/web-search": "web-search google-search search-results current-information",
+    "/ai-news": "crypto-news market-news headlines latest-news",
+    "/geo-alpha": "bitcoin-premium kimchi-premium local-crypto-price btc-brl price-by-country",
+    "/sentiment": "coin-sentiment crypto-sentiment bullish-or-bearish token-mood",
+    "/anomalias": "unusual-moves top-movers volume-spike market-scanner",
+    "/dex-screen": "dex-pairs token-search token-liquidity dex-price token-price",
+    "/forex-rate": "exchange-rate currency-conversion fx-rate usd-brl eur-usd",
+    "/commodity-price": "gold-price oil-price commodity-price silver-price natural-gas-price",
+    "/stock-quote": "stock-price stock-quote us-equities ticker-price",
+    "/jupiter-swap": "solana-swap-quote jupiter-quote best-route slippage token-swap",
+    "/rugcheck": "rug-pull-check token-safety mint-authority solana-token-security honeypot-check",
+    "/pump-monitor": "new-tokens token-launches memecoins launch-monitor",
+    "/defi-yield": "defi-yields best-apy stablecoin-yield yield-farming tvl",
+    "/swarm-vote": "peer-nodes node-health consensus",
+    "/sinais": "trading-signals momentum-signals crypto-signals relative-strength",
+    "/win-rate-verified": "signal-track-record win-rate signed-performance signal-accuracy",
+    "/analise": "market-analysis asset-analysis technical-levels ai-analysis",
+    "/holder-concentration": "token-holders top-holders holder-distribution solana-token whale-ownership",
+    "/sec-filing": "sec-filings 10-k 8-k edgar company-filings",
+    "/backtest": "backtest strategy-test sharpe-ratio drawdown trading-strategy",
+    "/tg-premium": "trading-alerts alert-feed whale-alerts market-alerts",
+    "/onchain-credit": "wallet-credit-score solana-wallet wallet-reputation onchain-score",
+    "/macro-calendar": "economic-calendar fomc-date cpi-date copom payrolls-date",
+    "/earnings-whisper": "earnings eps-surprise earnings-estimates quarterly-results",
+    "/token-intel": "token-due-diligence token-risk liquidity-check contract-check wash-trading",
+    "/research-brief": "research answer-with-sources web-research cited-summary",
+    "/deep-think": "market-question scenario-analysis reasoning investment-thesis",
+    "/agent-call": "task-router find-and-run natural-language-api tool-routing",
+    "/wallet-scan": "wallet-profile wallet-balance wallet-holdings counterparty-check address-lookup",
+    "/whale-alert": "whale-transfers usdc-transfers large-transactions base-chain",
+    "/smart-money": "exchange-reserves whale-wallets exchange-flows labelled-wallets",
+    "/sanctions": "sanctions-screening ofac-check sdn-list aml wallet-screening",
+    "/relatorio": "market-report daily-report weekly-report ai-report",
+    "/arbitrage": "crypto-arbitrage exchange-spread price-difference bid-ask",
+    "/cross-chain": "dex-cex-spread solana-arbitrage price-gap jupiter",
+    "/copytrade": "peer-signals copy-trading signal-relay",
+    "/market-brief": "market-summary morning-brief risk-on-risk-off market-overview",
+    "/multi-chain-arbitrage": "cross-chain-price eth-price-by-chain chain-arbitrage liquidity-by-chain",
+    "/agent-composable": "market-snapshot all-in-one-market regime-and-signals market-context",
+    "/alpha-signal": "high-confidence-signals momentum-alerts trade-ideas crypto-signals",
+    "/insider-track": "early-buyers token-flow buy-sell-ratio new-token-momentum",
+    "/mev-flow": "jito-tip mev solana-tip-estimate landed-tips",
+    "/portfolio-copilot": "portfolio-allocation asset-allocation yield-allocation rebalancing",
+    "/launch-risk": "new-token-risk launch-check avoid-or-buy solana-launch token-verdict",
+    "/forex-arbitrage": "triangular-arbitrage fx-arbitrage currency-triangle bid-ask",
+    "/council": "multi-agent-debate second-opinion consensus-view market-view",
+    "/launch-sniper": "new-solana-tokens token-sniper launch-filter jito-tip",
+    "/whale-dossier": "whale-report large-holders usdc-mint-burn whale-screening",
+    "/thesis-engine": "trade-plan entry-and-stop trading-thesis position-size",
+    "/starter-pack": "starter-bundle catalog-trial five-reports",
+    "/ping402": "x402-hello-world payment-smoke-test x402-ping client-test",
+    "/chain-block": "latest-block block-number block-by-number evm-block base-block",
+    "/gas-price": "gas-price base-gas gas-forecast when-to-send transaction-fee",
+    "/chain-balance": "wallet-balance erc20-balance eth-balance usdc-balance token-balances",
+    "/chain-ens": "ens-lookup resolve-ens ens-name reverse-ens",
+    "/chain-tx": "transaction-status tx-receipt transaction-lookup confirmations tx-explainer",
+    "/agent-reputation": "erc-8004 agent-identity agent-reputation agent-trust",
+    "/wallet-verdict": "wallet-grade wallet-roast shareable-card wallet-personality",
+    "/global-morning-brief": "daily-briefing global-markets cross-asset-brief premarket",
+    "/equity-dossier": "stock-report equity-research company-report stock-analysis",
+    "/event-playbook": "fomc-playbook event-trading cpi-scenarios macro-scenarios",
+    "/portfolio-stress": "stress-test portfolio-risk scenario-loss risk-analysis",
+    "/council-deep": "deep-market-report action-plan risk-map multi-agent-report",
+    "/correlation-matrix": "asset-correlation diversification cross-asset correlation-matrix",
+    "/sector-rotation": "sector-performance sector-rotation business-cycle sp500-sectors",
+    "/x402-audit": "x402-audit endpoint-check payment-safety x402-validator",
+    "/world-quote": "global-stocks international-quotes foreign-stock-price b3 tokyo-stock",
+    "/llm": "ask-ai llm-answer text-generation ai-completion gpt",
+    "/v1/chat/completions": "chat-completions openai-compatible llm-api text-generation",
+    "/extract": "extract-json structured-data invoice-parser text-to-json entity-extraction",
+    "/translate": "translate translation portuguese-english localization",
+    "/br-cnpj": "cnpj company-registry brazil-company kyb supplier-check",
+    "/br-cep": "cep brazil-postal-code address-lookup zip-code brazil-address",
+    "/classify": "text-classification label-text intent-detection spam-check ticket-routing",
+    "/summarize": "summarize tldr text-summary shorten-text",
+    "/prompt-guard": "text-safety untrusted-content content-screening agent-security",
+    "/sentiment-consensus": "sentiment-composite market-breadth volatility-index contrarian-signal",
+    "/oracle-consensus": "median-price price-feed-check oracle-deviation multi-source-price",
+    "/br-macro": "selic ipca brazil-macro ptax cdi",
+    "/br-equity": "b3-stock ibovespa petr4 brazil-stocks",
+    "/br-brief": "brazil-market-report brazil-economy selic ibovespa",
+    "/br-agro": "soybean-price corn-price coffee-price cattle-price brazil-agriculture",
+    "/br-curve": "brazil-interest-rate real-interest-rate cdi carry-trade",
+    "/job/token-research": "token-research token-verdict due-diligence contract-check",
+    "/job/wallet-audit": "wallet-audit counterparty-risk sanctions-check kyc",
+    "/job/br-market-brief": "brazil-market-brief selic ibovespa brazil-summary",
+    "/br-archive": "historical-snapshot point-in-time-data brazil-history signed-data",
+    "/br-asof": "as-of-date backtest-data vintage-data brazil-macro-history",
+    "/br-revisions": "data-revisions vintage-data statistics-revisions brazil-macro",
+    "/br-pix-parse": "pix-decoder br-code qr-code-check pix-validation",
+    "/br-pix-code": "pix-code create-pix br-code receive-payment-brazil",
+    "/br-bizdays": "business-days brazil-holidays day-count anbima bank-holidays",
+    "/br-doc": "cnpj-validator cpf-validator check-digit brazil-tax-id",
+    "/global-rates": "central-bank-rates policy-rate fed-funds-rate ecb-rate interest-rates",
+    "/forecast": "price-forecast bitcoin-forecast price-range prediction-interval",
+    "/ecosystem-pulse": "x402-demand agent-traffic api-demand usage-trends",
+    "/x402-watch": "uptime-monitor price-change-alert x402-monitoring webhook-alert",
+    "/br-macro-snapshot": "selic-rate ipca-inflation usd-brl brazil-rates",
+    "/fetch": "fetch-url read-webpage scrape-page page-to-text url-to-json",
+    "/api/v1/best": "find-api endpoint-recommendation best-api tool-search",
+    "/bundle": "api-bundle multi-call one-payment bundle",
+    "/chain-network": "chain-status network-health gas-now block-time finalized-block",
+    "/chain-nonce": "next-nonce account-nonce pending-transactions transaction-count",
+    "/chain-supply": "token-supply total-supply erc20-supply usdc-supply",
+    "/chain-contract": "contract-info is-contract proxy-check token-metadata eip-7702",
+    "/chain-transfers": "token-transfers wallet-transfers erc20-transfers transaction-history",
+}
+_V158_ETQ_PREV = _service_tags
+
+
+def _service_tags(endpoint: str) -> list:  # noqa: F811
+    proprias = [t[:32] for t in _V158_ETIQUETAS.get(endpoint, "").split()][:5]
+    return proprias or _V158_ETQ_PREV(endpoint)
+
+
+# O exemplo do verificador de texto é um recado comum: metadado com ordem dirigida a um agente é recusado pelas vitrines.
+_V158_GUARDA_EX = "Hello team, the quarterly report is attached. Please review section two before Friday and send your comments to the group."
+ENDPOINT_BODY_SCHEMAS["/prompt-guard"] = dict(ENDPOINT_BODY_SCHEMAS["/prompt-guard"], example={"text": _V158_GUARDA_EX})
+ENDPOINT_PARAM_HINTS["/prompt-guard"] = {"text": _V158_GUARDA_EX}
+ENDPOINT_TAGS["/prompt-guard"] = ["Security", "Guardrails", "TextSafety", "Agents"]
+_PARAM_REQUIRED["/prompt-guard"] = [[tuple(_x[:2]) + (_V158_GUARDA_EX,) for _x in _g158] for _g158 in _PARAM_REQUIRED["/prompt-guard"]]
+if "/prompt-guard" in ENDPOINT_REQUIRED_PARAMS:
+    ENDPOINT_REQUIRED_PARAMS["/prompt-guard"] = {"text": _V158_GUARDA_EX}
+
+
+# ─── exemplo de saída: o comprador vê a forma da resposta sem pagar, inclusive no cabeçalho ───
+_V158_EX_MAX = 900
+_V158_RUIDO = ("naturalLanguageDescription", "useCases", "sampleQueries", "pricingRationale", "dataFreshness", "ranking_hints")
+_V158_EX_FORA = ("recommended_next", "_input_freshness", "input_sources", "preview_note", "version")
+
+
+def _v158_enxugar(o, texto, itens, nivel=0):
+    if isinstance(o, dict):
+        return {str(k)[:60]: _v158_enxugar(x, texto, itens, nivel + 1) for k, x in list(o.items())[:30]} if nivel < 5 else {}
+    if isinstance(o, (list, tuple)):
+        return [_v158_enxugar(x, texto, itens, nivel + 1) for x in list(o)[:itens]]
+    if isinstance(o, str):
+        return o if len(o) <= texto else o[:texto - 3].rstrip() + "..."
+    return o if o is None or isinstance(o, (bool, int, float)) else str(o)[:texto]
+
+
+def _v158_amostra(dado, limite=_V158_EX_MAX):
+    """A mesma forma da entrega em até `limite` caracteres de JSON: lista com um ou dois itens, texto cortado e, se ainda
+    não couber, só os primeiros campos."""
+    if not isinstance(dado, dict):
+        return {}
+    base = {k: v for k, v in dado.items() if k not in _V158_EX_FORA}
+    r = {}
+    for texto, itens in ((160, 2), (110, 1), (60, 1), (36, 1)):
+        r = _v158_enxugar(base, texto, itens)
+        if len(json.dumps(r, default=str)) <= limite:
+            return r
+    curto = {}
+    for k, v in r.items():
+        if len(json.dumps({**curto, k: v}, default=str)) <= limite:
+            curto[k] = v
+    return curto
+
+
+_V158_EX_FIXO = {"/v1/chat/completions": {
+    "id": "chatcmpl-lsb-example", "object": "chat.completion", "created": 1798000000, "model": "losbeto-fast", "choices": [
+        {"index": 0, "message": {"role": "assistant", "content": "Risk appetite is mixed: majors are flat while volume thins out."},
+         "finish_reason": "stop"}], "usage": {"prompt_tokens": 14, "completion_tokens": 13, "total_tokens": 27}},
+    "/prompt-guard": {"verdict": "allow", "risk_score": 0, "matched_rules": [], "rules_checked": 12, "chars_scanned": 124, "truncated": False,
+                      "ts": 1798000000, "provider": "Losbeto/Guard"}}
+
+
+def _v158_suspeito(o):
+    """Texto de terceiros (manchete, página, busca) com cara de ordem para agente não entra na vitrine."""
+    try:
+        return _guard_scan(json.dumps(o, ensure_ascii=False, default=str))["risk_score"] >= 35
+    except Exception:
+        return False
+
+
+def _v158_so_forma(o):
+    if isinstance(o, dict):
+        return {k: _v158_so_forma(x) for k, x in o.items()}
+    if isinstance(o, list):
+        return [_v158_so_forma(x) for x in o]
+    return "(text)" if isinstance(o, str) and len(o) > 24 else o
+
+
+def _v158_exemplo(endpoint):
+    """Última amostra conhecida do produto; sem amostra em memória vale a guardada (até 90 dias), porque é a forma que importa."""
+    if endpoint in CREDIT_PLANS:
+        return {}
+    if endpoint in _V158_EX_FIXO:
+        return dict(_V158_EX_FIXO[endpoint])
+    chave = "exemplo:" + endpoint
+    dado = None
+    try:
+        for k in (() if endpoint in _PREVIEW_REQUIRE_PAYMENT else (endpoint, _preview_key(endpoint))):
+            rec = _PREVIEW_CACHE.get(k) or _preview_db_get(k)
+            if rec and isinstance(rec.get("data"), dict) and not _is_error_result(rec["data"]):
+                dado = rec["data"]
+                break
+    except Exception as e:
+        log.debug(f"amostra de {endpoint}: {e}")
+    if not dado:
+        try:
+            guardado = LEDGER.cache_get(chave, 90 * 86400)
+        except Exception:
+            guardado = None
+        return guardado if isinstance(guardado, dict) else {}
+    return _v158_guardar_exemplo(endpoint, dado)
+
+
+def _v158_guardar_exemplo(endpoint, dado):
+    """Guarda a forma da entrega uma vez por dia; só entram respostas a pedidos sem dado do cliente."""
+    ex = _v158_amostra(dado)
+    ex = _v158_so_forma(ex) if ex and _v158_suspeito(ex) else ex
+    try:
+        if ex and LEDGER.cache_get("exemplo:" + endpoint, 86400) is None:
+            LEDGER.cache_set("exemplo:" + endpoint, ex)
+    except Exception as e:
+        log.debug(f"guardar amostra de {endpoint}: {e}")
+    return ex
+
+
+_V158_BLOB_PREV = _bazaar_blob
+
+
+_V158_DOCS_PARAM = {}
+
+
+def _v158_docs_param() -> dict:
+    """{endpoint: [(nome, tipo, texto, opções)]} de todos os parâmetros que o OpenAPI publica (a mesma lista que o produto lê)."""
+    if not _V158_DOCS_PARAM:
+        _V158_DOCS_PARAM[""] = []                # enquanto monta, quem perguntar recebe vazio em vez de montar de novo
+        try:
+            with app.test_request_context("/openapi.json"):
+                doc = _build_openapi()
+            doc = doc.get_json() if isinstance(doc, Response) else doc
+            for ep, ops in (doc.get("paths") or {}).items():
+                linhas = {}
+                for op in (ops or {}).values():
+                    for x in (op.get("parameters") or []) if isinstance(op, dict) else []:
+                        if isinstance(x, dict) and x.get("in") == "query" and x.get("name"):
+                            esq = x.get("schema") or {}
+                            linhas.setdefault(x["name"], (str(esq.get("type") or "string"), str(x.get("description") or "")[:110], (esq.get("enum") or [])[:12]))
+                _V158_DOCS_PARAM[ep] = [(k, *v) for k, v in linhas.items()]
+        except Exception as e:
+            _V158_DOCS_PARAM.clear()
+            log.debug(f"parâmetros para o catálogo: {e}")
+    return _V158_DOCS_PARAM
+
+
+def _v158_por_opcionais(endpoint, *esquemas):
+    """O comprador só usa o parâmetro que vê: os opcionais entram no esquema de entrada do 402 e do Bazaar."""
+    for nome, tipo, texto, opcoes in _v158_docs_param().get(endpoint) or []:
+        for props in esquemas:
+            if nome not in props and nome != "format" and len(props) < 10:
+                props[nome] = dict({"type": tipo, "description": texto}, **({"enum": opcoes} if opcoes else {}))
+
+
+def _bazaar_blob(endpoint):  # noqa: F811
+    """Extensão de descoberta com o que o padrão define: entrada, saída com exemplo, esquema, nome e etiquetas."""
+    blob = _V158_BLOB_PREV(endpoint)
+    for k in _V158_RUIDO:
+        blob.pop(k, None)
+    try:
+        saida = blob["info"]["output"]
+        ex = _v158_exemplo(endpoint)
+        if ex:
+            saida["example"] = ex
+        elif saida.get("example"):
+            saida["example"] = _v158_amostra(saida["example"])
+        esq = _infer_schema(saida["example"]) if saida.get("example") else {"type": "object"}
+        if len(json.dumps(esq)) > 900:
+            esq = {"type": "object"}
+        blob["schema"]["properties"]["output"]["properties"] = {"type": {"type": "string"}, "example": esq}
+        blob.pop("outputSchema", None)
+        ent = blob["schema"]["properties"]["input"]["properties"]
+        campos_de_entrada = [q["properties"] for q in (ent.get("queryParams") or ent.get("body"), blob.get("inputSchema"))
+                             if isinstance(q, dict) and isinstance(q.get("properties"), dict)]
+        _v158_por_opcionais(endpoint, *campos_de_entrada)
+        for campo in [c for props in campos_de_entrada for c in props.values()]:
+            if isinstance(campo, dict) and "=" in str(campo.get("description") or ""):
+                campo["description"] = re.sub(r"\b(\w+)=", r"\1 ", campo["description"]).replace("  ", " ").strip()
+    except (KeyError, TypeError) as e:
+        log.debug(f"extensão de {endpoint}: {e}")
+    return blob
+
+
+globals()["_bazaar_blob"] = _bazaar_blob
+
+
+# ─── Coinbase: recusa da borda (403 em HTML) não é recusa do pagamento ────────────────────────
+# O firewall na frente do facilitador às vezes barra o texto que acompanha a compra. A assinatura não cobre esse texto: a mesma
+# compra volta com os metadados no mínimo e segue pelo facilitador que alimenta o Bazaar.
+def _v158_borda(r):
+    return getattr(r, "status_code", 0) == 403 and str(getattr(r, "text", "") or "")[:200].lstrip().lower().startswith(("<html", "<!doctype"))
+
+
+def _v158_liso(t, limite=160):
+    """Só a primeira frase, sem aspas, apóstrofo, sinal de igual ou símbolo."""
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 .,:/%$-]", " ", _v157_frases(str(t or "").split(". ")[0], limite))).strip()[:limite]
+
+
+def _v158_enxuto(corpo):
+    """Mesmo pagamento com metadados mínimos: endereço, frase simples e o formato da entrada."""
+    c = json.loads(json.dumps(corpo, default=str))
+    pp = c.get("paymentPayload") if isinstance(c.get("paymentPayload"), dict) else {}
+    rec = pp.get("resource")
+    if isinstance(rec, dict):
+        pp["resource"] = {"url": str(rec.get("url") or "").split("?")[0], "description": _v158_liso(rec.get("description")), "mimeType": "application/json"}
+    bz = (pp.get("extensions") or {}).get("bazaar") if isinstance(pp.get("extensions"), dict) else None
+    pp.pop("extensions", None)
+    ent = ((bz or {}).get("info") or {}).get("input") if isinstance((bz or {}).get("info"), dict) else None
+    esq = (((bz or {}).get("schema") or {}).get("properties") or {}).get("input") if isinstance((bz or {}).get("schema"), dict) else None
+    if isinstance(ent, dict) and isinstance(esq, dict):
+        pp["extensions"] = {"bazaar": {"info": {"input": ent, "output": {"type": "json"}}, "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+            "properties": {"input": esq, "output": {"type": "object", "properties": {"type": {"type": "string"}}}}, "required": ["input"]}}}
+    return c
+
+
+def _v158_marca_borda(corpo):
+    try:
+        u = str((((corpo or {}).get("paymentPayload") or {}).get("resource") or {}).get("url") or "")
+        return "cdp:borda:" + hashlib.sha256(u.split("?")[0].encode()).hexdigest()[:24] if u else ""
+    except AttributeError:
+        return ""
+
+
+def _v158_cdp(fac, acao, corpo, prazo):
+    """POST ao facilitador da Coinbase; barrado na borda, repete uma vez com os metadados mínimos e lembra por um dia."""
+    marca = _v158_marca_borda(corpo)
+    try:
+        ja = bool(marca and LEDGER.cache_get(marca, 86400))
+    except Exception:
+        ja = False
+    r = requests.post(f"{fac.url}/{acao}", json=_v158_enxuto(corpo) if ja else corpo, headers=fac._headers("POST", "/" + acao), timeout=prazo)
+    if ja or not _v158_borda(r):
+        return r
+    r2 = requests.post(f"{fac.url}/{acao}", json=_v158_enxuto(corpo), headers=fac._headers("POST", "/" + acao), timeout=prazo)
+    _V158_STATS["cdp_enxuto"] += 1
+    passou = not _v158_borda(r2)
+    _V158_STATS["cdp_enxuto_ok"] += passou
+    if passou and marca:
+        try:
+            LEDGER.cache_set(marca, {"ts": int(time.time())})
+        except Exception as e:
+            log.debug(f"marca da borda: {e}")
+    alvo = str(((corpo.get("paymentPayload") or {}).get("resource") or {}).get("url") or "?")[-60:]
+    log.warning(f"🧱 Coinbase /{acao}: a borda barrou os metadados de {alvo} (403 em HTML) — repetido com texto mínimo: "
+                + ("passou" if passou else f"segue recusando (HTTP {r2.status_code})"))
+    return r2
+
+
+_V158_CONTA_PREV = _cdp_failure_is_account_level
+
+
+def _cdp_failure_is_account_level(reason) -> bool:  # noqa: F811
+    """403 em HTML vem da borda e diz respeito a um pedido; não desliga a Coinbase para o catálogo inteiro."""
+    t = str(reason or "").lower()
+    return False if "<html" in t or "<!doctype" in t else _V158_CONTA_PREV(reason)
+
+
+
+
+# ─── bitcoin por país: preço da corretora local contra o mercado global ───────────────────────
+# Cada mercado tem a corretora local e, quando existe, um segundo livro na mesma moeda. Nada aqui passa pela CoinGecko.
+def _v158_t_foxbit():
+    d = _v157_json("https://api.foxbit.com.br/rest/v3/markets/btcbrl/ticker/24hr", timeout=7, tipo=dict)["data"][0]
+    return d["last_trade"]["price"], d["rolling_24h"]["volume"], "Foxbit"
+
+
+def _v158_t_mb():
+    d = _v157_json("https://api.mercadobitcoin.net/api/v4/tickers", {"symbols": "BTC-BRL"}, 7, tipo=list)[0]
+    return d["last"], d.get("vol"), "Mercado Bitcoin"
+
+
+def _v158_t_upbit():
+    d = _v157_json("https://api.upbit.com/v1/ticker", {"markets": "KRW-BTC"}, 7, tipo=list)[0]
+    return d["trade_price"], d.get("acc_trade_volume_24h"), "Upbit"
+
+
+def _v158_t_bithumb():
+    d = _v157_json("https://api.bithumb.com/v1/ticker", {"markets": "KRW-BTC"}, 7, tipo=list)[0]
+    return d["trade_price"], d.get("acc_trade_volume_24h"), "Bithumb"
+
+
+def _v158_t_btcturk():
+    d = _v157_json("https://api.btcturk.com/api/v2/ticker", {"pairSymbol": "BTCTRY"}, 7, tipo=dict)["data"][0]
+    return d["last"], d.get("volume"), "BtcTurk"
+
+
+def _v158_t_bitso():
+    d = _v157_json("https://api.bitso.com/v3/ticker/", {"book": "btc_mxn"}, 7, tipo=dict)["payload"]
+    return d["last"], d.get("volume"), "Bitso"
+
+
+def _v158_t_coindcx():
+    d = next(x for x in _v157_json("https://api.coindcx.com/exchange/ticker", timeout=8, tipo=list) if isinstance(x, dict) and x.get("market") == "BTCINR")
+    return d["last_price"], None, "CoinDCX"
+
+
+def _v158_t_bitflyer():
+    d = _v157_json("https://api.bitflyer.com/v1/ticker", {"product_code": "BTC_JPY"}, 7, tipo=dict)
+    return d["ltp"], d.get("volume_by_product"), "bitFlyer"
+
+
+def _v158_t_btcmarkets():
+    d = _v157_json("https://api.btcmarkets.net/v3/markets/BTC-AUD/ticker", timeout=7, tipo=dict)
+    return d["lastPrice"], d.get("volume24h"), "BTC Markets"
+
+
+def _v158_t_luno():
+    d = _v157_json("https://api.luno.com/api/1/ticker", {"pair": "XBTZAR"}, 7, tipo=dict)
+    return d["last_trade"], d.get("rolling_24_hour_volume"), "Luno"
+
+
+def _v158_t_indodax():
+    d = _v157_json("https://indodax.com/api/ticker/btcidr", timeout=7, tipo=dict)["ticker"]
+    return d["last"], d.get("vol_btc"), "Indodax"
+
+
+def _v158_t_bitstamp(par):
+    def _f():
+        d = _v157_json(f"https://www.bitstamp.net/api/v2/ticker/{par}/", timeout=7, tipo=dict)
+        return d["last"], d.get("volume"), "Bitstamp"
+    return _f
+
+
+def _v158_t_binance(par):
+    def _f():
+        d = _v157_json("https://data-api.binance.vision/api/v3/ticker/24hr", {"symbol": par}, 7, tipo=dict)
+        return d["lastPrice"], d.get("volume"), "Binance"
+    return _f
+
+
+_V158_PAISES = {
+    "BR": ("Brazil", "BRL", (_v158_t_foxbit, _v158_t_mb, _v158_t_binance("BTCBRL"))),
+    "KR": ("South Korea", "KRW", (_v158_t_upbit, _v158_t_bithumb)),
+    "TR": ("Turkey", "TRY", (_v158_t_btcturk, _v158_t_binance("BTCTRY"))),
+    "MX": ("Mexico", "MXN", (_v158_t_bitso, _v158_t_binance("BTCMXN"))),
+    "IN": ("India", "INR", (_v158_t_coindcx,)),
+    "JP": ("Japan", "JPY", (_v158_t_bitflyer, _v158_t_binance("BTCJPY"))),
+    "EU": ("Euro area", "EUR", (_v158_t_bitstamp("btceur"), _v158_t_binance("BTCEUR"))),
+    "GB": ("United Kingdom", "GBP", (_v158_t_bitstamp("btcgbp"),)),
+    "AU": ("Australia", "AUD", (_v158_t_btcmarkets,)),
+    "ZA": ("South Africa", "ZAR", (_v158_t_luno, _v158_t_binance("BTCZAR"))),
+    "ID": ("Indonesia", "IDR", (_v158_t_indodax,)),
+}
+_GEO_ALPHA_MARKETS.clear()
+_GEO_ALPHA_MARKETS.update({k: {"country": v[0], "currency": v[1]} for k, v in _V158_PAISES.items()})
+
+
+def _v158_btc_local(mercado):
+    """[preço local, volume 24 h do par, corretora, falhas]; a segunda fonte entra quando a primeira cai."""
+    falhas = []
+    for fn in _V158_PAISES[mercado][2]:
+        try:
+            preco, vol, casa = fn()
+        except (_V157Fora, KeyError, IndexError, TypeError, StopIteration) as e:
+            falhas.append(str(e)[:80] or type(e).__name__)
+            continue
+        preco = _v157_num(preco)
+        if preco and preco > 0:
+            return [preco, _v157_num(vol, 4), casa, falhas]
+        falhas.append(f"{casa}: no price")
+    raise _V157Fora("; ".join(falhas)[:160])
+
+
+def _v158_cambio(moeda):
+    """[unidades por USD, fonte, data]: cotação do momento; com ela fora, a tabela de referência do dia."""
+    def ler():
+        q = Brain._yahoo_quote(moeda + "=X")
+        return [q["price"], "Yahoo Finance, live", None] if q and _v157_num(q.get("price")) else None
+    achou = _v157_cache("cambio:" + moeda, 300, ler)
+    if achou:
+        return achou
+    tab = _v142_fx_table() or {}
+    n = _v157_num((tab.get("rates") or {}).get(moeda))
+    return [n, f"{tab.get('source')}, daily reference", tab.get("date")] if n else None
+
+
+def _v158_geo_alpha():
+    path = "/geo-alpha"
+    mercado = _v157_arg("market", "country", padrao="BR").upper()
+    if mercado not in _V158_PAISES:
+        return _v157_parametro(path, "market", mercado, "Unknown market code.", valid_markets=sorted(_V158_PAISES))
+    pais, moeda, _f = _V158_PAISES[mercado]
+    try:
+        local, vol, casa, falhas = _v157_cache("geo2:" + mercado, 45, lambda: _v158_btc_local(mercado))
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e, 120)
+    glob, cambio = _v157_preco_ativo("BTC", "crypto"), _v158_cambio(moeda)
+    if not glob or not cambio:
+        return _v157_sem_fonte(path, "no global price" if not glob else f"no {moeda} exchange rate", 60)
+    em_usd = local / cambio[0]
+    premio = round(100.0 * (em_usd / glob - 1.0), 2)
+    if abs(premio) > 60:
+        return _v157_sem_fonte(path, f"{casa}: price out of range against the global market", 300)
+    lado = "premium" if premio > 0 else "discount"
+    return {"market": mercado, "country": pais, "currency": moeda, "exchange": casa, "local_price": _v157_arred(local, 8),
+            "local_price_usd": round(em_usd, 2), "global_price_usd": round(glob, 2), "premium_pct": premio,
+            "reading": (f"Bitcoin trades at a {abs(premio):.2f}% {lado} on {casa} against the global market."
+                        if abs(premio) >= 0.25 else f"{casa} is in line with the global market (within 0.25%)."),
+            "volume_24h_btc": vol, "volume_scope": f"24h volume of the BTC/{moeda} pair on {casa}", "fx_per_usd": cambio[0],
+            "fx_source": cambio[1], "fx_date": cambio[2], "global_source": "Binance BTC/USDT",
+            **({"fallback_reason": falhas[0]} if falhas else {}), "source": casa, "ts": int(time.time()), "provider": "Losbeto/GeoAlpha",
+            "version": VERSION}
+
+
+Brain.geo_alpha = staticmethod(_v157_miolo(_v158_geo_alpha))
+_v4104_rebind("/geo-alpha", _v158_geo_alpha)
+_V157_PARAMS["/geo-alpha"] = (("market", "BR", "+", "Country of the domestic exchange", tuple(sorted(_V158_PAISES))),)
+_V157_CAMPOS["/geo-alpha"] = ("i=ts n=fx_per_usd,global_price_usd,local_price,local_price_usd,premium_pct s=country,currency,exchange,fx_source,"
+                              "global_source,market,provider,reading,source,version,volume_scope x=fallback_reason,fx_date,volume_24h_btc")
+_V157_NUCLEO["/geo-alpha"] = ("local_price", "premium_pct")
+_V157_NUCLEO["/global-rates"] = tuple(f"rates.{_x158}.policy_rate_pct" for _x158 in ("US", "XM", "JP", "BR"))
+_V158_PREFONTE_PREV = _v4121_source_preflight
+
+
+def _v4121_source_preflight(path):  # noqa: F811
+    """O preparo da entrega já lê a corretora local; aqui só sobra a conferência dos outros produtos."""
+    return None if path == "/geo-alpha" else _V158_PREFONTE_PREV(path)
+
+
+# ─── consenso de sentimento: cada medida com uma fonte própria, CoinGecko por último ──────────
+_V158_SGLOBAL_PREV, _V158_SAMPL_PREV, _V158_SVOL_PREV = _sent_global, _sent_breadth, _sent_volatility
+
+
+def _sent_global():  # noqa: F811
+    try:
+        d = _v157_cache("lore:global", 300, lambda: _v157_json("https://api.coinlore.net/api/global/", timeout=6, tipo=list))[0]
+        var, dom = float(d["mcap_change"]), float(d["btc_d"])
+        if not (math.isfinite(var) and abs(var) < 60 and 0 < dom <= 100):
+            raise ValueError("coinlore global")
+        return {"score": round(max(0.0, min(100.0, 50 + (var / 5.0) * 50)), 1), "mcap_change_24h_pct": round(var, 2),
+                "btc_dominance_pct": round(dom, 2), "source": "CoinLore"}
+    except (_V157Fora, KeyError, IndexError, TypeError, ValueError):
+        return dict(_V158_SGLOBAL_PREV(), source="CoinGecko")
+
+
+def _sent_breadth():  # noqa: F811
+    top = Market.top_coins(50) or []
+    if len(top) < 30:
+        return dict(_V158_SAMPL_PREV(), source="CoinGecko")
+    sobe = sum(1 for x in top if (x.get("price_change_percentage_24h") or 0) > 0)
+    return {"score": round(100.0 * sobe / len(top), 1), "advancing": sobe, "universe": len(top), "note": "share of top-50 assets up in 24h",
+            "source": "CoinLore" if any(x.get("data_source") == "coinlore" for x in top[:3]) else "CoinGecko"}
+
+
+def _sent_volatility():  # noqa: F811
+    try:
+        f = [v[4] for v in _v157_velas("BTC", "1d", 35)][-15:]
+    except (_V157Fora, ValueError):
+        return dict(_V158_SVOL_PREV(), source="CoinGecko")
+    rets = [b / a - 1 for a, b in zip(f, f[1:]) if a]
+    if len(rets) < 7:
+        return dict(_V158_SVOL_PREV(), source="CoinGecko")
+    media = sum(rets) / len(rets)
+    vol = (sum((x - media) ** 2 for x in rets) / len(rets)) ** 0.5 * (365 ** 0.5) * 100
+    return {"score": round(max(0.0, min(100.0, 100 - (vol - 20) * 2)), 1), "annualized_vol_pct": round(vol, 1),
+            "note": "low volatility reads as complacency, high as stress", "source": "Binance daily candles"}
+
+
+# ─── token: índice de mercados fora do ar não é "sem mercado" ─────────────────────────────────
+def _v158_token_intel():
+    desde = len(getattr(_V4104_UPL, "events", None) or [])
+    out = _v157_token_intel()
+    if _v157_corpo(out).get("error") == "no_results" and _v157_falhou("api.dexscreener.com", desde):
+        return _v157_sem_fonte("/token-intel", "api.dexscreener.com: the market index did not answer, so a missing pair proves nothing", 60)
+    return out
+
+
+Brain.token_intel = staticmethod(_v158_token_intel)
+_v4104_rebind("/token-intel", _v158_token_intel)
+
+
+# ─── carteira: Solana, redes EVM e Algorand, com o saldo que dá para provar na rede ───────────
+_V158_PRECO_DE = {"USDC": None, "USDT": None, "DAI": None, "WETH": "ETH", "WBTC": "BTC", "CBBTC": "BTC", "GOBTC": "BTC", "GOETH": "ETH"}
+_V158_ASA = {31566704: ("USDC", "USD Coin", 6), 312769: ("USDT", "Tether USD", 6), 386192725: ("GOBTC", "goBTC", 8), 386195940: ("GOETH", "goETH", 8)}
+_V158_METODO = ("Balances read from the chain; USD values from live exchange prices; flags are deterministic with declared rules. "
+                "A counterparty screen, not a credit rating.")
+
+
+def _v158_em_usd(sigla, qtd):
+    alvo = _V158_PRECO_DE.get(sigla, sigla)
+    preco = 1.0 if alvo is None else _v157_preco_ativo(alvo, "crypto")
+    return round(qtd * preco, 2) if preco and qtd is not None else None
+
+
+def _v158_ler_evm(addr, nome):
+    """(nativo, tokens, notas, usou a rede?) de um endereço numa rede EVM."""
+    cfg, up = _V157_REDE[nome], [0]
+    bruto = _v157_ler(cfg, "eth_getBalance", [addr, "latest"], up, 15)
+    nonce = _v157_ler(cfg, "eth_getTransactionCount", [addr, "latest"], up, 15)
+    if bruto is None or nonce is None:
+        raise _V157Fora(f"{nome} rpc: no balance returned")
+    qtd = _hx(bruto) / 1e18
+    siglas, toks = list(cfg["tokens"]), []
+    try:
+        lidos = _v157_multicall(cfg, [(cfg["tokens"][s], "0x70a08231" + _enc_addr(addr)) for s in siglas], up)
+    except _V157Fora:
+        lidos = [_hx(r) if r else None for r in (_v157_chamar(cfg, cfg["tokens"][s], "0x70a08231" + _enc_addr(addr), up, 15) for s in siglas)]
+    for s, v in zip(siglas, lidos):
+        if v:
+            q = v / 10 ** (_v157_token(cfg, cfg["tokens"][s], up)["decimals"] or 0)
+            toks.append({"symbol": "cbBTC" if s == "CBBTC" else s, "name": None, "mint": cfg["tokens"][s], "qty": q, "usd": _v158_em_usd(s, q)})
+    n = _hx(nonce)
+    notas = [f"{n} transaction(s) sent on {nome}.", "Tokens read: " + ", ".join(siglas) + ". Other ERC-20 balances are not listed."]
+    return {"amount": round(qtd, 8), "symbol": cfg["moeda"], "usd": _v158_em_usd(cfg["moeda"], qtd)}, toks, notas, n
+
+
+def _v158_ler_algo(addr):
+    d = _v157_cache("algo:" + addr, 30, lambda: _v157_json(f"{str(ALGOD_URL).rstrip('/')}/v2/accounts/{addr}", timeout=8, tipo=dict))
+    if d.get("amount") is None:
+        raise _V157Fora("algod: no balance returned")
+    qtd, toks, outros = int(d["amount"]) / 1e6, [], 0
+    for a in d.get("assets") or []:
+        v, i = int(a.get("amount") or 0), a.get("asset-id")
+        if v and i in _V158_ASA:
+            s, nome, casas = _V158_ASA[i]
+            toks.append({"symbol": s, "name": nome, "mint": str(i), "qty": v / 10 ** casas, "usd": _v158_em_usd(s, v / 10 ** casas)})
+        elif v:
+            outros += 1
+    notas = [f"{int(d.get('total-assets-opted-in') or 0)} asset(s) opted in, {outros} with balance outside the known list (USDC, USDT, goBTC, goETH)."]
+    return {"amount": round(qtd, 6), "symbol": "ALGO", "usd": _v158_em_usd("ALGO", qtd)}, toks, notas, None
+
+
+def _v158_wallet_scan():
+    path = "/wallet-scan"
+    addr = _v157_arg("address", "wallet") or _v158_carteira_do_pagador() or RECEIVE_ADDRESS
+    pedida = _v157_arg("network", "chain").lower()
+    if _V157_MINT_RE.fullmatch(addr):
+        r = _brain_with_args(_v157_wallet_scan, {"address": addr})
+        if isinstance(r, dict):
+            r["network"] = "solana"
+        return r
+    try:
+        if _V158_EVM_RE.fullmatch(addr):
+            rede = "evm"
+            nome = _v157_rede()[0] if pedida else "base"
+            nativo, toks, notas, n = _v158_ler_evm(addr, nome)
+        elif _v4137_algo_pk(addr):
+            rede = nome = "algorand"
+            nativo, toks, notas, n = _v158_ler_algo(addr)
+        else:
+            return _v157_parametro(path, "address", addr, "Send a Solana (base58), EVM (0x and 40 hex characters) or Algorand address.")
+    except _V157Pedido as e:
+        return _v157_parametro(path, e.args[0], e.args[1], e.args[2], **e.args[3])
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e, 60)
+    toks.sort(key=lambda t: -(t["usd"] or 0))
+    total, marcas, pena = round(sum(t["usd"] or 0 for t in toks) + (nativo["usd"] or 0), 2), [], 0
+    if not nativo["amount"] and not toks and not n:
+        marcas.append({"flag": "empty_wallet", "severity": "medium", "detail": f"No native balance, no known token and no transaction sent on {nome}."})
+        pena += 20
+    maior = max([t["usd"] or 0 for t in toks] + [nativo["usd"] or 0])
+    if total > 0 and toks and maior / total > 0.8:
+        marcas.append({"flag": "concentrated", "severity": "low", "detail": f"The largest position is {maior / total:.0%} of the value found."})
+        pena += 5
+    out = {"address": addr, "chain": rede, "network": nome, "native": nativo, "portfolio_usd": total or None, "token_count": len(toks),
+           "top_holdings": toks[:10], "risk_score": max(0, 100 - pena), "risk_flags": marcas, "notes": notas, "methodology": _V158_METODO,
+           "source": f"{nome} {'node' if rede == 'algorand' else 'rpc'}", "ts": int(time.time()), "provider": "Losbeto/WalletScan", "version": VERSION}
+    try:
+        perfil = _ai("You are a counterparty risk analyst. In 3 sentences, profile this wallet for an autonomous agent deciding whether to trust it. Use only "
+                     "these facts: " + json.dumps({k: out[k] for k in ("network", "native", "portfolio_usd", "token_count", "top_holdings", "risk_flags",
+                                                                       "notes")}, default=str)[:1500], max_tokens=200)
+        if perfil:
+            out["ai_profile"] = perfil
+    except Exception as e:
+        log.debug(f"perfil da carteira: {e}")
+    return out
+
+
+Brain.wallet_scan = staticmethod(_v158_wallet_scan)
+_v4104_rebind("/wallet-scan", _v158_wallet_scan)
+_V157_PARAMS["/wallet-scan"] = (
+    ("address", RECEIVE_ADDRESS, "+", "Solana, EVM (0x) or Algorand address; without it, the wallet that pays is read", None),
+    ("network", "base", "-", "EVM network, used when the address starts with 0x", tuple(sorted(_V157_REDE))))
+_V157_CAMPOS["/wallet-scan"] = ("a=notes,risk_flags,top_holdings i=risk_score,token_count,ts o=native s=address,chain,methodology,network,provider,"
+                                "source x=ai_profile,portfolio_usd,version")
+for _v158_p in ("/geo-alpha", "/wallet-scan"):
+    ENDPOINT_PARAM_HINTS[_v158_p] = {n: str(e) for n, e, k, _t, _o in _V157_PARAMS[_v158_p] if k in "+*"}
+    _V142_OPTIONAL[_v158_p] = {n for n, _e, k, _t, _o in _V157_PARAMS[_v158_p] if k != "*"}
+    ENDPOINT_REQUIRED_PARAMS.pop(_v158_p, None)
+    for _v158_n, _e158, _k158, _v158_t, _v158_o in _V157_PARAMS[_v158_p]:
+        _V4139_PARAM_DESC_EP[(_v158_p, _v158_n)] = _v158_t + (f". One of: {', '.join(_v158_o)}" if _v158_o else "")
+    ENDPOINT_RESPONSE_SCHEMAS[_v158_p] = {"type": "object", "additionalProperties": True, "properties": {
+        n: ({"type": _V157_TIPO[b[0]]} if b[0] in _V157_TIPO else {}) for b in _V157_CAMPOS[_v158_p].split() for n in b[2:].split(",")}}
+
+
+def _v158_avisar(chave, janela):
+    """True uma vez por janela, contando todos os processos: linha de log que só repetiria a anterior fica de fora."""
+    try:
+        return LEDGER.cache_claim("aviso:" + chave, int(janela))
+    except Exception:
+        return False
+
+
+# ─── cota de fonte com chave: um processo que levou 429 avisa os outros ───────────────────────
+_V158_COTA_VISTA = {}
+
+
+def _v158_cota(balde, ate=None):
+    """Horário até quando a chave está de castigo, compartilhado entre os processos (lido do disco no máximo a cada 20 s)."""
+    agora = time.time()
+    try:
+        if ate is not None:
+            LEDGER.cache_set("cota:" + balde, {"ate": ate})
+            _V158_COTA_VISTA[balde] = (agora, ate)
+            return ate
+        visto = _V158_COTA_VISTA.get(balde)
+        if visto and agora - visto[0] < 20:
+            return visto[1]
+        v = float((LEDGER.cache_get("cota:" + balde, 6 * 3600) or {}).get("ate") or 0)
+        _V158_COTA_VISTA[balde] = (agora, v)
+        return v
+    except Exception:
+        return 0.0
+
+
+_V158_ENVIO_PREV = _V4104_ORIG_SEND
+
+
+def _v158_enviar(self, req, **kw):
+    host = _v157_host(getattr(req, "url", "") or "")
+    if host not in _V4111_RL_HOSTS:
+        return _V158_ENVIO_PREV(self, req, **kw)
+    balde = _v4124_rl_bucket(req, host)
+    falta = _v158_cota(balde) - time.time()
+    if falta > 0:
+        return _v4111_local_429(req, falta)
+    antes = (_V157_COTA.get(balde) or {}).get("ate", 0.0)
+    r = _V158_ENVIO_PREV(self, req, **kw)
+    ate = (_V157_COTA.get(balde) or {}).get("ate", 0.0)
+    if ate > time.time() and ate > antes:
+        _v158_cota(balde, ate)
+    return r
+
+
+_V4104_ORIG_SEND = _v158_enviar
+
+
+
+
+# ─── conta pesada fora do pedido: responde com a última leitura e renova em segundo plano ─────
+# Os relatórios sobre a tabela de pedidos leem semanas de tráfego do disco. Um processo calcula, todos usam, e ninguém
+# espera: nem o agente do operador, nem quem compra o relatório.
+_V158_FUNDO = {}
+
+
+def _v158_fundo(nome, ttl, fn, espera=False):
+    """Último valor de `fn` (de qualquer processo). Vencido, renova numa thread. Sem valor nenhum: None, ou calcula agora se `espera`."""
+    st = _V158_FUNDO.setdefault(nome, {"visto": 0.0, "ts": 0, "v": None, "on": False})
+    agora = time.time()
+    if agora - st["visto"] > 20 or st["v"] is None:
+        st["visto"] = agora
+        try:
+            rec = LEDGER.cache_get("fundo:" + nome, 14 * 86400)
+            if isinstance(rec, dict) and int(rec.get("ts") or 0) > st["ts"]:
+                st.update(ts=int(rec["ts"]), v=rec.get("v"))
+        except Exception as e:
+            log.debug(f"leitura de fundo {nome}: {e}")
+    if agora - st["ts"] <= ttl:
+        return st["v"]
+
+    def calcular():
+        t0 = time.time()
+        try:
+            v = fn()
+            LEDGER.cache_set("fundo:" + nome, {"ts": int(time.time()), "v": v})
+            st.update(ts=int(time.time()), v=v)
+            if time.time() - t0 > 5:
+                log.info(f"🧮 {nome}: conta de {time.time() - t0:.0f}s refeita em segundo plano")
+        except Exception as e:
+            log.warning(f"conta de fundo {nome}: {type(e).__name__}: {str(e)[:120]}")
+        finally:
+            st["on"] = False
+    if st["v"] is None and espera:
+        calcular()
+        return st["v"]
+    if not st["on"]:
+        try:
+            dono = LEDGER.cache_claim("fundo:" + nome + ":trava", 240)
+        except Exception:
+            dono = False
+        if dono:
+            st["on"] = True
+            threading.Thread(target=calcular, daemon=True, name="fundo-" + nome).start()
+    return st["v"]
+
+
+# Amostras grátis por produto e dia: dia fechado é contado uma vez e guardado; a renovação lê só o que falta.
+def _v158_diario_calcular():
+    hoje = int(time.time()) // 86400
+    v = {}
+    with LEDGER._conn() as c:
+        for ep, ts, amt, payer, src, tx in c.execute("SELECT endpoint, ts, amount, payer, source, tx_sig FROM revenue WHERE ts>?",
+                                                     ((hoje - 60) * 86400,)).fetchall():
+            if classify_payer(payer or "", src or "", tx or "") != "organic":
+                continue
+            d = v.setdefault(ep, {"organic_days": {}, "preview_days": {}})["organic_days"].setdefault(
+                time.strftime("%Y-%m-%d", time.gmtime(int(ts or 0))), [0, 0.0])
+            d[0] += 1
+            d[1] = round(d[1] + float(amt or 0), 6)
+    try:
+        dias = dict(LEDGER.cache_get("amostras:dias", 120 * 86400) or {})
+    except Exception:
+        dias = {}
+    for dia in range(hoje - 60, hoje + 1):
+        nome = time.strftime("%Y-%m-%d", time.gmtime(dia * 86400))
+        if nome in dias and dia < hoje - 1:
+            continue
+        with LEDGER._conn() as c:
+            dias[nome] = {ep: int(n) for ep, n in c.execute(
+                "SELECT endpoint, COUNT(DISTINCT ip) FROM requests WHERE kind='preview' AND ts>=? AND ts<? GROUP BY endpoint",
+                (dia * 86400, (dia + 1) * 86400)).fetchall() if ep in BASE_PRICES}
+    corte = time.strftime("%Y-%m-%d", time.gmtime((hoje - 60) * 86400))
+    dias = {k: x for k, x in dias.items() if k >= corte}
+    LEDGER.cache_set("amostras:dias", dias)
+    for nome, por in dias.items():
+        for ep, n in por.items():
+            v.setdefault(ep, {"organic_days": {}, "preview_days": {}})["preview_days"][nome] = n
+    return v
+
+
+def _v157_diario():  # noqa: F811
+    return _v158_fundo("diario", 1200, _v158_diario_calcular) or {}
+
+
+def _v158_atores_calcular():
+    m = {}
+    with LEDGER._conn() as c:
+        linhas = c.execute("SELECT endpoint, COALESCE(ip,''), COALESCE(ua,'') FROM requests WHERE ts>? AND kind IN ('probe','preview') "
+                           "GROUP BY endpoint, ip, ua", (int(time.time()) - 86400,)).fetchall()
+    for ep, ip, ua in linhas:
+        r = m.setdefault(ep, [set(), set()])
+        r[0 if _ua_class(ua) not in ("scanner", "generic_bot") and _demand_ua_ok(ua) else 1].add(
+            hashlib.sha256(f"{ip.split(',')[0]}|{ua}".encode()).digest()[:8])
+    return {k: [len(a), len(b)] for k, (a, b) in m.items()}
+
+
+def _v157_atores():  # noqa: F811
+    return _v158_fundo("atores", 900, _v158_atores_calcular) or {}
+
+
+_V158_PULSE_PREV = _h_ecosystem_pulse
+
+
+def _v158_ecosystem_pulse():
+    """O retrato do tráfego vale por hora; `generated_at` diz de quando é."""
+    d = _v158_fundo("pulse", 1800, _V158_PULSE_PREV, espera=True)
+    return dict(d) if isinstance(d, dict) else _v157_sem_fonte("/ecosystem-pulse", "the traffic report is being rebuilt", 120)
+
+
+_h_ecosystem_pulse = _v158_ecosystem_pulse
+_v4104_rebind("/ecosystem-pulse", _v158_ecosystem_pulse)
+_V158_PRODUTOS_PREV = _v150_products
+
+
+def _v150_products() -> dict:  # noqa: F811
+    rec = _V158_PRODUTOS_PREV()
+    st = _V158_FUNDO.get("diario") or {}
+    rec["days_ready"], rec["days_ts"] = bool(st.get("ts")), int(st.get("ts") or 0)
+    return rec
+
+
+# ─── entrega para o agente: junto vai o que o produto aceita ─────────────────────────────────
+_V158_ENTREGAR_PREV = _v157_entregar
+
+
+def _v158_aceita(ep) -> dict:
+    """Os parâmetros do produto como o catálogo mostra: quem confere a entrega sabe o que não foi pedido."""
+    try:
+        ent = _bazaar_blob(ep)["schema"]["properties"]["input"]["properties"]
+        q = ent.get("queryParams") or ent.get("body") or {}
+        obrig = set(q.get("required") or [])
+        return {k: {"text": str(v.get("description") or "")[:140], "example": v.get("example"), "options": (v.get("enum") or [])[:20], "required": k in obrig}
+                for k, v in (q.get("properties") or {}).items() if isinstance(v, dict)}
+    except (KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _v157_entregar(ep, args, com_ia=False):  # noqa: F811
+    r = _V158_ENTREGAR_PREV(ep, args, com_ia)
+    return dict(r, accepts=_v158_aceita(ep)) if isinstance(r, dict) else r
+
+
+# ─── texto da vitrine: a regra é uma só, e o agente confere e depois propõe ──────────────────
+def _v158_desc_apoio(ep):
+    return " ".join((_v157_desc_codigo(ep), ep.replace("/", " ").replace("-", " "),
+                     json.dumps(ENDPOINT_PARAM_HINTS.get(ep) or {}, ensure_ascii=False, default=str),
+                     str(_V157_CAMPOS.get(ep) or "").replace("_", " "), " ".join(_V158_ETIQUETAS.get(ep, "").split()).replace("-", " ")))
+
+
+def _v157_desc_motivo(ep, texto):  # noqa: F811
+    """'' quando o texto pode ir para a vitrine; senão, o motivo da recusa."""
+    if ep not in BASE_PRICES or ep in CREDIT_PLANS or ep not in ENDPOINT_DESC:
+        return "o endpoint não é um produto de dados do catálogo"
+    if not 80 <= len(texto) <= 400:
+        return f"o texto tem {len(texto)} caracteres (vale de 80 a 400)"
+    if not texto.startswith("Use when "):
+        return "o texto precisa começar com 'Use when '"
+    if any(not (32 <= ord(ch) < 127 or ch in "–—·’“”°") for ch in texto):
+        return "só inglês em texto simples"
+    if "=" in texto or re.search(r"\?\w", texto):
+        return "parâmetro não vai no texto (sem '=' nem '?campo'): ele já aparece no esquema de entrada"
+    codigo = _v157_desc_codigo(ep).lower()
+    for m in _V157_DESC_VETO.finditer(texto):
+        if not re.search(r"(?<![a-z])" + re.escape(m.group(0).lower()) + r"(?![a-z])", codigo):
+            return f"termo proibido na vitrine: {m.group(0)[:30]!r}"
+    apoio = _v158_desc_apoio(ep)
+    novos = set(_V157_DESC_NUM.findall(texto)) - set(_V157_DESC_NUM.findall(apoio))
+    if novos:
+        return "número que o texto do código não tem: " + ", ".join(sorted(novos)[:4])
+    termos = _v157_desc_termos(texto)
+    comuns = termos & _v157_desc_termos(apoio)
+    if len(comuns) < 6 or len(comuns) < 0.45 * len(termos):
+        return f"descreve outra coisa: só {len(comuns)} de {len(termos)} termos são do produto (fora: {', '.join(sorted(termos - comuns)[:12])})"
+    return ""
+
+
+_V158_ACT_PREV = app.view_functions["v145_agent_act"]
+
+
+def _v158_agent_act_view():
+    """`check_description` confere até 8 textos com a mesma regra da troca, sem trocar nada, e devolve o vocabulário permitido."""
+    corpo = request.get_json(silent=True)
+    acao = corpo.get("action") if isinstance(corpo, dict) and isinstance(corpo.get("action"), dict) else {}
+    if str(acao.get("action") or "") != "check_description" or not (_V145_AGENT_ON and _v145_agent_auth()):
+        return _V158_ACT_PREV()
+    ep = _v150_norm_path(acao.get("endpoint"))
+    textos = [re.sub(r"\s+", " ", str(t or "")).strip() for t in (acao.get("texts") if isinstance(acao.get("texts"), list) else [])[:8]]
+    apoio = _v158_desc_apoio(ep)
+    return jsonify({"ok": True, "endpoint": ep, "code_text": _v157_desc_codigo(ep), "tags": _service_tags(ep) if ep in BASE_PRICES else [],
+                    "results": [{"text": t, "rejected": _v157_desc_motivo(ep, t)} for t in textos], "max_chars": 400,
+                    "numbers_allowed": sorted(set(_V157_DESC_NUM.findall(apoio)))[:60], "terms": sorted(_v157_desc_termos(apoio))[:160]})
+
+
+app.view_functions["v145_agent_act"] = _v158_agent_act_view
+_V158_FOTO_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V158_FOTO_PREV()
+    try:
+        snap["agent_api"] = dict(snap.get("agent_api") or {}, check_description=True, prepared_before_settle=True)
+        snap["delivery"] = dict(_V158_STATS)
+    except Exception as e:
+        log.debug(f"foto do agente: {e}")
+    return snap
+
+
+# ─── descrição de cada operação no OpenAPI: uma leitura rápida, até 390 caracteres ────────────
+_V158_OPENAPI_PREV = _build_openapi
+
+
+def _build_openapi():  # noqa: F811
+    pronto = _V158_OPENAPI_PREV()
+    try:
+        doc = pronto.get_json() if isinstance(pronto, Response) else pronto
+        for ops in (doc.get("paths") or {}).values():
+            for op in (ops or {}).values():
+                if isinstance(op, dict) and len(str(op.get("description") or "")) > 390:
+                    op["description"] = _v157_frases(str(op["description"]), 390)
+        return doc
+    except Exception as e:
+        log.warning(f"openapi: descrições não ajustadas ({type(e).__name__}: {str(e)[:80]})")
+        return pronto
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -64176,4 +65546,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.157.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.158.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
