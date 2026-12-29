@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.159.2-RELAY.
+Current release: 48.160.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -21684,10 +21684,19 @@ async function tick(){
       '<span class="warn">false — premium returns 503, no charge</span>')+'</td></tr>');
     document.getElementById('hp').querySelector('tbody').innerHTML=rows.join('');
 
-    document.getElementById('ts').textContent=' \u00b7 updated '+new Date().toLocaleTimeString();
-  }catch(e){}
+    var srv=Date.parse(r.headers.get('date')||'')||Date.now();
+    var age=Math.max(0,Math.round(srv/1000-(j.ts||srv/1000)));
+    var old=age>90;
+    document.getElementById('kpi').style.opacity=old?0.55:1;
+    document.getElementById('ts').textContent=old
+      ?' \u00b7 snapshot from '+(age<5400?Math.round(age/60)+' min':Math.round(age/3600)+' h')+' ago \u2014 measuring again\u2026'
+      :' \u00b7 updated '+new Date(Date.now()-age*1000).toLocaleTimeString();
+    again(old?4000:30000);
+  }catch(e){again(30000);}
 }
-tick();setInterval(tick,30000);
+var timer=null;
+function again(ms){clearTimeout(timer);timer=setTimeout(tick,ms);}
+tick();
 </script></body></html>"""
 
 
@@ -27027,8 +27036,7 @@ def autoregister_x402scan():
 
         log.info("=" * 62)
         log.info("📋 DISTRIBUIÇÃO — feita UMA VEZ, manualmente:")
-        log.info("   1. MCP Registry:  mcp-publisher login github "
-                 "&& mcp-publisher publish   (lê /server.json)")
+        log.info("   1. MCP Registry:  a Sentinela publica cada versão (/mcp no Telegram)")
         log.info("   2. x402scan:      https://www.x402scan.com/resources/register")
         log.info("   3. awesome-x402:  PR em github.com/xpaysh/awesome-x402")
         log.info("   4. AgentCash:     https://agentcash.dev — cole a URL do node")
@@ -28463,8 +28471,7 @@ def _v27_start_background():
         log.info(f"   Liveness:         {_public_base()}/.well-known/liveness-attestation.json")
         log.info("=" * 62)
         log.info("📋 v27 CHECKLIST — Faça UMA VEZ manualmente após deploy:")
-        log.info("   1. Submit MCP registry: `mcp-publisher publish` "
-                 "(reads /server.json)")
+        log.info("   1. MCP registry: a Sentinela publica cada versão (/mcp no Telegram)")
         log.info("   2. Agentic.Market: envie 1 pagamento Base $0.01 ao seu próprio "
                  "endpoint /bootstrap-trust — 1 settle na CDP Facilitator = "
                  "auto-listing em Agentic.Market para 480K agentes")
@@ -41637,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.159.2-RELAY"
+VERSION = "48.160.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -61377,27 +61384,8 @@ def _v157_thesis():
     c = max(0, min(100, c))
     lado = "long" if c >= 60 else "defensive" if c <= 40 else "neutral"
     if lado == "defensive":
-        # Defensive still gets numbers. No new long at market, but the plan says where and how much:
-        # price below the 50-day average -> reclaim band from the trigger up half an ATR;
-        # price above it but scored down by another factor -> rebuy band inside the 20-day range.
-        az = n["atr14"] if n["atr14"] else 0.02 * p
-        gatilho = n["sma50"] >= p
-        ini = n["sma50"] if gatilho else n["low20"]
-        fim = ini + 0.5 * az if gatilho else min(n["sma20"], p - 0.3 * az)
-        if fim <= ini:
-            fim = ini + 0.5 * az
-        inval = (ini - az) if gatilho else n["low20"] - 0.1 * az
-        meio = (ini + fim) / 2
-        alvo = (meio + 2 * az, meio + 4 * az)
-        plano = {"entry": ("no new long at market; scale in on a daily close back above the 50-day average reclaim band"
-                           if gatilho else
-                           "no new long at market; scale in on a pullback into the 20-day range"),
-                 "entry_zone": [_v157_arred(ini), _v157_arred(fim)], "invalidation": _v157_arred(inval),
-                 "targets": [_v157_arred(x) for x in alvo],
-                 "reward_to_risk": round((alvo[1] - meio) / max(1e-12, meio - inval), 2),
-                 "stop_rule": ("invalidation = 1 ATR14 under the reclaim band" if gatilho
-                               else "invalidation = 0.1 ATR14 under the 20-day low")}
-        plano["size_for_1pct_risk_pct_of_capital"] = round(min(100.0, 100 * 0.01 / max(1e-9, (meio - inval) / meio)), 1)
+        plano = {"entry": f"no new long; reconsider on a daily close above {n['sma50']} (50-day average)", "entry_zone": None,
+                 "invalidation": n["sma50"], "targets": [n["low20"]], "reward_to_risk": None}
     else:
         ini, fim = sorted((max(n["sma20"], p - atr) if n["sma20"] < p else p - 0.5 * atr, p))
         fundo = n["low20"] - 0.1 * atr           # o fundo de 20 dias só serve de limite quando está perto da entrada
@@ -66543,6 +66531,653 @@ _FAB_OK_EARTHQUAKES = _v157_produto_novo('/earthquakes', _fab_earthquakes, 0.005
 ), campos='n:min_magnitude,count o:strongest a:events s:source', tags=('Geo',))
 
 
+# ─── quem compra, e o que cada carteira levou ─────────────────────────────────────────────────
+_V160_EXPLORA = ("catalog_explorer", "returning_explorer")
+
+
+def _v159_tipo_comprador(l30):  # noqa: F811
+    """l30 = [(dia, produto)]. Explorador = cinco ou mais compras, quase todas de produtos diferentes, ou um dia que varre cinco ou
+    mais produtos com poucas repetições no mês; com o mesmo produto em dois dias é explorador que volta para varrer de novo.
+    Freguês = o mesmo produto em dois dias, sem varredura; rajada = cinco ou mais compras repetidas num dia só."""
+    dias, por_dia = {}, {}
+    for dia, ep in l30:
+        dias.setdefault(ep, set()).add(dia)
+        por_dia.setdefault(dia, []).append(ep)
+    volta = any(len(d) >= 2 for d in dias.values())
+    varre = any(len(set(x)) >= 5 and len(set(x)) >= 0.8 * len(x) for x in por_dia.values())
+    if len(l30) >= 5 and (len(dias) >= 0.7 * len(l30) or (varre and len(l30) < 2 * len(dias))):
+        return "returning_explorer" if volta else "catalog_explorer"
+    if volta:
+        return "recurring"
+    return "one_off" if len(l30) < 5 else "single_day_burst"
+
+
+def _v160_curta(p):
+    return f"{p[:6]}…{p[-4:]}"
+
+
+def _v160_vendas(dias=30):
+    """({carteira: [(ts, endpoint, usdc, rede)]}, {carteira: ts da primeira compra}) das vendas orgânicas na janela."""
+    agora, por = int(time.time()), {}
+    with LEDGER._conn() as c:
+        linhas = c.execute("SELECT ts, endpoint, amount, payer, source, tx_sig, chain FROM revenue WHERE ts>? AND payer<>'' ORDER BY ts",
+                           (agora - int(dias) * 86400,)).fetchall()
+        estreia = dict(c.execute("SELECT payer, MIN(ts) FROM revenue WHERE payer<>'' GROUP BY payer").fetchall())
+    for ts, ep, amt, payer, src, tx, rede in linhas:
+        if payer and classify_payer(payer, src or "", tx or "") == "organic":
+            por.setdefault(payer, []).append((int(ts or 0), str(ep or ""), float(amt or 0), str(rede or "")))
+    return por, estreia
+
+
+def _v160_cesta(l):
+    """[{path, tx, usdc, days, last_ts}] do que uma carteira levou, do mais comprado para o menos."""
+    m = {}
+    for ts, ep, amt, _rede in l:
+        x = m.setdefault(ep, {"path": ep, "tx": 0, "usdc": 0.0, "dias": set(), "last_ts": 0})
+        x["tx"] += 1
+        x["usdc"] += amt
+        x["dias"].add(ts // 86400)
+        x["last_ts"] = max(x["last_ts"], ts)
+    return [{"path": x["path"], "tx": x["tx"], "usdc": round(x["usdc"], 6), "days": len(x["dias"]), "last_ts": x["last_ts"]}
+            for x in sorted(m.values(), key=lambda x: (-len(x["dias"]), -x["tx"], x["path"]))]
+
+
+def _v159_compradores_calcular():  # noqa: F811
+    agora = int(time.time())
+    por, estreia = _v160_vendas(30)
+    tipos = {p: _v159_tipo_comprador([(x[0] // 86400, x[1]) for x in l]) for p, l in por.items()}
+
+    def janela(s):
+        m = {p: [x for x in l if agora - x[0] <= s] for p, l in por.items()}
+        m = sorted(((p, l) for p, l in m.items() if l), key=lambda x: (-len(x[1]), x[0]))
+        explora = [(p, l) for p, l in m if tipos[p] in _V160_EXPLORA]
+        return {"organic_tx": sum(len(l) for _p, l in m), "organic_usdc": round(sum(x[2] for _p, l in m for x in l), 6), "buyers": len(m),
+                "recurring_buyers": sum(1 for p, _l in m if tipos[p] == "recurring"),
+                "catalog_explorers": len(explora), "returning_explorers": sum(1 for p, _l in explora if tipos[p] == "returning_explorer"),
+                "tx_by_explorers": sum(len(l) for _p, l in explora),
+                "top": [{"wallet": _v160_curta(p), "tx": len(l), "usdc": round(sum(x[2] for x in l), 6), "products": len({x[1] for x in l}),
+                         "kind": tipos[p], "first_seen_days": round((agora - int(estreia.get(p) or agora)) / 86400, 1),
+                         "bought": [c["path"] for c in _v160_cesta(l)[:6]]} for p, l in m[:8]]}
+    return {"ts": agora, "24h": janela(86400), "7d": janela(7 * 86400), "30d": janela(30 * 86400)}
+
+
+_V160_CART_RE = re.compile(r"^(0x[0-9a-fA-F]{2,40}|[1-9A-HJ-NP-Za-km-z]{3,60}|[A-Z2-7]{3,58})(?:(?:…|\.{2,3})([0-9A-Za-z]{2,12}))?$")
+
+
+def _v160_achar_carteira(q, carteiras):
+    """Carteiras que batem com o endereço inteiro, a forma curta (0xec2a…d034) ou o começo dele (6 letras ou mais)."""
+    m = _V160_CART_RE.match(str(q or "").strip())
+    if not m:
+        return None
+    ini, fim = m.group(1).lower(), (m.group(2) or "").lower()
+    if not fim and len(ini) < 6:
+        return None
+    return [p for p in carteiras if p.lower().startswith(ini) and p.lower().endswith(fim)]
+
+
+def _v160_buyer_view():
+    """Para o agente do dono: o que uma carteira comprou aqui (?wallet=) ou as que mais compraram na janela (?days=, até 90)."""
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    try:
+        dias = max(1, min(int(request.args.get("days") or 30), 90))
+    except ValueError:
+        dias = 30
+    por, estreia = _v160_vendas(dias)
+    agora = int(time.time())
+
+    def ficha(p, completa=False):
+        l = por.get(p) or []
+        cesta = _v160_cesta(l)
+        d = {"wallet": p, "short": _v160_curta(p), "kind": _v159_tipo_comprador([(x[0] // 86400, x[1]) for x in l]) if l else "no_purchase_in_window", "tx": len(l),
+             "usdc": round(sum(x[2] for x in l), 6), "products": len(cesta), "active_days": len({x[0] // 86400 for x in l}),
+             "last_ts": max((x[0] for x in l), default=0), "first_seen_days": round((agora - int(estreia.get(p) or agora)) / 86400, 1),
+             "chains": sorted({x[3] for x in l if x[3]})}
+        d["bought"] = cesta if completa else [c["path"] for c in cesta[:6]]
+        if completa:
+            d["recent"] = [{"ts": x[0], "path": x[1], "usdc": round(x[2], 6), "chain": x[3]} for x in l[-60:]][::-1]
+        return d
+    q = str(request.args.get("wallet") or "").strip()
+    if q:
+        achadas = _v160_achar_carteira(q, estreia)
+        if achadas is None:
+            return jsonify({"error": "wallet_invalid", "detail": "full address, 0xabcd…1234, or at least 6 leading characters"}), 400
+        achadas = [p for p in achadas if classify_payer(p) == "organic"]
+        if not achadas:
+            return jsonify({"error": "wallet_unknown", "detail": "no organic purchase from this wallet"}), 404
+        if len(achadas) > 1:
+            return jsonify({"error": "wallet_ambiguous", "matches": [_v160_curta(p) for p in achadas[:10]]}), 409
+        out = {"ts": agora, "days": dias, "buyer": ficha(achadas[0], True)}
+    else:
+        ordem = sorted(por, key=lambda p: (-len(por[p]), p))[:40]
+        out = {"ts": agora, "days": dias, "buyers": [ficha(p) for p in ordem], "total": len(por)}
+    r = jsonify(out)
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+if "v160_agent_buyer" not in app.view_functions:
+    app.add_url_rule("/ops/agent/buyer", "v160_agent_buyer", _v160_buyer_view, methods=["GET"])
+
+
+# ─── a primeira entrega de um produto vira o exemplo dele no 402 ──────────────────────────────
+_V160_ENTREGAR_PREV = _v157_entregar
+
+
+def _v157_entregar(ep, args, com_ia=False):  # noqa: F811
+    """O agente recebe cada produto novo como comprador, e só depois vem o primeiro cliente: a forma dessa entrega, com os parâmetros de
+    exemplo do catálogo, já serve de amostra da saída no desafio de pagamento e na busca dos diretórios."""
+    r = _V160_ENTREGAR_PREV(ep, args, com_ia)
+    try:
+        dica = {str(k): str(v) for k, v in (ENDPOINT_PARAM_HINTS.get(ep) or {}).items()}
+        if (isinstance(r, dict) and r.get("ok") and ep not in _V158_DO_PAGADOR and all(str(args.get(k)) == v for k, v in dica.items())
+                and set(args) <= set(dica) and not _v158_exemplo(ep)):
+            dado = json.loads(r.get("body") or "null")
+            if isinstance(dado, dict):
+                _v158_guardar_exemplo(ep, dado)
+                with _chal_lock:
+                    _chal_cache.pop(ep, None)
+    except (ValueError, TypeError) as e:
+        log.debug(f"exemplo de {ep}: {e}")
+    return r
+
+
+# ─── olhos reserva do agente: o nó lê a imagem quando o modelo do PC não enxerga ──────────────
+# Uma a três imagens por pedido, em multipart (campo "image") ou pelo file_id do Telegram. Groq primeiro, Gemini depois. O log
+# guarda tamanhos, provedor e tempo; nunca a imagem nem o texto lido.
+_V160_VISAO = {"calls": 0, "fail": 0, "blocked": 0, "last_provider": None, "last_s": None}
+_V160_VISAO_MAX_H = _v142_env_int("AGENT_VISION_MAX_H", 40, 1, 500)
+_V160_VISAO_IMGS = 3
+_V160_VISAO_USO, _V160_VISAO_TRAVA = deque(), threading.Lock()
+_V160_VISAO_PREF = ("qwen3.8", "qwen3.6", "qwen3.5", "-vl", "llama-4-maverick", "llama-4-scout", "muse-spark", "vision")
+_V160_VISAO_PADRAO = "qwen/qwen3.8-27b"
+_V160_ASSINATURAS = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"GIF8", "image/gif"))
+
+
+def _v160_mime(b):
+    """Tipo da imagem pelos primeiros bytes, ou '' quando não é imagem que os provedores leem."""
+    for ini, mime in _V160_ASSINATURAS:
+        if b.startswith(ini):
+            return mime
+    return "image/webp" if b[:4] == b"RIFF" and b[8:12] == b"WEBP" else ""
+
+
+def _v160_visao_modelos():
+    fixo = os.environ.get("GROQ_VISION_MODEL", "").strip()
+    if fixo:
+        return [fixo]
+    groq_model()                                   # descobre a lista de modelos da chave, com o cache dela
+    ids = [str(i) for i in _V142_GROQ.get("ids") or []]
+    achados = [i for pref in _V160_VISAO_PREF for i in ids if pref in i.lower()]
+    return list(dict.fromkeys(achados))[:3] or [_V160_VISAO_PADRAO]
+
+
+def _v160_sem_pensamento(t):
+    return re.sub(r"<think>.*?</think>|^.*?</think>", "", str(t or ""), flags=re.S).strip()
+
+
+def _v160_ver_groq(imgs, pergunta, max_tokens):
+    conteudo = [{"type": "text", "text": pergunta}] + [{"type": "image_url", "image_url": {"url": f"data:{m};base64,{base64.b64encode(b).decode()}"}} for b, m in imgs]
+    erro = "sem modelo com visão"
+    for modelo in _v160_visao_modelos():
+        corpo = {"model": modelo, "messages": [{"role": "user", "content": conteudo}], "max_tokens": max_tokens, "temperature": 0.2, "reasoning_effort": "none"}
+        for _volta in range(2):
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}"}, json=corpo, timeout=60)
+            if r.status_code == 400 and "reasoning" in r.text.lower() and corpo.pop("reasoning_effort", None):
+                continue
+            break
+        if r.ok:
+            texto = _v160_sem_pensamento(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content"))
+            if texto:
+                return texto, modelo, ""
+            erro = "resposta vazia"
+        else:
+            erro = f"HTTP {r.status_code}: {r.text[:140]}"
+    return "", "", erro
+
+
+def _v160_ver_gemini(imgs, pergunta, max_tokens):
+    modelo = gemini_model()
+    partes = [{"text": pergunta}] + [{"inline_data": {"mime_type": m, "data": base64.b64encode(b).decode()}} for b, m in imgs]
+    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent", headers={"x-goog-api-key": GEMINI_KEY},
+                      json={"contents": [{"parts": partes}], "generationConfig": _v4126_gemini_config(modelo, max_tokens, 0.2)}, timeout=60)
+    if not r.ok:
+        return "", modelo, f"HTTP {r.status_code}: {r.text[:140]}"
+    saida = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+    return "\n".join(str(p.get("text") or "") for p in saida if isinstance(p, dict)).strip(), modelo, "resposta vazia"
+
+
+def _v160_visao_view():
+    gate = _v146_relay_gate()
+    if gate is not None:
+        return gate
+    if not (GROQ_KEY or GEMINI_KEY):
+        return jsonify({"error": "vision_unavailable", "detail": "no provider key on the node"}), 503
+    corpo = request.get_json(silent=True) if request.is_json else None
+    corpo = corpo if isinstance(corpo, dict) else {}
+    campos = corpo or request.form
+    pergunta = str(campos.get("question") or "").strip()[:4000] or "Transcribe every visible text and describe what the image shows."
+    try:
+        max_tokens = max(200, min(int(campos.get("max_tokens") or 1500), 3000))
+    except (TypeError, ValueError):
+        max_tokens = 1500
+    brutas = [f.read(_V152_UPLOAD_MAX + 1) for f in request.files.getlist("image")[:_V160_VISAO_IMGS]]
+    fid = str(campos.get("file_id") or "").strip()
+    if not brutas and fid:
+        if not _V150_FILE_ID_RE.match(fid):
+            return jsonify({"error": "file_id_invalid"}), 400
+        b, _nome, err = _v152_tg_bytes(fid)
+        if err:
+            return jsonify({"error": err}), 413 if err == "file_too_large" else 502
+        brutas = [b]
+    if not brutas:
+        return jsonify({"error": "image_required", "max_images": _V160_VISAO_IMGS}), 400
+    if any(len(b) > _V152_UPLOAD_MAX for b in brutas) and not fid:
+        return jsonify({"error": "file_too_large", "limit_bytes": _V152_UPLOAD_MAX}), 413
+    imgs = [(b, _v160_mime(b)) for b in brutas]
+    if not all(m for _b, m in imgs):
+        return jsonify({"error": "not_an_image", "accepted": ["jpeg", "png", "webp", "gif"]}), 415
+    agora = time.time()
+    with _V160_VISAO_TRAVA:
+        while _V160_VISAO_USO and agora - _V160_VISAO_USO[0] > 3600:
+            _V160_VISAO_USO.popleft()
+        if len(_V160_VISAO_USO) >= _V160_VISAO_MAX_H:
+            _V160_VISAO["blocked"] += 1
+            espera = int(3600 - (agora - _V160_VISAO_USO[0])) + 1
+            r = jsonify({"error": "agent_vision_rate_limited", "retry_after_s": espera, "max_per_hour": _V160_VISAO_MAX_H})
+            r.status_code = 429
+            r.headers["Retry-After"] = str(espera)
+            return r
+        _V160_VISAO_USO.append(agora)
+    erros, total = [], sum(len(b) for b, _m in imgs)
+    for nome, chave, fn in (("groq", GROQ_KEY, _v160_ver_groq), ("gemini", GEMINI_KEY, _v160_ver_gemini)):
+        if not chave:
+            continue
+        t0 = time.time()
+        try:
+            texto, modelo, erro = fn(imgs, pergunta, max_tokens)
+        except Exception as e:
+            texto, modelo, erro = "", "", type(e).__name__
+        if texto:
+            dt = round(time.time() - t0, 2)
+            _V160_VISAO.update(calls=_V160_VISAO["calls"] + 1, last_provider=nome, last_s=dt)
+            log.info(f"👁 imagem lida para o agente: {len(imgs)} imagem(ns), {total} bytes via {nome} em {dt}s")
+            return jsonify({"text": texto, "provider": nome, "model": modelo, "seconds": dt, "images": len(imgs)})
+        erros.append(f"{nome}: {str(erro).replace(chave, '***')[:160]}")
+    _V160_VISAO["fail"] += 1
+    log.warning(f"olhos reserva: nenhum provedor leu a imagem ({'; '.join(erros)[:200]})")
+    return jsonify({"error": "no_provider_answered", "detail": erros}), 502
+
+
+if "v160_agent_vision" not in app.view_functions:
+    app.add_url_rule("/ops/agent/vision", "v160_agent_vision", _v160_visao_view, methods=["POST"])
+
+_V160_INFO_PREV = app.view_functions["v146_agent_tg_info"]
+
+
+def _v160_tg_info_view():
+    r = _V160_INFO_PREV()
+    try:
+        resp = r[0] if isinstance(r, tuple) else r
+        js = resp.get_json(silent=True) if getattr(resp, "status_code", 200) == 200 else None
+        if isinstance(js, dict):
+            js["vision"] = {"route": "/ops/agent/vision", "available": bool(GROQ_KEY or GEMINI_KEY), "max_images": _V160_VISAO_IMGS, "max_bytes": _V152_UPLOAD_MAX,
+                            "max_per_hour": _V160_VISAO_MAX_H}
+            js["buyer"] = {"route": "/ops/agent/buyer"}
+            out = jsonify(js)
+            out.headers["Cache-Control"] = "no-store"
+            return out
+    except Exception as e:
+        log.debug(f"info do agente: {e}")
+    return r
+
+
+app.view_functions["v146_agent_tg_info"] = _v160_tg_info_view
+_V160_FOTO_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V160_FOTO_PREV()
+    try:
+        snap["agent_api"] = dict(snap.get("agent_api") or {}, buyer=True, vision=bool(GROQ_KEY or GEMINI_KEY))
+        snap["agent_vision"] = dict(_V160_VISAO, max_per_hour=_V160_VISAO_MAX_H)
+    except Exception as e:
+        log.debug(f"foto do agente: {e}")
+    return snap
+
+
+# ─── páginas que os buscadores conseguem ler ──────────────────────────────────────────────────
+# Buscador não indexa resposta 402, e a raiz entrega JSON a todo visitante com "bot" no nome: para o Google, o Bing e a busca das
+# IAs o catálogo inteiro não existia. Cada produto ganha uma página pública (/p/<nome>) com o que entrega, parâmetros, exemplo da
+# resposta, preço e como comprar; a raiz mostra a página da loja a quem vem indexar; o mapa do site leva às páginas; e os
+# buscadores que usam o IndexNow (Bing, Yandex, Naver…) são avisados quando elas mudam. O 402 de cada produto continua igual.
+_V160_BUSCADOR = re.compile(
+    r"googlebot|google-inspectiontool|googleother|bingbot|bingpreview|duckduckbot|duckassistbot|applebot|yandex|baiduspider|slurp|qwant|seznambot|"
+    r"naverbot|yeti/|petalbot|bravebot|mojeekbot|kagibot|oai-searchbot|chatgpt-user|gptbot|perplexity|claudebot|claude-user|claude-searchbot|"
+    r"anthropic-ai|ccbot|amazonbot|meta-externalagent|facebookexternalhit|twitterbot|linkedinbot|slackbot|discordbot|telegrambot|whatsapp|"
+    r"cohere-ai|youbot|diffbot|firecrawl", re.I)
+_V160_SIGLAS = {x.lower(): x for x in (
+    "API LLM AI CNPJ CPF CEP ENS USDC USD BRL BTC ETH SOL ETF OFAC SDN AML KYB KYC URL JSON NASA JPL USGS MCP DEX CEX NFT DeFi MEV TPS TVL APY IP B3 Selic "
+    "IPCA CDI PTAX FX RSS PDF HTML GPT SEC EDGAR EVM US EU ERC FOMC CPI ECB QR RSI ANBIMA Brazil Bitcoin Ethereum Solana Google OpenAI Pix ERC20 S&P Tokyo "
+    "LEI VIN DOI NHTSA ZIP GDP FDA EPA USDA WHO IMF OECD EIA CDC NOAA ISIN CUSIP IBAN BIN VAT DNS SSL TLS ISBN ICAO IATA").split()}
+_V160_GRUPOS = {"ChainData": "Blockchain data", "AI": "AI and text", "Search": "Search, news and filings", "Trading": "Trading and tokens", "Utility": "Utilities", "Forex": "Currencies",
+                "Equities": "Stocks", "GlobalMarkets": "Stocks", "Commodities": "Commodities", "Macro": "Macro and rates", "GlobalMacro": "Macro and rates", "Brazil": "Brazil",
+                "Premium": "Reports", "Jobs": "Reports", "Crypto": "Crypto markets", "DeFi": "Crypto markets", "Forecast": "Crypto markets", "Credits": "Prepaid credit and passes",
+                "Verification": "x402 tools", "Trust": "x402 tools", "Analytics": "x402 tools", "Discovery": "x402 tools", "Routing": "x402 tools", "Bundle": "x402 tools",
+                "Security": "AI and text", "Data": "Open data", "Geo": "Open data"}
+_V160_COMUNS = frozenset("agent agents needs which where there their about every other after before without returns return called value values first current latest right given using works".split())
+_V160_PAG, _V160_PAG_TTL = {}, 1800
+_V158_ETIQUETAS.setdefault("/earthquakes", "recent-earthquakes seismic-events earthquake-magnitude tsunami-flag usgs")
+_V160_ETQ_PREV = _service_tags
+_V160_ALHEIAS = (("crypto", re.compile(r"crypto|token|coin|btc|wallet|chain|defi|solana|eth|swap|usdc", re.I)),
+                 ("market-data", re.compile(r"market|price|quote|stock|forex|rate|equit|commodit|index|yield", re.I)))
+
+
+def _service_tags(endpoint: str) -> list:  # noqa: F811
+    """Etiqueta padrão de mercado só fica em produto que fala de mercado; nos outros entram o nome do produto e o tema."""
+    tags = _V160_ETQ_PREV(endpoint)
+    if endpoint in _V158_ETIQUETAS:
+        return tags
+    texto = f"{endpoint} {ENDPOINT_DESC.get(endpoint, '')}"
+    fora = {t for t, rx in _V160_ALHEIAS if t in tags and (endpoint in CREDIT_PLANS or not rx.search(texto))}
+    if not fora:
+        return tags
+    nome = endpoint.strip("/").replace("/", "-").lower()
+    extra = ["prepaid-credit", "api-credits"] if endpoint in CREDIT_PLANS else [nome, nome + "-api"]
+    return list(dict.fromkeys(extra[:1] + [t for t in tags if t not in fora] + extra[1:]))[:5]
+
+
+def _v160_nome(ep) -> str:
+    """Nome de busca do produto: a primeira etiqueta, que é como o comprador descreve a tarefa; o plano usa o próprio caminho."""
+    tag = "" if ep in CREDIT_PLANS else (_service_tags(ep) or [""])[0]
+    palavras = [_V160_SIGLAS.get(p, p) for p in (tag or ep.strip("/")).replace("/", " ").replace("-", " ").split()]
+    return (" ".join(palavras) or ep)[:1].upper() + " ".join(palavras)[1:]
+
+
+def _v160_chamada(ep, blob):
+    """(comando para pedir a cotação, endereço com os parâmetros de exemplo)."""
+    ent = (blob.get("info") or {}).get("input") or {}
+    url = _public_base() + ep
+    if ent.get("method") == "POST":
+        corpo = json.dumps(ent.get("body") or {}, ensure_ascii=False)
+        return "curl -i -X POST '" + url + "' -H 'Content-Type: application/json' -d '" + corpo.replace("'", "'\\''") + "'", url
+    from urllib.parse import urlencode
+    q = {k: v for k, v in (ent.get("queryParams") or {}).items() if k != "format"}
+    url += ("?" + urlencode(q)) if q else ""
+    return f"curl -i '{url}'", url
+
+
+def _v160_dados(ep):
+    """O que a página mostra: vem do mesmo lugar que o desafio de pagamento, para as duas nunca discordarem."""
+    blob = _bazaar_blob(ep)
+    esq = blob.get("inputSchema") or {}
+    params = [(k, str(v.get("description") or ""), k in (esq.get("required") or []), [str(x) for x in v.get("enum") or []])
+              for k, v in (esq.get("properties") or {}).items() if isinstance(v, dict) and k != "format"]
+    exemplo = ((blob.get("info") or {}).get("output") or {}).get("example")
+    comando, url = _v160_chamada(ep, blob)
+    return {"ep": ep, "nome": _v160_nome(ep), "desc": re.sub(r"\s+", " ", str(ENDPOINT_DESC.get(ep) or ep)).strip(), "preco": float(_charged_price(ep, 0.0) or get_dynamic_price(ep)),
+            "params": params, "exemplo": exemplo if isinstance(exemplo, dict) and exemplo else None, "comando": comando, "url": url, "venda": _sellable_now(ep),
+            "previa": ep not in CREDIT_PLANS and not _preview_blocked(ep), "plano": ep in CREDIT_PLANS, "tags": _service_tags(ep),
+            "grupo": _V160_GRUPOS.get((ENDPOINT_TAGS.get(ep) or ["Utility"])[0], "Utilities") if ep not in CREDIT_PLANS else _V160_GRUPOS["Credits"]}
+
+
+def _v160_corta(t, n):
+    t = str(t)
+    return t if len(t) <= n else t[:n - 1].rsplit(" ", 1)[0].rstrip(" ,.;:") + "…"
+
+
+_V160_CSS = ("<style>:root{color-scheme:light dark}body{font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:860px;margin:0 auto;padding:28px 18px}"
+             "h1{font-size:1.9rem;line-height:1.25;margin:.4rem 0 1rem}h2{font-size:1.2rem;margin:2rem 0 .6rem}code,pre{font:14px/1.5 ui-monospace,Consolas,monospace}"
+             "pre{overflow-x:auto;padding:14px;border:1px solid #8884;border-radius:8px}table{border-collapse:collapse;width:100%}td,th{text-align:left;vertical-align:top;"
+             "padding:8px 10px;border-bottom:1px solid #8883}.preco{font-size:1.35rem;font-weight:650}nav,footer{font-size:14px}footer{margin-top:3rem}li{margin:.35rem 0}</style>")
+
+
+def _v160_molde(titulo, resumo, caminho, corpo, dados):
+    from html import escape
+    base = _public_base()
+    ld = json.dumps(dados, ensure_ascii=False).replace("<", "\\u003c")
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(titulo)}</title>'
+            f'<meta name="description" content="{escape(resumo)}"><link rel="canonical" href="{base}{escape(caminho)}"><meta name="robots" content="index,follow,max-snippet:-1">'
+            f'<meta property="og:type" content="website"><meta property="og:title" content="{escape(titulo)}"><meta property="og:description" content="{escape(resumo)}">'
+            f'<meta property="og:url" content="{base}{escape(caminho)}"><link rel="icon" type="image/png" href="/favicon.png?v=2"><meta name="agent:payment-protocols" content="x402">'
+            f'<meta name="agent:pricing" content="{base}/.well-known/x402.json"><script type="application/ld+json">{ld}</script>{_V160_CSS}</head><body>'
+            f'<nav><a href="/">Losbeto</a> › <a href="/p">API catalog</a></nav>{corpo}<footer><a href="/p">Catalog</a> · <a href="/pricing">Pricing</a> · <a href="/try">Free samples</a> · '
+            f'<a href="/openapi.json">OpenAPI</a> · <a href="/llms.txt">llms.txt</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a></footer></body></html>')
+
+
+def _v160_pagina(ep) -> str:
+    """A página de um produto."""
+    from html import escape
+    d, base = _v160_dados(ep), _public_base()
+    preco = f"${_usd3(d['preco'], 2)}"
+    api = "" if d["plano"] or re.search(r"\bapi\b", d["nome"], re.I) else " API"
+    titulo = f"{d['nome']}{api} for AI agents: {preco}" + (" USDC" if d["plano"] else " per call") + " | Losbeto"
+    L = [f"<h1>{escape(d['nome'])}{api}</h1>", f"<p>{escape(d['desc'])}</p>",
+         f"<p class=\"preco\">{preco} <small>USDC {'one time' if d['plano'] else 'per call'}, on {escape(_chains_text())}</small></p>",
+         "<p>No signup and no API key: the request answers with a price (HTTP 402), the agent signs the payment with x402 and the same request returns the data. "
+         + ("" if ep in _V158_FORA else "The answer is prepared before the payment is captured, so nothing is charged when a source is down.") + "</p>" if not d["plano"] else
+         "<p>One payment with x402, then every call is paid from the balance with a key. No account to create.</p>"]
+    if not d["venda"]:
+        L.append("<p><strong>Paused right now:</strong> its source is not answering. It cannot be bought while paused.</p>")
+    if d["params"]:
+        L.append("<h2>Parameters</h2><table><tr><th>Name</th><th>What it takes</th></tr>" + "".join(
+            f"<tr><td><code>{escape(k)}</code>{' (required)' if obrig else ''}</td><td>{escape(t)}{'. One of: ' + escape(', '.join(op)) if op and 'One of' not in t else ''}</td></tr>"
+            for k, t, obrig, op in d["params"]) + "</table>")
+    if d["exemplo"]:
+        L.append(f"<h2>Example response</h2><pre>{escape(json.dumps(d['exemplo'], ensure_ascii=False, indent=2)[:2400])}</pre>")
+    L.append(f"<h2>Get the quote</h2><pre>{escape(d['comando'])}</pre>")
+    if d["previa"]:
+        L.append(f'<p>Free delayed sample, no payment: <a rel="nofollow" href="{escape(ep)}?preview=1">{escape(ep)}?preview=1</a>.</p>')
+    L.append(f'<p>For agents: <a href="/openapi.json">OpenAPI document</a>, MCP server at <code>{base}/mcp</code>, x402 manifest at <a href="/.well-known/x402.json">/.well-known/x402.json</a>. '
+             f'In a browser you can pay with a wallet at <a rel="nofollow" href="/pay{escape(ep)}">/pay{escape(ep)}</a>.</p>')
+    palavras = (lambda o: {w for w in re.findall(r"[a-z]{5,}", str(ENDPOINT_DESC.get(o) or "").lower()) if w not in _V160_COMUNS})
+    temas = (lambda o: set(ENDPOINT_TAGS.get(o) or []) - {"Utility", "Data", "Premium", "Search", "ZeroUpstream", "Commodity"})
+    meus, minhas, meu_tema, irmaos = set(d["tags"]), palavras(ep), temas(ep), []
+    for outro in BASE_PRICES:
+        if outro != ep and (outro in CREDIT_PLANS) == d["plano"] and _sellable_now(outro):
+            irmaos.append((-(3 * len(meus & set(_service_tags(outro))) + 2 * len(meu_tema & temas(outro)) + len(minhas & palavras(outro))), outro))
+    L.append("<h2>Related</h2><ul>" + "".join(f'<li><a href="/p{escape(o)}">{escape(_v160_nome(o))}</a>: {escape(_v160_corta(ENDPOINT_DESC.get(o) or o, 130))}</li>'
+                                              for _n, o in sorted(irmaos)[:6]) + "</ul>")
+    dados = {"@context": "https://schema.org", "@type": "WebAPI", "name": f"{d['nome']}{api}", "description": d["desc"], "url": f"{base}/p{ep}", "documentation": f"{base}/openapi.json",
+             "keywords": ", ".join(d["tags"]), "provider": {"@type": "Organization", "name": "Losbeto", "url": base + "/"},
+             "offers": {"@type": "Offer", "price": _usd3(d["preco"]), "priceCurrency": "USD", "url": base + ep, "availability": f"https://schema.org/{'InStock' if d['venda'] else 'OutOfStock'}"}}
+    return _v160_molde(titulo, _v160_corta(d["desc"], 155), "/p" + ep, "".join(L), dados)
+
+
+def _v160_catalogo() -> str:
+    """A lista de todos os produtos à venda, por assunto."""
+    from html import escape
+    grupos = {}
+    for ep in BASE_PRICES:
+        if _sellable_now(ep):
+            g = _V160_GRUPOS["Credits"] if ep in CREDIT_PLANS else _V160_GRUPOS.get((ENDPOINT_TAGS.get(ep) or ["Utility"])[0], "Utilities")
+            grupos.setdefault(g, []).append(ep)
+    n = sum(1 for x in grupos.values() for ep in x if ep not in CREDIT_PLANS)
+    ordem = sorted(grupos, key=lambda g: (g == _V160_GRUPOS["Credits"], -len(grupos[g]), g))
+    corpo = [f"<h1>{n} pay-per-call APIs for AI agents</h1><p>Market data, blockchain reads, Brazilian registries and macro series, web search, text tools and reports. Each call is paid in USDC with x402, "
+             f"on {escape(_chains_text())}: no signup, no API key, no subscription. Every page shows the price, the parameters and how to call it.</p>"]
+    for g in ordem:
+        corpo.append(f"<h2>{escape(g)}</h2><ul>" + "".join(
+            f'<li><a href="/p{escape(ep)}">{escape(_v160_nome(ep))}</a> <small>${_usd3(_charged_price(ep, 0.0), 2)}</small>: {escape(_v160_corta(ENDPOINT_DESC.get(ep) or ep, 150))}</li>' for ep in grupos[g]) + "</ul>")
+    base = _public_base()
+    dados = {"@context": "https://schema.org", "@type": "ItemList", "name": "Losbeto API catalog", "numberOfItems": sum(len(x) for x in grupos.values()), "itemListElement": [
+        {"@type": "ListItem", "position": i + 1, "url": f"{base}/p{ep}", "name": _v160_nome(ep)} for i, ep in enumerate(e for g in ordem for e in grupos[g])]}
+    return _v160_molde(f"{n} pay-per-call APIs for AI agents (x402, USDC) | Losbeto", "Catalog of pay-per-call APIs for AI agents: market data, blockchain reads, Brazil, web search, text tools. "
+                       "Paid in USDC with x402, no signup.", "/p", "".join(corpo), dados)
+
+
+def _v160_guardada(chave, monta):
+    """A página montada vale meia hora neste processo; preço e venda mudando, a chave muda junto."""
+    agora = time.time()
+    rec = _V160_PAG.get(chave[0])
+    if rec and rec[0] == chave and agora - rec[1] < _V160_PAG_TTL:
+        return rec[2]
+    html = monta()
+    _V160_PAG[chave[0]] = (chave, agora, html)
+    return html
+
+
+_V160_VISITAS, _V160_VISITAS_TRAVA = {}, threading.Lock()
+
+
+def _v160_visita(pagina):
+    """Conta a visita de quem indexa: é assim que se sabe se o buscador já veio ler as páginas."""
+    m = _V160_BUSCADOR.search(request.headers.get("User-Agent", ""))
+    if not m or request.method != "GET":
+        return
+    dia, nome = time.strftime("%Y-%m-%d", time.gmtime()), m.group(0).lower().strip("/")[:24]
+    try:
+        with LEDGER.lock, LEDGER._conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS visitas_busca(dia TEXT, robo TEXT, tipo TEXT, n INTEGER, PRIMARY KEY(dia, robo, tipo))")
+            c.execute("INSERT INTO visitas_busca VALUES(?,?,?,1) ON CONFLICT(dia, robo, tipo) DO UPDATE SET n=n+1", (dia, nome, pagina))
+            c.execute("DELETE FROM visitas_busca WHERE dia<?", (time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400)),))
+    except Exception as e:
+        log.debug(f"visita de buscador: {e}")
+
+
+def _v160_html(html, segundos=3600):
+    r = app.response_class(html, mimetype="text/html")
+    r.headers["Cache-Control"] = f"public, max-age={segundos}"
+    return r
+
+
+def _v160_p_view(nome=""):
+    ep = "/" + nome.strip("/")
+    if not nome.strip("/"):
+        _v160_visita("catalogo")
+        vivos = tuple(sorted((p, _sellable_now(p), round(float(_charged_price(p, 0.0) or 0), 6)) for p in BASE_PRICES))
+        return _v160_html(_v160_guardada(("", vivos), _v160_catalogo))
+    if ep not in BASE_PRICES:
+        return jsonify({"error": "not_found", "catalog": _public_base() + "/p"}), 404
+    _v160_visita("produto")
+    return _v160_html(_v160_guardada((ep, _sellable_now(ep), round(float(_charged_price(ep, 0.0) or 0), 6), ENDPOINT_DESC.get(ep)), lambda: _v160_pagina(ep)))
+
+
+if "v160_pagina" not in app.view_functions:
+    app.add_url_rule("/p", "v160_catalogo", _v160_p_view, methods=["GET"])
+    app.add_url_rule("/p/", "v160_catalogo_barra", _v160_p_view, methods=["GET"])
+    app.add_url_rule("/p/<path:nome>", "v160_pagina", _v160_p_view, methods=["GET"])
+
+_V160_RAIZ_PREV = app.view_functions["root"]
+
+
+def _v160_raiz():
+    """Quem vem indexar recebe a página da loja, a mesma do navegador; programa continua recebendo o JSON."""
+    if (_V160_BUSCADOR.search(request.headers.get("User-Agent", "")) and "application/json" not in request.headers.get("Accept", "").lower()
+            and request.args.get("format") != "json"):
+        _v160_visita("raiz")
+        r = _v160_html(_render_clean_landing(), 600)
+    else:
+        r = app.make_response(_V160_RAIZ_PREV())
+    r.headers["Vary"] = ", ".join(dict.fromkeys([x.strip() for x in r.headers.get("Vary", "").split(",") if x.strip()] + ["Accept", "User-Agent"]))
+    return r
+
+
+app.view_functions["root"] = _v160_raiz
+_V160_LOJA_PREV, _V160_402_PREV = _render_clean_landing, _render_402_html
+
+
+def _render_clean_landing() -> str:  # noqa: F811
+    return _V160_LOJA_PREV().replace('<a class="s" href="/pricing">', '<a class="s" href="/p">API catalog</a>\n  <a class="s" href="/pricing">', 1)
+
+
+def _render_402_html(endpoint: str) -> str:  # noqa: F811
+    html = _V160_402_PREV(endpoint)
+    return html.replace('<a style="color:#7af" href="/">catalog</a> ·', f'<a style="color:#7af" href="/p{endpoint}">about this product</a> ·\n<a style="color:#7af" href="/p">catalog</a> ·', 1)
+
+
+_V160_MAPA_PREV = app.view_functions["sitemap_xml"]
+
+
+def _v160_paginas() -> list:
+    return ["/p"] + ["/p" + ep for ep in BASE_PRICES if _sellable_now(ep)]
+
+
+def _v160_mapa():
+    r = _V160_MAPA_PREV()
+    base = _public_base()
+    novas = "\n".join(f"<url><loc>{base}{p}</loc><changefreq>daily</changefreq></url>" for p in _v160_paginas())
+    corpo = r.get_data(as_text=True).replace("</urlset>", novas + "\n</urlset>", 1)
+    return _v143_copy_headers(r, app.response_class(corpo, mimetype="application/xml"))
+
+
+app.view_functions["sitemap_xml"] = _v160_mapa
+
+# IndexNow: a chave é pública por definição do protocolo; o buscador só aceita o aviso se ela estiver neste domínio.
+_V160_INDEXNOW_KEY = hashlib.sha256(b"losbeto-indexnow").hexdigest()[:32]
+app.add_url_rule(f"/{_V160_INDEXNOW_KEY}.txt", "v160_indexnow_chave", lambda: app.response_class(_V160_INDEXNOW_KEY, mimetype="text/plain"), methods=["GET"])
+
+
+def _v160_marcas() -> dict:
+    """{página: impressão digital do que ela diz}: só vai no aviso o que mudou."""
+    m = {ep: f"{ENDPOINT_DESC.get(ep)}|{_charged_price(ep, 0.0)}" for ep in BASE_PRICES if _sellable_now(ep)}
+    out = {"/p" + ep: hashlib.sha256(t.encode()).hexdigest()[:12] for ep, t in m.items()}
+    return dict(out, **{"/": hashlib.sha256(str(len(m)).encode()).hexdigest()[:12], "/p": hashlib.sha256("".join(sorted(out)).encode()).hexdigest()[:12]})
+
+
+def _v160_avisar_buscadores():
+    """Avisa pelo IndexNow as páginas novas ou alteradas. Devolve o registro do aviso, ou None quando não havia o que avisar."""
+    host = _mpp_realm()
+    if not _public_base().startswith("https://") or not LEDGER.cache_claim("indexnow:trava", 3600):
+        return None
+    antes = LEDGER.cache_get("indexnow:marcas", 3650 * 86400) or {}
+    agora = _v160_marcas()
+    mudou = [p for p, h in agora.items() if antes.get(p) != h] + [p for p in antes if p not in agora]
+    if not mudou:
+        return None
+    r = requests.post("https://api.indexnow.org/indexnow", json={"host": host, "key": _V160_INDEXNOW_KEY, "keyLocation": f"https://{host}/{_V160_INDEXNOW_KEY}.txt",
+                                                                 "urlList": [f"https://{host}{p}" for p in mudou[:9000]]}, timeout=30)
+    rec = {"ts": int(time.time()), "status": r.status_code, "pages": len(mudou)}
+    LEDGER.cache_set("indexnow:ultimo", rec)
+    if r.status_code in (200, 202):
+        LEDGER.cache_set("indexnow:marcas", agora)
+        log.info(f"🔎 IndexNow: {len(mudou)} página(s) avisada(s) aos buscadores (HTTP {r.status_code})")
+    else:
+        log.info(f"🔎 IndexNow: aviso não aceito agora (HTTP {r.status_code}); tento de novo no próximo ciclo")
+    return rec
+
+
+def _v160_ronda_buscadores():
+    time.sleep(600 + random.random() * 600)          # o deploy assenta e a chave já responde em todos os processos
+    while True:
+        try:
+            _v160_avisar_buscadores()
+        except Exception as e:
+            log.debug(f"IndexNow: {e}")
+        time.sleep(6 * 3600 + random.random() * 900)
+
+
+if os.environ.get("INDEXNOW", "1") != "0" and os.environ.get("RAILWAY_ENVIRONMENT_NAME", os.environ.get("RAILWAY_ENVIRONMENT", "")) and "v160_ronda" not in globals():
+    v160_ronda = threading.Thread(target=_v160_ronda_buscadores, daemon=True, name="indexnow")
+    v160_ronda.start()
+
+
+def _v160_quadro_busca() -> dict:
+    """Páginas públicas, último aviso e visitas de quem indexa em 7 dias."""
+    visitas = {}
+    try:
+        with LEDGER._conn() as c:
+            for robo, n in c.execute("SELECT robo, SUM(n) FROM visitas_busca WHERE dia>=? GROUP BY robo ORDER BY 2 DESC LIMIT 12",
+                                     (time.strftime("%Y-%m-%d", time.gmtime(time.time() - 6 * 86400)),)).fetchall():
+                visitas[str(robo)] = int(n)
+    except Exception as e:
+        log.debug(f"visitas de buscador: {e}")
+    return {"pages": len(_v160_paginas()), "indexnow": LEDGER.cache_get("indexnow:ultimo", 365 * 86400), "crawler_visits_7d": visitas}
+
+
+_V160_FOTO2_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V160_FOTO2_PREV()
+    try:
+        snap["search"] = _v160_quadro_busca()
+    except Exception as e:
+        log.debug(f"foto do agente: {e}")
+    return snap
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -66568,4 +67203,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.159.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.160.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
