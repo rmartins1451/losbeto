@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.158.6-RELAY.
+Current release: 48.159.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -837,6 +837,9 @@ if TON_WALLET:
 log.info(f"🆔 Node:   {WALLET.node_id}")
 
 
+_REQ_TL, _REQ_ATRASO = threading.local(), {"n": 0}
+
+
 class LedgerV10:
     SCHEMA_VERSION = 25
     def __init__(self, path: Path):
@@ -1303,6 +1306,16 @@ class LedgerV10:
     def log_request(self, endpoint: str, ok: bool, latency_ms: int, ip: str,
                     kind: str = "probe", ua: str = "", params: str = ""):
         """Telemetria nunca derruba uma rota, especialmente uma rota já paga."""
+        fila = self.__dict__.setdefault("_req_fila", deque(maxlen=500))
+        lote = [(int(time.time()), endpoint, 1 if ok else 0, latency_ms, ip, kind, (ua or "")[:120], (params or "")[:160])]
+        if getattr(_REQ_TL, "so_fila", False):
+            fila.extend(lote)
+            return False
+        try:
+            while len(lote) < 200:
+                lote.append(fila.popleft())
+        except IndexError:
+            pass
         try:
             with self.lock, self._conn() as c:
                 if not LedgerV10._req_kind_ready:
@@ -1314,14 +1327,14 @@ class LedgerV10:
                         except Exception:
                             pass
                     LedgerV10._req_kind_ready = True
-                c.execute("INSERT INTO requests(ts,endpoint,ok,latency_ms,ip,kind,ua,params) "
-                          "VALUES(?,?,?,?,?,?,?,?)",
-                          (int(time.time()), endpoint, 1 if ok else 0, latency_ms, ip,
-                           kind, (ua or "")[:120], (params or "")[:160]))
+                c.executemany("INSERT INTO requests(ts,endpoint,ok,latency_ms,ip,kind,ua,params) "
+                              "VALUES(?,?,?,?,?,?,?,?)", lote)
+            _REQ_ATRASO["n"] += len(lote) - 1
             return True
         except Exception as e:
             now = time.time()
-            if now - getattr(LedgerV10, "_req_log_warn_at", 0) >= 60:
+            fila.extend(lote)
+            if "locked" not in str(e).lower() and now - getattr(LedgerV10, "_req_log_warn_at", 0) >= 60:
                 log.warning(f"request log ignorado por erro de banco: {e}")
                 LedgerV10._req_log_warn_at = now
             return False
@@ -4608,16 +4621,7 @@ class Brain:
                 q = _fresh[0].get("tokenAddress") or "SOL"
             except Exception:
                 q = "SOL"
-        is_addr = q.startswith("0x") or (32 <= len(q) <= 44 and " " not in q
-                                         and "/" not in q and "." not in q)
-        pairs = []
-        try:
-            url = (f"https://api.dexscreener.com/latest/dex/tokens/{q}" if is_addr
-                   else f"https://api.dexscreener.com/latest/dex/search?q={q}")
-            r = requests.get(url, timeout=8)
-            pairs = (r.json().get("pairs") or []) if r.ok else []
-        except Exception as e:
-            log.warning(f"token-intel upstream: {e}")
+        pairs, resolvido = _v159_pares_da_ficha(q)
         if not pairs:
             return {"token": q, "status": "no_data",
                     "note": ("No active DEX pair found for this token on the "
@@ -4626,7 +4630,7 @@ class Brain:
                                     "detail": "No tradable pair found — treat as untradable."}],
                     "source": "dexscreener", "ts": ts, "provider": "Losbeto/TokenIntel"}
 
-        best = max(pairs, key=lambda p: (p.get("liquidity") or {}).get("usd") or 0)
+        best = max(pairs, key=_v159_lastro)
         liq = (best.get("liquidity") or {}).get("usd") or 0
         vol24 = (best.get("volume") or {}).get("h24") or 0
         txns = (best.get("txns") or {}).get("h24") or {}
@@ -4686,6 +4690,7 @@ class Brain:
                 "pair_age_days": age_days,
                 "pairs_seen": len(pairs),
             },
+            "resolved": resolvido,
             "risk_score": risk_score, "grade": grade,
             "risk_flags": flags,
             "methodology": ("Deterministic flags with declared thresholds; score "
@@ -5847,7 +5852,7 @@ class Brain:
             r = requests.get(
                 f"https://api.dexscreener.com/latest/dex/tokens/{target}",
                 timeout=8)
-            pairs = (r.json().get("pairs") or []) if r.ok else []
+            pairs = [p for p in ((r.json().get("pairs") or []) if r.ok else []) if _v159_do_token(p, target)]
             if pairs:
                 p0 = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
                 liq = float((p0.get("liquidity") or {}).get("usd") or 0)
@@ -34709,7 +34714,7 @@ def _cortex_conversion(days: int = 7, limit: int = 15) -> dict:
             "probes": p, "previews": pv, "sales": s,
             "price_usdc": get_dynamic_price(ep),
             "conversion_score": round(_wilson_lower(s, max(1, p)), 4),
-            "signal": ("high-demand-zero-conversion — candidate for price cut"
+            "signal": ("high-demand-zero-conversion"
                        if p >= 200 and pv >= 5 and s == 0 else
                        "converting" if s >= 3 else "watching"),
         })
@@ -41632,7 +41637,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.158.6-RELAY"
+VERSION = "48.159.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -65521,590 +65526,936 @@ def _build_openapi():  # noqa: F811
         return pronto
 
 
-# ─── camada da Sentinela ───
-# Produto da fábrica da Sentinela. Fonte: date.nager.at (Nager.Date, uso livre).
-def _fab_holidays():
-    caminho = '/holidays'
+# ═══ A resposta traz tudo o que a descrição promete, com nome em cada número ══════════════════
+# /price, /pulse, /telescope e /nova nasceram na fábrica em tempo de execução, que repassa um único campo da fonte. Aqui o
+# caminho e o preço são os mesmos e o produto entrega a resposta inteira: rótulo, unidade, data e fonte.
+import calendar as _v159_cal
 
-    def fonte(url, params=None):
-        if not str(url).startswith("https://date.nager.at/"):
-            raise _V157Fora("address outside the source of this product")
-        return _v157_json(url, params=params, timeout=8)
 
-    def arg(nome, padrao=""):
-        return _v157_arg(nome, padrao=padrao)
+def _v159_assumir(path, fn, preco, texto, params=(), campos="", tags=("Data",)):
+    """Produto do código no lugar do produto da fábrica de mesmo caminho. True quando entrou."""
+    for d in (BASE_PRICES, ENDPOINT_DESC, ENDPOINT_HANDLERS, ENDPOINT_PARAM_HINTS):
+        d.pop(path, None)
+    if isinstance(_FACTORY.get("owned"), set):
+        _FACTORY["owned"].discard(path)
+    ok = _v157_produto_novo(path, fn, preco, texto, params=params, campos=campos, tags=tags)
+    if not ok:
+        _factory_reload(force=True)       # sem rota própria, o produto da fábrica segue à venda
+    return ok
 
-    def inteiro(nome, padrao, menor, maior):
-        return _v157_int(nome, padrao, menor, maior)
 
-    def decimal(nome, padrao, menor, maior):
-        return _v157_float(nome, padrao, menor, maior)
+def _v159_ficha(path, params=None, campos=None, texto=None):
+    """Parâmetros, formato de saída e texto de um produto à venda, nas superfícies que o descrevem."""
+    if params is not None:
+        _V157_PARAMS[path] = tuple(params)
+        ENDPOINT_PARAM_HINTS[path] = {n: str(e) for n, e, k, _t, _o in params if k in "+*"}
+        obrig = {n: str(e) for n, e, k, _t, _o in params if k == "*"}
+        _V142_OPTIONAL[path] = {p[0] for p in params} - set(obrig)
+        ENDPOINT_REQUIRED_PARAMS.pop(path, None)
+        if obrig:
+            ENDPOINT_REQUIRED_PARAMS[path] = obrig
+        for n, _e, _k, t, o in params:
+            _V4139_PARAM_DESC_EP[(path, n)] = t + (f". One of: {', '.join(o)}" if o else "")
+    if campos:
+        _V157_CAMPOS[path] = campos
+        ENDPOINT_RESPONSE_SCHEMAS[path] = {"type": "object", "additionalProperties": True, "properties": {
+            n: ({"type": _V157_TIPO[b[0]]} if b[0] in _V157_TIPO else {}) for b in campos.split() for n in b[2:].split(",")}}
+    if texto:
+        ENDPOINT_DESC[path] = texto
 
-    def numero(v, casas=None):
-        f = _v157_num(v)
-        return None if f is None else round(f, casas) if casas else int(f) if f == int(f) and abs(f) < 1e15 else round(f, 6)
 
-    def inteiro_de(v, divisor=1):
-        f = _v157_num(v)
-        return None if f is None else int(f / divisor)
+def _v159_assinar(corpo, fonte, marca):
+    return {**{k: v for k, v in corpo.items() if v not in (None, "", [], {})}, "source": fonte, "ts": int(time.time()),
+            "provider": f"Losbeto/{marca}", "version": VERSION}
 
-    def agora():
-        return int(time.time())
 
-    def sem_resultado(texto):
-        return _v157_sem_resultado(caminho, texto)
+# ─── câmbio: uma moeda contra várias ──────────────────────────────────────────────────────────
+_V159_FX = ("EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "CNY", "BRL", "INR", "MXN")
 
-    def parametro_ruim(nome, texto):
-        return _v157_parametro(caminho, nome, _v157_arg(nome), texto)
+
+def _v159_price():
+    path = "/price"
+    base = _v157_arg("base", "currency", "from", padrao="USD").upper()
+    if base not in _V142_ISO4217:
+        return _v157_parametro(path, "base", base, "base is one ISO 4217 currency code, e.g. USD, EUR or BRL.")
+    pedidas = [x for x in re.split(r"[\s,;]+", _v157_arg("symbols", "to", "quote", limite=160).upper()) if x]
+    ruins = [x for x in pedidas if x not in _V142_ISO4217]
+    if ruins or len(pedidas) > 30:
+        return _v157_parametro(path, "symbols", ",".join(ruins) or len(pedidas),
+                               "symbols is a comma-separated list of up to 30 ISO 4217 currency codes, e.g. EUR,BRL,JPY.")
+    tab = _v142_fx_table()
+    if not tab:
+        return _v157_sem_fonte(path, "exchange-rate table: no source answered")
+    taxas = tab.get("rates") or {}
+    alvo = [x for x in (dict.fromkeys(pedidas) if pedidas else (*_V159_FX, "USD")) if x != base]
+    rates = {x: _v157_arred(float(taxas[x]) / float(taxas[base]), 8) for x in alvo if x in taxas} if taxas.get(base) else {}
+    if not rates:
+        return _v157_sem_resultado(path, f"The rate table has no quote for {base} against {', '.join(alvo) or 'itself'}.", base=base)
+    return _v159_assinar({"base": base, "rates": rates, "count": len(rates), "as_of": tab.get("date"),
+                          "not_covered": [x for x in alvo if x not in taxas],
+                          "how_to_read": f"1 {base} buys rates[X] units of X"}, tab.get("source") or "fx", "Forex")
+
+
+_v159_assumir("/price", _v159_price, 0.01,
+              "Use when an agent needs exchange rates for one currency against several at once. One ISO 4217 base currency in, with an "
+              "optional list of target currencies; every rate comes back labelled by its code, with the date and the source. Without a "
+              "list, the base is quoted against the major currencies. Fixed price.",
+              params=(("base", "USD", "+", "Base currency, ISO 4217 code", None),
+                      ("symbols", "EUR,BRL,JPY", "-", "Optional comma-separated target currencies, up to 30 (default: the majors)", None)),
+              campos="s:base,how_to_read,provider,source,version o:rates i:count,ts x:as_of", tags=("Forex", "GlobalMarkets", "Data"))
+
+
+# ─── idade provável de um primeiro nome ───────────────────────────────────────────────────────
+def _v159_pulse():
+    path = "/pulse"
+    nome = _v157_arg("name", "first_name", "param", padrao="michael", limite=60)
+    if not re.fullmatch(r"[^\W\d_](?:[^\W\d_]|['’-]){0,38}", nome):
+        return _v157_parametro(path, "name", nome, "name is one first name, letters only, e.g. michael or joão.")
+    pais = _v157_arg("country", "country_id").upper()
+    if pais and not re.fullmatch(r"[A-Z]{2}", pais):
+        return _v157_parametro(path, "country", pais, "country is a 2-letter ISO 3166-1 code, e.g. US or BR.")
+
+    def ler():
+        d = _v157_json("https://api.agify.io", {"name": nome.lower(), **({"country_id": pais} if pais else {})}, 8, tipo=dict)
+        if "age" not in d:
+            _v4112_source_rejected("api.agify.io")
+            raise _V157Fora("api.agify.io: unexpected body")
+        return {"age": d.get("age"), "n": int(_v157_num(d.get("count")) or 0)}
     try:
-        def produto():
-            cc = arg("cc", "").upper().strip()
-            if not re.fullmatch(r"[A-Z]{2}", cc):
-                return parametro_ruim("cc", "must be a 2-letter ISO 3166-1 alpha-2 country code (e.g. US, BR, GB)")
-            ano = inteiro("year", None, 2000, 2100)
-            if ano is None:
-                ano = int(agora()[:4])
-            lista = fonte("https://date.nager.at/api/v3/PublicHolidays/" + str(ano) + "/" + cc, {}) or []
-            if not lista:
-                return sem_resultado("No public holidays found for " + cc + " in " + str(ano) + ".")
-            holidays = []
-            for h in lista:
-                holidays.append({"date": h.get("date"), "name": h.get("name"), "local_name": h.get("localName"), "country_code": h.get("countryCode"), "fixed": h.get("fixed"), "global": h.get("global"), "counties": h.get("counties"), "launch_year": h.get("launchYear"), "types": h.get("types")})
-            return {"country_code": cc, "year": ano, "total_holidays": len(holidays), "holidays": holidays, "source": "Nager.Date"}
-        saida = produto()
-        return dict(saida, ts=agora()) if isinstance(saida, dict) and "ts" not in saida else saida
+        d = _v157_cache(f"idade:{nome.lower()}:{pais}", 30 * 86400, ler)
     except _V157Fora as e:
-        return _v157_sem_fonte(caminho, e)
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
-        log.warning(f"{caminho}: a fonte mudou de formato ({type(e).__name__}: {e})")
-        return _v157_sem_fonte(caminho, 'date.nager.at: unexpected format')
+        return _v157_sem_fonte(path, e, 600)
+    idade = _v157_num(d.get("age"), 0)
+    if idade is None:
+        return _v157_sem_resultado(path, f"No age data for the name '{nome}'" + (f" in {pais}." if pais else "."), name=nome)
+    n = d["n"]
+    return _v159_assinar({"name": nome, "country": pais or "any", "estimated_age": int(idade), "sample_size": n,
+                          "reliability": "high" if n >= 1000 else "medium" if n >= 100 else "low",
+                          "reliability_rule": "by sample_size: 1000 or more high, 100 or more medium, below that low",
+                          "note": "A statistic about the name, not data about any person."}, "api.agify.io", "Names")
 
 
-_FAB_OK_HOLIDAYS = _v157_produto_novo('/holidays', _fab_holidays, 0.005, 'Use when an agent needs the official public holidays for a given country and year. A single call returns every holiday with its date, name, local name, whether it is a national or county-level observance, and the holiday types (Public, School, Bank, etc.).', params=(
-    ('cc', 'US', '*', '2-letter ISO 3166-1 alpha-2 country code (e.g. US, BR, GB, DE)', ('US', 'BR', 'GB', 'DE', 'FR', 'JP', 'AU', 'CA')),
-    ('year', '2027', '+', '4-digit year to query (2000–2100); defaults to current year', ('2025', '2026', '2027', '2028')),
-), campos='s:country_code,source n:year,total_holidays a:holidays', tags=('Nager.Date',))
+_v159_assumir("/pulse", _v159_pulse, 0.01,
+              "Use when an agent needs a quick age guess for a first name, for example to shape a persona or segment a mailing list. One "
+              "first name in, country optional; the estimated age, how many people the estimate rests on and how reliable it is come "
+              "back. It is a statistic about the name, not data about a person. Fixed price.",
+              params=(("name", "michael", "+", "One first name", None),
+                      ("country", "US", "-", "Optional 2-letter country code to narrow the estimate", None)),
+              campos="s:country,name,note,provider,reliability,reliability_rule,source,version i:estimated_age,sample_size,ts",
+              tags=("Data", "Demographics"))
 
 
-# ─── camada da Sentinela ───
-# ─── /nova: o campo 'data' entregava só a designação ────────────────────────────────────────────
-# A descrição promete nome, flag de perigosidade e dados de aproximação próxima (close-approach);
-# a entrega trazia 'data': "(2010 PK9)" — uma única string escalar, e o próprio pedido declara
-# "campos sem valor: nenhum", ou seja, o payload não chegou vazio: o corte é do nó. Camada no fim
-# do arquivo: se a resposta de /nova é um JSON com 'data' escalar, re-consulta api.nasa.gov/neows
-# pelo asteroid-id do pedido e entrega o objeto serializado (name, designation, hazardous,
-# close_approach{date, epoch, miss_distance, relative_velocity}). Se a fonte não responder ou a
-# resposta não for 200 JSON, a resposta original passa intacta. Carteira, redes, chaves, preço,
-# verificação de pagamento e portões ficam onde estão: o invólucro só reescreve o corpo já pago.
+# ─── imagem astronômica do dia, com o texto dela ──────────────────────────────────────────────
+def _v159_telescope():
+    path = "/telescope"
+    dia = _v157_arg("date")
+    if dia and not _v145_yymmdd(_v145_iso(dia)):
+        return _v157_parametro(path, "date", dia, "date is YYYY-MM-DD, from 1995-06-16 to today; omit it for the latest picture.")
+    dia = _v145_iso(dia) if dia else ""
 
-_NOVA_ENRICH_TTL = 300
-_NOVA_ENRICH_MEMO = {}
-
-
-def _v159_nasa_get(url):
-    now = time.time()
-    hit = _NOVA_ENRICH_MEMO.get(url)
-    if hit and now - hit[0] < _NOVA_ENRICH_TTL:
-        return hit[1]
-    out = None
-    try:
-        r = requests.get(_v4125_nasa_url(url), timeout=(3, 6))
-        out = r.json() if r.ok else None
-    except Exception as e:
-        log.debug(f"/nova: fonte {url.split('?')[0]} ({type(e).__name__}: {str(e)[:60]})")
-    _NOVA_ENRICH_MEMO[url] = (now, out)
-    return out
-
-
-def _v159_nasa_achar(node, depth=0):
-    """primeiro dict da resposta que traz os campos que a descrição promete"""
-    if depth > 5:
-        return None
-    if isinstance(node, dict):
-        if ("close_approach_data" in node or "is_potentially_hazardous_asteroid" in node
-                or "hazardous" in node or "nasa_hazardous" in node):
-            return node
-        for v in node.values():
-            r = _v159_nasa_achar(v, depth + 1)
-            if r is not None:
-                return r
-    elif isinstance(node, list):
-        for v in node[:10]:
-            r = _v159_nasa_achar(v, depth + 1)
-            if r is not None:
-                return r
-    return None
-
-
-def _v159_nasa_serializar(d):
-    ca = d.get("close_approach_data")
-    ca0 = ca[0] if isinstance(ca, list) and ca and isinstance(ca[0], dict) else {}
-    md = ca0.get("miss_distance") if isinstance(ca0.get("miss_distance"), dict) else {}
-    rv = ca0.get("relative_velocity") if isinstance(ca0.get("relative_velocity"), dict) else {}
-    haz = None
-    for k in ("hazardous", "nasa_hazardous", "is_potentially_hazardous_asteroid"):
-        if k in d:
-            haz = bool(d[k])
-            break
-    return {"name": d.get("name") or d.get("fullName") or "",
-            "designation": d.get("designation") or d.get("name") or "",
-            "hazardous": haz,
-            "absolute_magnitude": d.get("absolute_magnitude"),
-            "estimated_diameter": d.get("estimated_diameter"),
-            "close_approach": {"date": ca0.get("date"),
-                               "epoch_date_close_approach": ca0.get("epoch_date_close_approach"),
-                               "orbiting_body": ca0.get("orbiting_body"),
-                               "miss_distance": {k: md.get(k) for k in ("astronomical", "lunar",
-                                                                       "kilometers", "miles")},
-                               "relative_velocity": {k: rv.get(k) for k in ("kilometers_per_hour",
-                                                                           "kilometers_per_second",
-                                                                           "miles_per_hour")}}}
-
-
-def _v159_nova_id(data_txt):
-    try:
-        for k, v in request.args.items():
-            lk = str(k).lower()
-            if any(t in lk for t in ("asteroid", "neo", "designation", "name", "id")) and str(v).strip():
-                return str(v).strip()[:48]
-    except Exception:
-        pass
-    return str(data_txt or "").strip().strip("()").strip()[:48]
-
-
-def _v159_nova_completa(aid):
-    if not aid:
-        return None
-    from urllib.parse import quote
-    bruto = _v159_nasa_get("https://api.nasa.gov/neows?asteroid-id=" + quote(str(aid)))
-    d = _v159_nasa_achar(bruto) if bruto is not None else None
-    if d is None and str(aid).isdigit():
-        bruto = _v159_nasa_get(f"https://api.nasa.gov/neo/rest/v1/neo/{aid}")
-        d = _v159_nasa_achar(bruto) if bruto is not None else None
-    if d is None:
-        return None
-    cheio = _v159_nasa_serializar(d)
-    return cheio if cheio.get("name") else None
-
-
-def _v159_nova_body(body):
-    """troca 'data' escalar pelo objeto completo; True se mudou algo"""
-    contes = [body]
-    for chave in ("result", "payload", "response", "data"):
-        if isinstance(body, dict) and isinstance(body.get(chave), dict):
-            contes.append(body[chave])
-    pai = None
-    for cont in contes:
-        if isinstance(cont, dict) and isinstance(cont.get("data"), str):
-            pai = cont
-            break
-    if pai is None:
-        return False
-    txt = pai["data"].strip()
-    cheio = _v159_nova_completa(_v159_nova_id(txt))
-    if not isinstance(cheio, dict):
-        return False
-    cheio["designation"] = cheio.get("designation") or txt
-    pai["data"] = cheio
-    return True
-
-
-_V159_NOVA_PREV = None
-
-
-def _v159_nova_view(*a, **kw):
-    resp = _V159_NOVA_PREV(*a, **kw)
-    try:
-        if isinstance(resp, tuple):
-            if resp and isinstance(resp[0], dict) and _v159_nova_body(resp[0]):
-                return resp
-            return resp
-        if not isinstance(resp, Response) or resp.status_code != 200:
-            return resp
-        if "json" not in (resp.headers.get("Content-Type") or "").lower():
-            return resp
-        body = json.loads(resp.get_data(as_text=True) or "")
-        if not _v159_nova_body(body):
-            return resp
-        saida = app.response_class(json.dumps(body), status=200, mimetype="application/json")
-        for k, v in dict(resp.headers).items():
-            if k.lower() in ("content-length", "content-type", "content-encoding",
-                             "transfer-encoding"):
-                continue
-            saida.headers[k] = v
-        return saida
-    except Exception as e:
-        log.debug(f"/nova: entrega não enriquecida ({type(e).__name__}: {str(e)[:60]})")
-        return resp
-
-
-_V159_NOVA_EP = None
-for _r in app.url_map.iter_rules():
-    if _r.rule == "/nova":
-        _V159_NOVA_EP = _r.endpoint
-        break
-
-if _V159_NOVA_EP:
-    _V159_NOVA_PREV = app.view_functions[_V159_NOVA_EP]
-    app.view_functions[_V159_NOVA_EP] = _v159_nova_view
-else:
-    _V159_NOVA_AUSENTE = True
-    log.debug("/nova: no url_map yet at this point of the import; the layer at the end of the file checks again")
-
-
-# ─── camada da Sentinela ───
-# ─── camada da Sentinela (48.158.2) ───────────────────────────────────────────────────────────
-# ─── /deploy-source: de onde nasceu o build que está no ar ─────────────────────────────────────
-# Fecha a prova do gatilho automático commit→deploy. Depois de publicar pelo canal /codigo, a
-# mesma informação que o painel do Railway mostra (deploy vindo de um commit, e não de
-# 'Add files via upload') passa a poder ser lida de fora, pelo próprio processo que atende.
-# Só metadados de build que o Railway já injeta no ambiente do container — lista fechada de
-# nomes, nenhum valor de segredo — mais o marcador de cauda do arquivo. GET livre, sem x402:
-# a rota é nova, não entra em BASE_PRICES, nenhuma carteira, rede, chave, preço, verificação
-# de pagamento ou portão de administração muda.
-
-_V159_DEPLOY_ENV_SHA = ("RAILWAY_GIT_COMMIT_SHA", "GITHUB_SHA", "SOURCE_COMMIT",
-                        "GIT_REVISION", "COMMIT_SHA")
-_V159_DEPLOY_ENV_MSG = ("RAILWAY_GIT_COMMIT_MESSAGE", "RAILWAY_GIT_COMMIT_SUBJECT",
-                        "GIT_MESSAGE")
-_V159_DEPLOY_ENV_BR = ("RAILWAY_GIT_BRANCH", "GITHUB_REF_NAME")
-_V159_DEPLOY_ENV_RP = ("RAILWAY_GIT_REPO_FULL_NAME", "GITHUB_REPOSITORY")
-_V159_DEPLOY_ENV_DP = ("RAILWAY_DEPLOYMENT_ID", "RAILWAY_DEPLOYMENT_NAME")
-
-
-def _v159_deploy_env(nomes):
-    for _n in nomes:
-        _v = (os.environ.get(_n) or "").strip()
-        if _v:
-            return _v[:200]
-    return ""
-
-
-def _v159_deploy_source():
-    """GET /deploy-source — build origin probe: version, tail marker and the git metadata the
-    platform injected in this container. Read-only, no secrets, free."""
-    try:
-        _p = os.path.abspath(__file__)
-        _st = os.stat(_p)
-        _arquivo = {"path": _p, "size": _st.st_size,
-                    "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_st.st_mtime))}
-    except Exception as _e:
-        _arquivo = {"error": str(_e)[:80]}
-    _sha = _v159_deploy_env(_V159_DEPLOY_ENV_SHA)
-    return jsonify({
-        "ok": True,
-        "version": VERSION,
-        "deploy_origin": "git_commit" if _sha else "no_git_metadata",
-        "deploy_origin_note": ("the running build carries the git commit metadata injected by "
-                               "the platform — this deploy was born from a repository commit" if _sha
-                               else "no git metadata in this container — the build did not come "
-                                    "from a repository commit (manual upload or local build)"),
-        "commit_sha": _sha,
-        "commit_short": _sha[:7] if _sha else "",
-        "commit_message": _v159_deploy_env(_V159_DEPLOY_ENV_MSG),
-        "branch": _v159_deploy_env(_V159_DEPLOY_ENV_BR),
-        "repo": _v159_deploy_env(_V159_DEPLOY_ENV_RP),
-        "deployment_id": _v159_deploy_env(_V159_DEPLOY_ENV_DP),
-        "tail_marker": _v4885_tail_check(),
-        "file": _arquivo,
-        "ts": int(time.time()),
-    })
-
-
-try:
-    app.add_url_rule("/deploy-source", "deploy_source", _v159_deploy_source, methods=["GET"])
-    log.info("🔎 /deploy-source — build origin probe registered")
-except Exception as _e:
-    log.warning(f"/deploy-source: rota não registrada ({type(_e).__name__}: {str(_e)[:60]})")
-
-
-# ─── camada da Sentinela ───
-# ─── camada da Sentinela: plano dentro do 402 ──────────────────────────────────────────────────
-# No corpo do desafio 402 dos produtos que custam $0,10 ou mais entra UMA linha: /buy-credits
-# $0,99 dá 25% de bônus e cobre N chamadas deste endpoint. Feita no hook, e não no handler do 402,
-# porque o handler não está entre os recortes e qualquer 'antigo' precisaria ser conferido com
-# `codigo`. O hook só age depois que a resposta já foi montada: muda preço, carteira, rede, chave,
-# portão de administração e verificação de pagamento (tudo isso já decidiu antes dele). Se o corpo
-# já menciona /buy-credits (o desafio já traz plano pré-pago), nada é escrito.
-
-_V160_BONUS_EP = "/buy-credits"
-
-
-def _v160_bonus_linha(ep):
-    """Texto da linha de crédito pré-pago de `ep`, ou '' quando não há oferta que valha dizer."""
-    try:
-        cfg = CREDIT_PLANS.get(_V160_BONUS_EP) or {}
-        bal = float(cfg.get("balance_usd") or 0)
-        bonus = float(cfg.get("bonus") or 0)
-        plano = float(get_dynamic_price(_V160_BONUS_EP) or 0)
-        unit = float(get_dynamic_price(ep) or 0)
-        if bal <= 0 or plano <= 0 or unit <= 0 or bonus < 0.24:
-            return ""
-        n = int((bal + 1e-9) // unit)
-        if n < 2:
-            return ""
-        return (f"Prepaid credit: pay ${plano:.2f} at {_public_base()}{_V160_BONUS_EP} for ${bal:.4f} "
-                f"of credit ({bonus * 100:.0f}% bonus) — {n} calls to {ep} at ${unit:.4f} each, with no "
-                f"per-call settlement. Send the returned key as X-API-Key on this endpoint.")
-    except Exception:
-        return ""
-
-
-def _v160_402_plano(resp):
-    """Acrescenta `prepaid_bonus` ao corpo do 402 dos produtos de $0,10 ou mais. Passa direto em
-    qualquer outra resposta (corpo que não é JSON, streaming, plano, preço abaixo do corte)."""
-    try:
-        if (resp is None or resp.status_code != 402 or getattr(resp, "is_streamed", False)
-                or not str(resp.headers.get("Content-Type") or "").startswith("application/json")):
-            return resp
-        corpo = resp.get_json(silent=True)
-        if not isinstance(corpo, dict):
-            return resp
-        ep = _v150_norm_path(request.path or "")
-        if not ep or ep in CREDIT_PLANS or ep not in BASE_PRICES:
-            return resp
-        unit = float(get_dynamic_price(ep) or 0)
-        if unit < 0.10:
-            return resp
-        if _V160_BONUS_EP in json.dumps(corpo, default=str):
-            return resp                      # o desafio já fala de plano pré-pago
-        linha = _v160_bonus_linha(ep)
-        if not linha:
-            return resp
-        corpo["prepaid_bonus"] = linha
-        resp.set_data(json.dumps(corpo, default=str), mimetype="application/json")
-        resp.headers["Content-Length"] = str(len(resp.get_data()))
-    except Exception as e:
-        log.debug(f"plano no 402: {type(e).__name__}: {str(e)[:80]}")
-    return resp
-
-
-app.after_request(_v160_402_plano)
-log.info("💰 402 com linha de plano pré-pago para produtos >= $0,10 (se o corpo ainda não a trouxer)")
-
-
-# ─── camada da Sentinela ───
-# ─── camada da Sentinela: /mempool com preço de prioridade de verdade ───────────────────────────
-# `getRecentPrioritizationFees` devolve a taxa bruta dos slots recentes e, no RPC que só conhece as
-# entradas com compute budget, os 150 valores vêm zerados: p50/p75/p90/max degenerados e as faixas de
-# custo colapsadas em 5000 lamports. Agora o nó lê os últimos 150 blocos e deriva o preço por
-# transação: prioridade = meta.fee − 5000 * nº de assinaturas, e micro-lamports/CU = prioridade*1000/CU,
-# com o valor do slot sendo a mediana das transações que pagaram prioridade (CU ou fee zero descartados).
-# O nº de assinaturas sai de message.header.numRequiredSignatures — presente tanto em transação legada
-# quanto em versionada — e só quando falta cai para o comprimento de `signatures` (lista, das
-# versionadas); `transaction.signature` é string nas legadas e nunca é contado. Os percentis saem só
-# dos slots com valor > 0, e slots_with_a_fee_pct continua dividido pelos 150 slots pedidos. Bloco lido
-# mas sem nenhuma prioridade é resposta honesta (zeros + denominador 0.0); RPC que não devolve blocos
-# volta ao caminho antigo e, sem dado em nenhum dos dois, o pagamento é estornado como antes.
-# /mev-flow não é tocado: continua chamando `_v157_taxas_sol`.
-
-_V161_MEMPOOL_SLOTS = 150
-_V161_MEMPOOL_WORKERS = 8
-_V161_MEMPOOL_TTL = 240.0
-_V161_MEMPOOL_CACHE = {"ts": 0.0, "data": None}
-_V161_TAXAS_PREV = _v157_taxas_sol
-_V161_MEMPOOL_PREV = _v157_mempool
-
-
-def _v161_slot_fees(bloco):
-    """micro-lamports por CU da mediana das transações do bloco que pagaram prioridade (None se nenhuma)."""
-    micros = []
-    for item in ((bloco or {}).get("transactions") or []):
-        if not isinstance(item, dict):
-            continue
-        meta, tx = item.get("meta"), item.get("transaction")
-        if not isinstance(meta, dict) or not isinstance(tx, dict):
-            continue
+    def ler():
         try:
-            fee = int(float(meta.get("fee") or 0))
-            cu = int(float(meta.get("computeUnitsConsumed") or 0))
-        except (TypeError, ValueError):
-            continue
-        if fee <= 0 or cu <= 0:
-            continue
-        n = 0
-        try:
-            n = int(((tx.get("message") or {}).get("header") or {}).get("numRequiredSignatures") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if n < 1:
-            sigs = tx.get("signatures")
-            n = len(sigs) if isinstance(sigs, list) and sigs else 1
-        prio = fee - 5000 * n
-        if prio <= 0:
-            continue
-        micros.append(prio * 1000.0 / cu)
-    if not micros:
-        return None
-    micros.sort()
-    m, meio = len(micros), len(micros) // 2
-    return micros[meio] if m % 2 else (micros[meio - 1] + micros[meio]) / 2.0
-
-
-def _v161_taxas_bloco():
-    """Percentis de prioridade dos últimos 150 blocos (micro-lamports por CU) ou _V157Fora."""
-    cache = _V161_MEMPOOL_CACHE
-    if cache.get("data") and time.time() - float(cache.get("ts") or 0) < _V161_MEMPOOL_TTL:
-        return dict(cache["data"])
-    altura = 0
-    for met in ("getSlot", "getBlockHeight"):
-        try:
-            altura = int((SOL._post(met, []) or {}).get("result") or 0)
-        except Exception:
-            altura = 0
-        if altura > 0:
-            break
-    if altura <= 0:
-        raise _V157Fora("solana rpc: no slot height")
-    slots = list(range(max(1, altura - _V161_MEMPOOL_SLOTS + 1), altura + 1))
-    valores, lidos, ex = [], 0, None
+            r = _factory_http_get("https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY" + (f"&date={dia}" if dia else ""))
+            d = r.json() if r.status_code == 200 else {}
+        except (requests.exceptions.RequestException, ValueError) as e:
+            raise _V157Fora(f"science.nasa.gov: {type(e).__name__}") from None
+        if r.status_code == 404:
+            return {"vazio": 1}
+        if r.status_code != 200 or not isinstance(d, dict) or not d.get("title") or not d.get("url"):
+            raise _V157Fora(f"science.nasa.gov: HTTP {r.status_code}" if r.status_code != 200 else "science.nasa.gov: unexpected body")
+        return d
     try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        ex = ThreadPoolExecutor(max_workers=_V161_MEMPOOL_WORKERS)
-        cfg = {"transactionDetails": "full", "rewards": False, "maxSupportedTransactionVersion": 0}
-        futuros = [ex.submit(SOL._post, "getBlock", [s, cfg]) for s in slots]
-        try:
-            for fut in as_completed(futuros, timeout=35):
-                try:
-                    b = (fut.result() or {}).get("result")
-                except Exception:
-                    continue
-                if not isinstance(b, dict):
-                    continue
-                lidos += 1
-                v = _v161_slot_fees(b)
-                if v:
-                    valores.append(v)
-        except Exception as e:
-            log.debug(f"mempool block scan: {type(e).__name__} após {lidos} blocos")
-    except Exception as e:
-        log.debug(f"mempool block scan: {type(e).__name__}: {str(e)[:80]}")
-    finally:
-        if ex is not None:
-            try:
-                ex.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                ex.shutdown(wait=False)
-    if lidos < 5:
-        raise _V157Fora(f"solana rpc: {lidos} of {len(slots)} blocks readable")
-    valores.sort()
-    pega = (lambda q: valores[min(len(valores) - 1, int(q * len(valores)))])
-    out = {"p50": round(pega(.5), 4), "p75": round(pega(.75), 4), "p90": round(pega(.9), 4),
-           "max": round(valores[-1], 4), "slots_sampled": len(slots), "blocks_read": lidos,
-           "slots_with_a_fee_pct": round(100.0 * len(valores) / len(slots), 1),
-           "basis": "per transaction: fee minus 5000 lamports per signature, over compute units consumed; "
-                    "a slot counts as its median paying transaction", "unit": "micro-lamports per cu"}
-    cache["ts"] = time.time()
-    cache["data"] = dict(out)
-    return dict(out)
-
-
-def _v161_mempool():  # noqa: F811
-    path = "/mempool"
-    try:
-        f = _v161_taxas_bloco()
+        d = _v157_cache("apod:" + (dia or "atual"), 7 * 86400 if dia else 1800, ler)
     except _V157Fora as e:
-        log.debug(f"mempool: fee por bloco indisponível ({str(e)[:80]})")
+        return _v157_sem_fonte(path, e, 300)
+    if d.get("vazio"):
+        return _v157_sem_resultado(path, f"NASA has no picture filed under {dia or 'today'}.", date=dia or None)
+    return _v159_assinar({k: d.get(k) for k in ("date", "title", "explanation", "media_type", "url", "hdurl", "page_url", "copyright")},
+                         "NASA Astronomy Picture of the Day", "Space")
+
+
+_v159_assumir("/telescope", _v159_telescope, 0.01,
+              "Use when an agent needs NASA's Astronomy Picture of the Day for a post, a lesson or a daily brief. Title, explanation, "
+              "image address, full-size address, page and credit for the latest picture or for any date since 16 June 1995. Fixed price.",
+              params=(("date", "2024-01-01", "+", "Day of the picture, YYYY-MM-DD; omit it for the latest one", None),),
+              campos="s:date,explanation,hdurl,media_type,page_url,provider,source,title,url,version i:ts x:copyright",
+              tags=("Data", "Science", "Space"))
+
+
+# ─── asteroide: risco, tamanho e aproximações da Terra (NASA/JPL) ─────────────────────────────
+_V159_UA_KM = 149597870.7                 # uma unidade astronômica
+_V159_LUA_UA = 0.0025695553               # distância média da Lua
+_V159_NEO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ()'./-]{0,39}")
+
+
+def _v159_tamanho(h):
+    """Faixa de diâmetro em metros pela magnitude absoluta H, com albedo de 0,25 (menor) a 0,05 (maior)."""
+    if h is None:
+        return None
+    d = (lambda albedo: 1329000.0 / math.sqrt(albedo) * 10 ** (-h / 5.0))
+    return {"min": round(d(0.25), 1), "max": round(d(0.05), 1), "basis": "absolute magnitude H with albedo 0.25 to 0.05"}
+
+
+def _v159_passagem(quando, ua, vel, corpo="Earth"):
+    if quando is None or ua is None:
+        return None
+    return {"date": time.strftime("%Y-%m-%d %H:%M", time.gmtime(quando)), "body": corpo, "miss_distance_km": int(round(ua * _V159_UA_KM)),
+            "miss_distance_lunar": round(ua / _V159_LUA_UA, 2), "miss_distance_au": round(ua, 6),
+            "relative_velocity_km_s": None if vel is None else round(vel, 2), "_t": quando, "_d": ua}
+
+
+def _v159_passagens(pas):
+    """Do histórico inteiro ficam as próximas cinco, a mais rasante e a contagem."""
+    pas, agora = [p for p in pas if p], time.time()
+    return {"n": len(pas), "prox": sorted((p for p in pas if p["_t"] >= agora), key=lambda p: p["_t"])[:5],
+            "perto": min(pas, key=lambda p: p["_d"], default=None)}
+
+
+def _v159_neo_jpl(chave, valor):
+    """Ficha do objeto no banco da NASA/JPL (sem chave de acesso). {} = não existe; {'varios': [...]} = nome serve a mais de um."""
+    try:
+        r = requests.get("https://ssd-api.jpl.nasa.gov/sbdb.api", timeout=10, headers=_V157_UA,
+                         params={chave: valor, "phys-par": "1", "ca-data": "1", "ca-body": "Earth"})
+        d = r.json() if r.status_code in (200, 300) else None
+    except (requests.exceptions.RequestException, ValueError) as e:
+        raise _V157Fora(f"ssd-api.jpl.nasa.gov: {type(e).__name__}") from None
+    if not isinstance(d, dict):
+        raise _V157Fora(f"ssd-api.jpl.nasa.gov: HTTP {r.status_code}")
+    if isinstance(d.get("list"), list) and not d.get("object"):
+        return {"varios": [str(x.get("name") or x.get("pdes")) for x in d["list"][:12] if isinstance(x, dict)]}
+    o = d.get("object")
+    if not isinstance(o, dict):
+        if str(d.get("code") or "") == "200" or "not found" in str(d.get("message") or "").lower():
+            return {}
+        _v4112_source_rejected("ssd-api.jpl.nasa.gov")
+        raise _V157Fora("ssd-api.jpl.nasa.gov: unexpected body")
+    fis = {str(x.get("name")): _v157_num(x.get("value")) for x in (d.get("phys_par") or []) if isinstance(x, dict)}
+    orb = d.get("orbit") if isinstance(d.get("orbit"), dict) else {}
+    pas = []
+    for x in d.get("ca_data") or []:
         try:
-            f = _V161_TAXAS_PREV()
+            t = _v159_cal.timegm(time.strptime(str(x.get("cd")), "%Y-%b-%d %H:%M"))
+        except (ValueError, AttributeError):
+            continue
+        p = _v159_passagem(t, _v157_num(x.get("dist")), _v157_num(x.get("v_rel")))
+        if p and str(x.get("body") or "Earth") == "Earth":
+            pas.append(p)
+    medido = fis.get("diameter")
+    return {"id": str(o.get("spkid") or valor), "name": o.get("fullname") or o.get("des"), "designation": o.get("des"),
+            "neo": o.get("neo"), "pha": o.get("pha"), "classe": (o.get("orbit_class") or {}).get("name"), "h": fis.get("H"),
+            "tamanho": {"measured": round(medido * 1000.0, 1), "basis": "measured diameter on file"} if medido else _v159_tamanho(fis.get("H")),
+            "moid": _v157_num(orb.get("moid"), 6), "vista": [orb.get("first_obs"), orb.get("last_obs")], "pas": _v159_passagens(pas),
+            "fonte": "NASA/JPL Small-Body Database"}
+
+
+def _v159_neo_nasa(spk):
+    """A mesma ficha pelo serviço NeoWs da NASA, usada quando o banco do JPL não responde e o pedido traz o número."""
+    d = _v157_json(_v4125_nasa_url(f"https://api.nasa.gov/neo/rest/v1/neo/{spk}?api_key=DEMO_KEY"), None, 10, tipo=dict)
+    if not d.get("name"):
+        raise _V157Fora("api.nasa.gov: unexpected body")
+    pas = []
+    for x in d.get("close_approach_data") or []:
+        if not isinstance(x, dict) or x.get("orbiting_body") != "Earth":
+            continue
+        ms = _v157_num(x.get("epoch_date_close_approach"))
+        pas.append(_v159_passagem(None if ms is None else ms / 1000.0, _v157_num((x.get("miss_distance") or {}).get("astronomical")),
+                                  _v157_num((x.get("relative_velocity") or {}).get("kilometers_per_second"))))
+    m = (d.get("estimated_diameter") or {}).get("meters") or {}
+    faixa = [_v157_num(m.get(f"estimated_diameter_{k}"), 1) for k in ("min", "max")]
+    orb = d.get("orbital_data") if isinstance(d.get("orbital_data"), dict) else {}
+    return {"id": str(d.get("id") or spk), "name": d["name"], "designation": d.get("designation"), "neo": True,
+            "pha": d.get("is_potentially_hazardous_asteroid"), "classe": (orb.get("orbit_class") or {}).get("orbit_class_type"),
+            "h": _v157_num(d.get("absolute_magnitude_h")),
+            "tamanho": {"min": faixa[0], "max": faixa[1], "basis": "NASA estimate from absolute magnitude"} if all(faixa) else None,
+            "moid": _v157_num(orb.get("minimum_orbit_intersection"), 6),
+            "vista": [orb.get("first_observation_date"), orb.get("last_observation_date")], "pas": _v159_passagens(pas),
+            "fonte": "NASA NeoWs"}
+
+
+def _v159_nova():
+    path = "/nova"
+    q = _v157_arg("id", "name", "designation", "asteroid", "object", "neo_reference_id", padrao="3542519", limite=60)
+    if not _V159_NEO_RE.fullmatch(q.strip("()")):
+        return _v157_parametro(path, "id", q, "id is a NASA/JPL number, a designation or a name, e.g. 3542519, 2010 PK9, Apophis.")
+    q = q.strip("() ").strip()
+    chave = ("spk" if len(q) >= 7 else "des") if q.isdigit() else "sstr"
+
+    def ler():
+        try:
+            return dict(_v159_neo_jpl(chave, q), _=1)
         except _V157Fora:
+            if chave != "spk":
+                raise
+            return dict(_v159_neo_nasa(q), _=1)
+    try:
+        d = _v157_cache(f"neo:{chave}:{q.lower()}", 86400, ler)
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e, 120)
+    if d.get("varios"):
+        return _v157_sem_resultado(path, f"'{q}' matches more than one object. Send one of these names.", matches=d["varios"])
+    if not d.get("name"):
+        return _v157_sem_resultado(path, f"NASA/JPL has no asteroid or comet filed as '{q}'.", id=q)
+    agora = time.time()
+    limpa = (lambda p: p and {k: v for k, v in p.items() if not k.startswith("_") and v is not None})
+    prox = next((p for p in d["pas"]["prox"] if p["_t"] >= agora), None)
+    # o sinal de risco vem como booleano ou texto, conforme a fonte
+    sim = (lambda v: None if v is None else str(v).strip().lower() in ("true", "y", "yes", "1"))
+    corpo = {"id": d["id"], "name": d["name"], "designation": d.get("designation"), "near_earth_object": sim(d.get("neo")),
+             "potentially_hazardous": sim(d.get("pha")), "orbit_class": d.get("classe"), "absolute_magnitude_h": d.get("h"),
+             "estimated_diameter_m": d.get("tamanho"), "min_distance_to_earth_orbit_au": d.get("moid"),
+             "next_approach": limpa(prox), "closest_approach": limpa(d["pas"]["perto"]),
+             "earth_approaches_on_file": d["pas"]["n"], "first_observed": d["vista"][0], "last_observed": d["vista"][1],
+             "hazard_rule": "NASA/JPL flag: orbit comes within 0.05 au of Earth's orbit and absolute magnitude is 22 or brighter"}
+    return _v159_assinar(corpo, d["fonte"], "Space")
+
+
+_v159_assumir("/nova", _v159_nova, 0.01,
+              "Use when an agent must check an asteroid by name, designation or NASA number. Hazard flag, size estimate, orbit class, the "
+              "next close approach to Earth and the closest one on file, each with distance in kilometres and in lunar distances and "
+              "the speed. Read from the NASA/JPL database. Fixed price.",
+              params=(("id", "3542519", "+", "NASA/JPL number, designation or name, e.g. 3542519, 2010 PK9, Apophis", None),),
+              campos="s:hazard_rule,id,name,provider,source,version b:near_earth_object,potentially_hazardous i:earth_approaches_on_file,ts "
+                     "x:absolute_magnitude_h,closest_approach,designation,estimated_diameter_m,first_observed,last_observed,"
+                     "min_distance_to_earth_orbit_au,next_approach,orbit_class",
+              tags=("Data", "Science", "Space"))
+
+
+# ─── feriados oficiais do país, no ano pedido ou no ano corrente ──────────────────────────────
+def _v159_holidays():
+    path = "/holidays"
+    cc = _v157_arg("cc", "country", "country_code", padrao="US").upper()
+    if not re.fullmatch(r"[A-Z]{2}", cc):
+        return _v157_parametro(path, "cc", cc, "cc is a 2-letter ISO 3166-1 country code, e.g. US, BR or GB.")
+    hoje, bruto = time.strftime("%Y-%m-%d", time.gmtime()), _v157_arg("year")
+    if bruto and not (re.fullmatch(r"\d{4}", bruto) and 2000 <= int(bruto) <= 2100):
+        return _v157_parametro(path, "year", bruto, "year has four digits, from 2000 to 2100; omit it for the current year.")
+    ano = int(bruto or hoje[:4])
+
+    def ler():
+        try:
+            r = requests.get(f"https://date.nager.at/api/v3/PublicHolidays/{ano}/{cc}", timeout=8, headers=_V157_UA)
+            d = r.json() if r.status_code == 200 else None
+        except (requests.exceptions.RequestException, ValueError) as e:
+            raise _V157Fora(f"date.nager.at: {type(e).__name__}") from None
+        if r.status_code in (204, 404):
+            return {"dias": []}
+        if not isinstance(d, list):
+            raise _V157Fora(f"date.nager.at: HTTP {r.status_code}" if r.status_code != 200 else "date.nager.at: unexpected body")
+        return {"dias": [x for x in d if isinstance(x, dict) and re.fullmatch(r"\d{4}-\d\d-\d\d", str(x.get("date")))]}
+    try:
+        dias = _v157_cache(f"feriados:{cc}:{ano}", 86400, ler)["dias"]
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e)
+    if not dias:
+        return _v157_sem_resultado(path, f"No public holiday on file for {cc} in {ano}: the country may not be covered.", country_code=cc, year=ano)
+    lista = []
+    for x in dias:
+        t = time.strptime(x["date"], "%Y-%m-%d")
+        lista.append({k: v for k, v in {
+            "date": x["date"], "weekday": _v159_cal.day_name[t.tm_wday], "name": x.get("name"), "local_name": x.get("localName"),
+            "nationwide": bool(x.get("global")), "regions": x.get("counties"), "types": x.get("types")}.items() if v not in (None, "", [])})
+    prox = next((x for x in lista if x["date"] >= hoje and x["nationwide"]), None)
+    falta = prox and (_v159_cal.timegm(time.strptime(prox["date"], "%Y-%m-%d")) - _v159_cal.timegm(time.strptime(hoje, "%Y-%m-%d"))) // 86400
+    return _v159_assinar({"country_code": cc, "year": ano, "total_holidays": len(lista), "holidays": lista,
+                          "next_nationwide": prox and {"date": prox["date"], "name": prox["name"], "days_until": int(falta)}},
+                         "Nager.Date", "Calendar")
+
+
+_v157_produto_novo("/holidays", _v159_holidays, 0.005,
+                   "Use when an agent must know whether a date is a public holiday before scheduling, shipping or paying. Country code in, "
+                   "year optional; every public holiday of that country and year comes back with date, weekday, English and local name, "
+                   "type and whether it is nationwide or regional, plus the next nationwide one. Fixed price.",
+                   params=(("cc", "US", "*", "2-letter ISO 3166-1 country code, e.g. US, BR, GB, DE", None),
+                           ("year", "2027", "-", "Optional four-digit year, 2000 to 2100 (default: the current year)", None)),
+                   campos="s:country_code,provider,source,version i:total_holidays,ts,year a:holidays x:next_nationwide",
+                   tags=("Data", "Calendar", "Utility"))
+_V158_ETIQUETAS.update({
+    "/price": "exchange-rates currency-rates fx-table usd-rates currency-conversion",
+    "/pulse": "age-by-name name-demographics age-estimate persona-data",
+    "/telescope": "nasa-apod astronomy-picture-of-the-day space-image astronomy-text",
+    "/nova": "near-earth-object asteroid-lookup asteroid-hazard close-approach nasa-jpl",
+    "/holidays": "public-holidays holiday-calendar bank-holidays business-calendar next-holiday",
+})
+
+
+# ─── Solana: quanto se paga para entrar onde há disputa ───────────────────────────────────────
+# Sem contas no pedido, getRecentPrioritizationFees devolve o PISO de cada bloco (a transação mais barata que entrou), zero na
+# maior parte do tempo: serve para medir rede cheia, não para escolher taxa. O preço vem do estimador, que lê as transações dos
+# últimos blocos na rede toda ou nas contas que o comprador vai usar.
+_V159_NIVEIS = (("p25", "low"), ("p50", "medium"), ("p75", "high"), ("p95", "veryHigh"), ("max", "unsafeMax"))
+_V159_BASE_REDE = "every account of the network, last 150 slots"
+_V159_BASE_CONTAS = "the accounts sent in this call, last 150 slots"
+_V159_BASE_PISO = "cheapest transaction of each recent block (floor)"
+_V159_TAXAS_PREV = _v157_taxas_sol
+
+
+def _v159_estimativa(contas=()):
+    """Percentis da taxa de prioridade paga (micro-lamports por unidade de computação) ou _V157Fora."""
+    if not HELIUS_KEY:
+        raise _V157Fora("priority-fee estimator not configured")
+
+    def ler():
+        pedido = {"options": {"includeAllPriorityFeeLevels": True, "lookbackSlots": 150}}
+        if contas:
+            pedido["accountKeys"] = list(contas)
+        try:
+            r = requests.post(f"https://mainnet.helius-rpc.com/?api-key={HELIUS_KEY}", timeout=8, headers={"Content-Type": "application/json"},
+                              json={"jsonrpc": "2.0", "id": 1, "method": "getPriorityFeeEstimate", "params": [pedido]})
+            j = r.json() if r.ok else {}
+        except (requests.exceptions.RequestException, ValueError) as e:
+            raise _V157Fora(f"mainnet.helius-rpc.com: {type(e).__name__}") from None
+        niveis = ((j.get("result") or {}) if isinstance(j, dict) else {}).get("priorityFeeLevels")
+        v = {k: _v157_num((niveis or {}).get(n)) for k, n in _V159_NIVEIS} if isinstance(niveis, dict) else {}
+        if v.get("p50") is None or v.get("p75") is None:
+            _v4112_source_rejected("mainnet.helius-rpc.com")
+            raise _V157Fora("mainnet.helius-rpc.com: no priority-fee levels")
+        return {k: int(round(x)) for k, x in v.items() if x is not None}
+    marca = hashlib.sha256(",".join(sorted(contas)).encode()).hexdigest()[:16] if contas else "rede"
+    return _v157_cache("sol:taxa:" + marca, 10, ler)
+
+
+def _v159_piso(contas=()):
+    """O piso de cada bloco recente, na rede ou para gravar nas contas dadas; `cheio_pct` = blocos em que ele passou de zero."""
+    r = SOL._post("getRecentPrioritizationFees", [list(contas)] if contas else [])
+    linhas = (r or {}).get("result")
+    v = sorted(int(_v157_num(x.get("prioritizationFee")) or 0) for x in linhas if isinstance(x, dict)) if isinstance(linhas, list) else []
+    if not v:
+        raise _V157Fora("solana rpc: no prioritization fees")
+    pega = (lambda q: v[min(len(v) - 1, int(q * len(v)))])
+    return {"p25": pega(.25), "p50": pega(.5), "p75": pega(.75), "p95": pega(.95), "max": v[-1], "slots_sampled": len(v),
+            "cheio_pct": round(100.0 * sum(1 for x in v if x > 0) / len(v), 1)}
+
+
+def _v157_taxas_sol():  # noqa: F811
+    """Percentis da taxa paga na rede; sem o estimador, o piso dos blocos, e `basis` diz qual dos dois é."""
+    try:
+        return dict(_v159_estimativa(), basis=_V159_BASE_REDE)
+    except _V157Fora as e:
+        log.debug(f"taxas da Solana: {e}")
+        return dict(_V159_TAXAS_PREV(), basis=_V159_BASE_PISO)
+
+
+def _v159_mempool():
+    path = "/mempool"
+    contas = [x for x in re.split(r"[\s,;]+", _v157_arg("accounts", "account", limite=1200)) if x]
+    ruins = [x for x in contas if not _V157_MINT_RE.fullmatch(x)]
+    if ruins or len(contas) > 20:
+        return _v157_parametro(path, "accounts", ",".join(ruins) or len(contas),
+                               "accounts is a comma-separated list of up to 20 Solana addresses your transaction writes to or calls.")
+    contas = list(dict.fromkeys(contas))
+    try:
+        piso = _v159_piso()
+    except _V157Fora:
+        piso = None
+    try:
+        f, base = _v159_estimativa(contas), (_V159_BASE_CONTAS if contas else _V159_BASE_REDE)
+    except _V157Fora as e:
+        try:
+            f = _v159_piso(contas) if contas else piso
+        except _V157Fora:
+            f = None
+        if not f:
             return _v157_sem_fonte(path, e, 60)
-    except Exception as e:
-        log.warning(f"mempool fee por bloco: {type(e).__name__}: {str(e)[:80]}")
-        f = None
-    if not isinstance(f, dict):
-        return _V161_MEMPOOL_PREV()
+        f, base = {k: f[k] for k in ("p25", "p50", "p75", "p95", "max")}, _V159_BASE_PISO + (", for a transaction that writes to them" if contas else "")
     amostra = (SOL._post("getRecentPerformanceSamples", [4]) or {}).get("result") or []
-    tx = sum(int(x.get("numTransactions") or 0) for x in amostra if isinstance(x, dict))
-    seg = sum(int(x.get("samplePeriodSecs") or 0) for x in amostra if isinstance(x, dict))
-    slots = sum(int(x.get("numSlots") or 0) for x in amostra if isinstance(x, dict))
+    soma = (lambda k: sum(int(_v157_num(x.get(k)) or 0) for x in amostra if isinstance(x, dict)))
+    tx, votos_fora, seg, slots = soma("numTransactions"), soma("numNonVoteTransactions"), soma("samplePeriodSecs"), soma("numSlots")
+    ms, cheio = round(1000.0 * seg / slots) if slots else None, (piso or {}).get("cheio_pct")
     cu, usd = 200000, _v157_sol_usd()
-    custo = (lambda micro: int(5000 + math.ceil(micro * cu / 1e6)))
-    niveis = {"economy": custo(f["p50"]), "standard": custo(f["p75"]), "fast": custo(max(f["p90"], 1000))}
-    return {"network": "solana", "priority_fee_micro_lamports_per_cu": f, "tps": round(tx / seg, 1) if seg else None,
-            "slot_time_ms": round(1000.0 * seg / slots) if slots else None,
-            "network_load": ("high" if f["p75"] > 50000 else "elevated" if f["p75"] > 5000 else "normal"),
-            "fee_guidance_lamports": niveis, "guidance_assumes_compute_units": cu,
-            "fee_guidance_usd": {k: round(v / 1e9 * usd, 8) for k, v in niveis.items()} if usd else None,
-            "sol_usd": usd, "source": "solana rpc", "ts": int(time.time()), "provider": "Losbeto/Solana",
-            "version": VERSION}
+    custo = (lambda micro: int(5000 + math.ceil((micro or 0) * cu / 1e6)))
+    guia = {"economy": custo(f.get("p25", f["p50"])), "standard": custo(f["p50"]), "fast": custo(f["p75"]), "urgent": custo(f.get("p95", f["p75"]))}
+    out = {"network": "solana", "priority_fee_micro_lamports_per_cu": dict(f, basis=base),
+           "tps": round(tx / seg, 1) if seg else None, "user_tps": round(votos_fora / seg, 1) if seg and votos_fora else None,
+           "slot_time_ms": ms,
+           "network_load": ("unknown" if cheio is None and ms is None else "high" if (cheio or 0) >= 50 or (ms or 0) >= 550 else
+                            "elevated" if (cheio or 0) >= 10 or (ms or 0) >= 470 else "normal"),
+           "load_rule": "high = the cheapest transaction paid a priority fee in half of the recent blocks, or slots over 550 ms; elevated = in "
+                        "10% of the blocks, or slots over 470 ms",
+           "blocks_with_a_fee_floor_pct": cheio, "fee_guidance_lamports": guia, "guidance_assumes_compute_units": cu,
+           "guidance_rule": "5000 lamports of base fee plus the 25th, 50th, 75th and 95th percentile of the priority fee",
+           "fee_guidance_usd": {k: round(v / 1e9 * usd, 8) for k, v in guia.items()} if usd else None, "sol_usd": usd,
+           "how_to_use": ("The fee was measured on the accounts you sent." if contas else
+                          "Solana prices each writable account on its own: send accounts to get the fee for yours; the network-wide numbers "
+                          "include busy accounts your transaction may never touch."),
+           "source": "solana rpc" + ("" if base.startswith(_V159_BASE_PISO) else " + helius fee estimate"), "ts": int(time.time()),
+           "provider": "Losbeto/Solana", "version": VERSION}
+    return {k: v for k, v in out.items() if v is not None}
 
 
-_v157_mempool = _v161_mempool  # noqa: F811
-try:
-    if isinstance(_V157_CONFERIDOS, dict):
-        _V157_CONFERIDOS["/mempool"] = _v161_mempool
-except Exception:
-    pass
-log.info("📊 /mempool: percentis de prioridade derivados dos últimos 150 blocos (fee − 5000/assinatura, por CU)")
+_v159_ficha(
+    "/mempool",
+    params=(("accounts", "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", "-",
+             "Optional comma-separated Solana accounts your transaction writes to or calls, up to 20: the fee is measured on them", None),),
+    campos="i=guidance_assumes_compute_units,ts o=fee_guidance_lamports,priority_fee_micro_lamports_per_cu s=guidance_rule,how_to_use,load_rule,"
+           "network,network_load,provider,source,version x=blocks_with_a_fee_floor_pct,fee_guidance_usd,slot_time_ms,sol_usd,tps,user_tps",
+    texto="Use when an agent must choose a Solana priority fee now. Percentiles of the fee actually paid, on the whole network or on the "
+          "accounts your transaction uses, with economy, standard, fast and urgent guidance in lamports and dollars, plus TPS, slot time "
+          "and a load level with its rule. Fixed price.")
+_v4104_rebind("/mempool", _v4132_presettled("/mempool", _v159_mempool))
+Brain.mempool = staticmethod(_v157_miolo(_v159_mempool))
 
 
-# ─── camada da Sentinela ───
-# ─── camada da Sentinela ───────────────────────────────────────────────────────────
-# ─── duas correções de ruído, nenhuma toca preço, carteira, rede, chave, verificação
-# de pagamento ou portão ─────────────────────────────────────────────────────────────
-# 1) "database is locked": com 4 workers gunicorn escrevendo no LEDGER, o lock deixa de ser erro
-# e passa a ser esperado. Toda conexão SQLite que nascer a partir daqui sai com busy_timeout de
-# 15 s e journal_mode=WAL. Quem já liga WAL (PIT) continua WAL; quem passa timeout próprio —
-# positional ou por palavra — não é tocado; quem chama connect de outra forma não é tocado.
-# O journal_mode que de fato vale é logado uma vez por arquivo.
-# 2) "/nova: rota não achada no url_map": a conferência antiga roda no meio do import, antes de
-# as camadas de baixo registrarem rota, e avisa 4× (uma por worker) sem dizer nada. O aviso ali
-# virou marcador; aqui, com o url_map completo, a rota é procurada de novo por caminho normalizado:
-# se existe e ainda não aponta para _v159_nova_view, é ligada; se não existe, o log diz quantas
-# regras há, quais contêm "nova" e se a view está no globals — a origem fica isolada.
+# ─── sigla não é endereço: qualquer um cria um token chamado SOL ──────────────────────────────
+# A busca por texto da DexScreener devolve o token e todos os imitadores, e um imitador declara a liquidez que quiser. Sigla
+# conhecida vale pelo contrato oficial. Sigla desconhecida vale pelo contrato mais negociado entre os que a usam, e a resposta
+# diz quantos outros existem. Endereço vale como veio, e só quando o token pedido é a moeda do preço (e não a de cotação).
+_V159_SOL_MAIS = {
+    "TRUMP": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", "FARTCOIN": "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
+    "POPCAT": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", "MEW": "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5",
+    "PENGU": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv", "PUMP": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+}
+_V159_EVM_MAIS = {
+    "ethereum": {
+        "LINK": "0x514910771AF9Ca656af840dff83E8264EcF986CA", "UNI": "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984",
+        "AAVE": "0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9", "PEPE": "0x6982508145454Ce325dDbE47a25d4ec3d2311933",
+        "SHIB": "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE", "LDO": "0x5A98FcBEA516Cf06857215779Fd812CA3beF1B32",
+        "CRV": "0xD533a949740bb3306d119CC777fa900bA034cd52", "ENA": "0x57e114B691Db790C35207b2e685D4A43181e6061",
+        "ONDO": "0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3", "COMP": "0xc00e94Cb662C3520282E6f5717214004A7f26888",
+        "GRT": "0xc944E90C64B2c07662A292be6244BDf05Cda44a7", "ENS": "0xC18360217D8F7Ab5e7c516566761Ea12Ce7F9D72",
+        "FET": "0xaea46A60368A7bD060eec7DF8CBa43b7EF41Ad85", "PENDLE": "0x808507121B80c02388fAd14726482e061B8da827",
+        "WLD": "0x163f8C2467924be0ae7B5347228CABF260318753", "WSTETH": "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
+        "USDE": "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "FLOKI": "0xcf0C122c6b73ff809C693DB761e7BaeBe62b6a2E"},
+    "base": {
+        "AERO": "0x940181a94A35A4569E4529A3CDfB74e38FD98631", "VIRTUAL": "0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b",
+        "DEGEN": "0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed", "BRETT": "0x532f27101965dd16442E59d40670FaF5eBB142E4",
+        "TOSHI": "0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4", "MORPHO": "0xBAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842",
+        "ZORA": "0x1111111111166b7FE7bd91427724B487980aFc69", "KAITO": "0x98d0baa52b2D063E780DE12F615f963Fe8537553"},
+    "bsc": {"WBNB": "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "CAKE": "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82",
+            "USDC": "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDT": "0x55d398326f99059fF775485246999027B3197955"},
+    "avalanche": {"WAVAX": "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7"},
+    "polygon": {"WPOL": "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"},
+    "arbitrum": {"ARB": "0x912CE59144191C1204E64559FE8253a0e49E6548"}, "optimism": {"OP": "0x4200000000000000000000000000000000000042"},
+}
+# como a moeda da rede aparece nas DEX, e o nome que muita gente escreve no lugar da sigla
+_V159_EMBRULHO = {"SOL": ("SOL",), "WSOL": ("SOL",), "ETH": ("WETH",), "BTC": ("WBTC", "CBBTC"), "BNB": ("WBNB",), "AVAX": ("WAVAX",),
+                  "POL": ("WPOL",), "MATIC": ("WPOL",)}
+_V159_NOMES = {"SOLANA": "SOL", "BITCOIN": "BTC", "ETHEREUM": "ETH", "ETHER": "ETH", "CHAINLINK": "LINK", "UNISWAP": "UNI", "JUPITER": "JUP",
+               "DOGWIFHAT": "WIF", "ARBITRUM": "ARB", "OPTIMISM": "OP", "SHIBA INU": "SHIB", "TETHER": "USDT", "USD COIN": "USDC",
+               "AERODROME": "AERO", "AVALANCHE": "AVAX", "POLYGON": "POL", "RAYDIUM": "RAY", "PYTH NETWORK": "PYTH"}
+_V159_DE_COTACAO = frozenset(("SOL", "WETH", "WBTC", "CBBTC", "USDC", "USDT", "DAI", "WBNB", "WAVAX", "WPOL"))
+_V159_OFICIAIS = defaultdict(list)        # sigla -> [(rede, contrato), ...]
+for _v159_s, (_v159_a, _v159_d) in _V157_MINTS.items():
+    _V159_OFICIAIS[_v159_s].append(("solana", _v159_a))
+for _v159_s, _v159_a in _V159_SOL_MAIS.items():
+    _V159_OFICIAIS[_v159_s].append(("solana", _v159_a))
+for _v159_r in ("ethereum", "base", "arbitrum", "optimism", "polygon", "bsc", "avalanche"):
+    for _v159_s, _v159_a in {**(_V157_REDE.get(_v159_r) or {}).get("tokens", {}), **_V159_EVM_MAIS.get(_v159_r, {})}.items():
+        _V159_OFICIAIS[_v159_s].append((_v159_r, _v159_a))
+_V159_SIGLA_DE = {(a.lower() if a.startswith("0x") else a): s for s, ls in _V159_OFICIAIS.items() for _r, a in ls}
+_V159_PAR_RE = re.compile(r"([A-Za-z0-9.]{1,15})\s*[/_-]\s*([A-Za-z0-9.]{2,10})")
 
-_v162_sqlite_connect = sqlite3.connect
-_V162_WAL_VISTO = set()
+
+def _v159_chave(end):
+    return end.lower() if str(end).startswith("0x") else str(end)
 
 
-def _v162_connect(database, *a, **kw):
-    """sqlite3.connect com busy_timeout e WAL para toda conexão nova; o resto passa igual."""
+def _v159_moeda(p, lado="baseToken"):
+    t = (p or {}).get(lado) if isinstance(p, dict) else None
+    return t if isinstance(t, dict) else {}
+
+
+def _v159_do_token(p, end):
+    """O token `end` é a moeda que este par precifica."""
+    return _v159_chave(_v159_moeda(p).get("address") or "") == _v159_chave(end)
+
+
+def _v159_lastro(p):
+    """(liquidez que os negócios do dia sustentam, liquidez declarada): piscina enorme sem negócio vale pouco."""
+    liq = _v157_num((p.get("liquidity") or {}).get("usd")) or 0.0
+    return min(liq, 10.0 * (_v157_num((p.get("volume") or {}).get("h24")) or 0.0)), liq
+
+
+def _v159_ds(caminho, q=None):
+    """Pares crus da DexScreener, reaproveitados por 20 s entre os processos. Corpo inesperado → _V157Fora."""
+    def ler():
+        d = _v157_json(_V157_DS + caminho, {"q": q} if q else None, 8)
+        lista = d.get("pairs", 0) if isinstance(d, dict) else d
+        if lista is not None and not isinstance(lista, list):
+            _v4112_source_rejected("api.dexscreener.com")
+            raise _V157Fora("api.dexscreener.com: unexpected body")
+        return {"p": [p for p in lista or [] if isinstance(p, dict)]}
+    return list(_v157_cache("ds:p:" + caminho + ("?" + q.lower() if q else ""), 20, ler)["p"])
+
+
+def _v159_rivais(pares, sigla, fora):
+    """Outros contratos que usam a mesma sigla, do mais negociado para o menos."""
+    g = {}
+    for p in pares:
+        b = _v159_moeda(p)
+        k = (p.get("chainId"), _v159_chave(b.get("address") or ""))
+        if str(b.get("symbol") or "").strip().lstrip("$").upper() != sigla or not k[1] or k[1] in fora:
+            continue
+        x = g.setdefault(k, {"chain": p.get("chainId"), "token_address": b.get("address"), "token_name": str(b.get("name") or "")[:40],
+                             "liquidity_usd": 0.0, "volume_24h_usd": 0.0, "_l": 0.0})
+        l, liq = _v159_lastro(p)
+        x["liquidity_usd"], x["_l"] = round(x["liquidity_usd"] + liq, 2), x["_l"] + l
+        x["volume_24h_usd"] = round(x["volume_24h_usd"] + (_v157_num((p.get("volume") or {}).get("h24")) or 0.0), 2)
+    return sorted(g.values(), key=lambda x: (-x["_l"], -x["liquidity_usd"]))
+
+
+def _v159_resolver(q, rede=""):
+    """(pares do token pedido, do mais negociado para o menos; como ele foi reconhecido). _V157Fora se a fonte não responde."""
+    q = str(q or "").strip().lstrip("$").strip()
+    ordem = (lambda ps: sorted(ps, key=_v159_lastro, reverse=True))
+    da_rede = (lambda ps: [p for p in ps if not rede or p.get("chainId") == rede])
+    ende, cota = bool(_V158_EVM_RE.fullmatch(q) or _V157_MINT_RE.fullmatch(q)), ""
+    m = None if ende else _V159_PAR_RE.fullmatch(q)
+    if m:
+        q, cota = m.group(1), m.group(2).upper()
+    so_cota = (lambda ps: [p for p in ps if str(_v159_moeda(p, "quoteToken").get("symbol") or "").upper() == cota] or ps if cota else ps)
+    sigla = _V159_SIGLA_DE.get(_v159_chave(q)) if ende else _V159_NOMES.get(q.upper(), q.upper())
+    nomes = _V159_EMBRULHO.get(sigla, (sigla,)) if sigla else ()
+    alvo = [(r, a) for n in nomes for r, a in _V159_OFICIAIS.get(n, ()) if (not rede or r == rede)
+            and (not ende or _v159_chave(a) == _v159_chave(q))]
+    if alvo:
+        certos, vistos, tudo = {_v159_chave(a) for _r, a in alvo}, {}, []
+
+        def juntar(ps):
+            tudo.extend(ps)
+            for p in da_rede(ps):
+                if _v159_chave(_v159_moeda(p).get("address") or "") in certos and p.get("pairAddress"):
+                    vistos.setdefault(p["pairAddress"], p)
+        frases = [f"{n}/{cota or ('USDT' if n == 'USDC' else 'USDC')}" for n in nomes][:2]
+        direto = [f"/token-pairs/v1/{r}/{a}" for r, a in alvo][:2]
+        # moeda de cotação aparece como base em poucos pares: a busca pelo par com dólar acha esses poucos
+        ultimo, erro = [(0, "/latest/dex/tokens/" + ",".join(a for _r, a in alvo[:5]))], None
+        for busca, x in ([(1, x) for x in frases] + [(0, x) for x in direto] if nomes[0] in _V159_DE_COTACAO else
+                         [(0, x) for x in direto] + [(1, x) for x in frases]) + ultimo:
+            if (busca, x) == ultimo[0] and vistos:
+                break
+            try:
+                juntar(_v159_ds("/latest/dex/search", x) if busca else _v159_ds(x))
+            except _V157Fora as e:
+                erro = e
+            if len(vistos) >= 3:
+                break
+        if erro and not vistos:
+            raise erro
+        if vistos:
+            ps = ordem(so_cota(list(vistos.values())))
+            rivais = _v159_rivais(tudo, str(_v159_moeda(ps[0]).get("symbol") or sigla).upper(), certos)
+            return ps, {"symbol": sigla, "how": "known contract of this token", "token_address": _v159_moeda(ps[0]).get("address"),
+                        "chain": ps[0].get("chainId"), "look_alikes_left_out": len(rivais)}
+    if ende:
+        ps = [p for p in da_rede(_v159_ds(f"/latest/dex/tokens/{q}")) if _v159_do_token(p, q)]
+        if ps:
+            return ordem(ps), {"how": "contract address", "token_address": q, "chain": ordem(ps)[0].get("chainId")}
+        ps = [p for p in da_rede(_v159_ds("/latest/dex/search", q)) if _v159_do_token(p, q) or _v159_chave(p.get("pairAddress") or "") == _v159_chave(q)]
+        return ordem(ps), {"how": "pair address" if ps and not _v159_do_token(ps[0], q) else "contract address",
+                           "token_address": _v159_moeda(ps[0]).get("address") if ps else q, "chain": ps[0].get("chainId") if ps else rede or None}
+    ps = da_rede(_v159_ds("/latest/dex/search", f"{q}/{cota}" if cota else q))
+    grupos = _v159_rivais(ps, sigla, ())
+    if grupos:
+        g = grupos[0]
+        meus = [p for p in ps if p.get("chainId") == g["chain"] and _v159_do_token(p, g["token_address"])]
+        return ordem(so_cota(meus)), {
+            "symbol": sigla, "how": "most traded contract among those using this symbol", "token_address": g["token_address"], "chain": g["chain"],
+            "other_contracts_with_this_symbol": len(grupos) - 1,
+            "other_contracts": [{k: v for k, v in x.items() if k != "_l"} for x in grupos[1:5]],
+            "warning": "a symbol is not unique: check token_address before trading" if len(grupos) > 1 else None}
+    ps = ordem(ps)
+    return ps, {"how": "name search: closest matches", "token_address": _v159_moeda(ps[0]).get("address") if ps else None,
+                "chain": ps[0].get("chainId") if ps else None}
+
+
+def _v159_pares_da_ficha(q):
+    """Pares para a ficha do token: só do contrato reconhecido. Fonte fora vira lista vazia (quem chama confere a fonte)."""
     try:
-        if not a and "timeout" not in kw:
-            kw["timeout"] = 15
-        conn = _v162_sqlite_connect(database, *a, **kw)
-    except Exception:
-        return _v162_sqlite_connect(database, *a, **kw)
+        ps, achado = _v159_resolver(q)
+    except _V157Fora as e:
+        log.warning(f"token-intel upstream: {e}")
+        return [], {}
+    if ps:
+        a = _v159_moeda(ps[0]).get("address") or ""
+        ps = [p for p in ps if _v159_do_token(p, a)]
+    return ps, {k: v for k, v in achado.items() if v not in (None, [], "")}
+
+
+def _v159_dex_screen():
+    path = "/dex-screen"
+    q = _v157_arg("query", "symbol", "token", "q", "address", padrao="SOL")
+    rede = _v157_arg("chain", "network").lower()
+    if rede and not re.fullmatch(r"[a-z0-9-]{2,24}", rede):
+        return _v157_parametro(path, "chain", rede, "chain is a DexScreener chain id, e.g. solana, base, ethereum")
+    piso, n = _v157_float("min_liquidity", 1000.0, 0.0, 1e9), _v157_int("limit", 5, 1, 20)
     try:
-        linha = conn.execute("PRAGMA journal_mode=WAL").fetchone()
-        modo = str((linha or [""])[0]).strip().lower()
-        chave = str(database)
-        if chave not in _V162_WAL_VISTO:
-            _V162_WAL_VISTO.add(chave)
-            tmo = "caller" if (a or "timeout" in kw) else "15"
-            log.info(f"sqlite {os.path.basename(chave) or chave}: journal_mode={modo or 'unknown'} "
-                     f"busy_timeout={tmo}s")
+        pares, achado = _v159_resolver(q, rede)
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e)
+    todos = [x for x in (_v157_par(p) for p in pares) if x]
+    if not todos:
+        return _v157_sem_resultado(path, f"DexScreener has no pair that prices '{q}'" + (f" on {rede}." if rede else "."), query=q, pairs=[])
+    bons = [x for x in todos if (x["liquidity_usd"] or 0) >= piso]
+    if not bons:
+        return _v157_sem_resultado(
+            path, f"No pair for '{q}'" + (f" on {rede}" if rede else "") + f" has at least ${piso:,.0f} of liquidity "
+            f"({len(todos)} thinner pair(s) seen). Lower min_liquidity to list them.", query=q, pairs=[], pairs_below_floor=len(todos))
+    return {"query": q, "symbol": achado.get("symbol") or q.upper(), "count": len(bons[:n]), "pairs": bons[:n],
+            "resolved": {k: v for k, v in achado.items() if v not in (None, [], "")},
+            "pairs_seen": len(todos), "pairs_below_floor": len(todos) - len(bons),
+            "filters": {"min_liquidity_usd": piso, "chain": rede or "any", "limit": n},
+            "order": "deepest liquidity backed by the day's volume first", "source": "dexscreener",
+            "ts": int(time.time()), "provider": "Losbeto/DexScreener", "version": VERSION}
+
+
+_v157_dex_screen = _v159_dex_screen       # o trabalho de pesquisa de token usa esta versão por dentro
+_v4104_rebind("/dex-screen", _v4132_presettled("/dex-screen", _v159_dex_screen))
+Brain.dex_screen = staticmethod(_v157_miolo(_v159_dex_screen))
+_v159_ficha(
+    "/dex-screen",
+    campos="a=pairs i=count,pairs_below_floor,pairs_seen,ts o=filters,resolved s=order,provider,query,source,symbol,version",
+    texto="Use when an agent needs the tradable DEX pairs of a token before acting. Symbol, name, pair or contract address in, on any chain; a "
+          "known symbol is matched to the contract of the real token and look-alikes are left out. Each pair brings price, liquidity, "
+          "volume, trades, age and contract address. Fixed price.")
+_v159_ficha("/token-intel", campos="a=risk_flags i=risk_score,ts o=market,resolved,token s=methodology,provider,source x=grade")
+
+
+# ─── placar assinado: à venda só com sinal julgado, e o nó emite sinal por conta própria ──────
+# Um sinal só entra no placar 24 h depois de emitido. Sem nenhum julgado, o produto sai do manifesto e do desafio de
+# pagamento, e volta sozinho com o primeiro. A emissão tem hora certa e não depende de alguém comprar: o placar mede o método
+# inteiro, e não só os momentos em que houve cliente.
+_V159_PLACAR = {"visto": 0.0, "n": 0, "falta": 0}
+
+
+def _v159_placar_vazio():
+    """Segundos até o próximo sinal completar 24 h; 0 quando já há sinal julgado."""
+    st, agora = _V159_PLACAR, time.time()
+    if agora - st["visto"] > 60:
+        n, falta = int(_v157_placar()["signals_judged"]), 0
+        if not n:
+            try:
+                with LEDGER._conn() as c:
+                    ini = c.execute("SELECT MIN(ts) FROM signals WHERE result IS NULL AND ts>?", (int(agora) - 172800,)).fetchone()[0]
+                falta = max(900, int(ini) + 86400 + 900 - int(agora)) if ini else 86400 + 1800
+            except Exception as e:
+                log.debug(f"sinais pendentes: {e}")
+                falta = 21600
+        st.update(visto=agora, n=n, falta=falta)
+    return 0 if st["n"] else st["falta"]
+
+
+def _v159_recusa_placar(path):
+    falta = _v159_placar_vazio() if path == "/win-rate-verified" else 0
+    if not falta:
+        return None
+    corpo, cod = _unavailable_body("No signal of this node has completed its 24 h yet, so there is no record to sign. The product comes back by "
+                                   "itself with the first judged signal.", falta)
+    corpo["endpoint"] = path
+    return corpo, cod
+
+
+_V159_PREFLIGHT_PREV, _V159_SELL_PREV = _preflight_unavailable, _sellability_block
+
+
+def _preflight_unavailable(path: str):  # noqa: F811
+    r = _v159_recusa_placar(path)
+    return r if r is not None else _V159_PREFLIGHT_PREV(path)
+
+
+def _sellability_block(path):  # noqa: F811
+    r = _v159_recusa_placar(path)
+    return r[0] if r is not None else _V159_SELL_PREV(path)
+
+
+def signal_validator_loop():  # noqa: F811
+    while True:
+        time.sleep(900)
+        try:
+            _v157_julgar_sinais()
+            if LEDGER.cache_claim("sinais:emissao", 6 * 3600):
+                _v157_sinais()
+        except Exception as e:
+            log.warning(f"julgamento dos sinais: {e}")
+
+
+# ─── registro de pedidos: linha que o banco ocupado não aceitou entra com a próxima gravação ──
+# Quatro processos gravam no mesmo SQLite. A gravação do registro espera pouco para não segurar quem compra; o que não coube
+# fica na memória do processo (LedgerV10.log_request, até 500 linhas) e vai junto na gravação seguinte, com a hora certa. Enquanto o
+# banco está marcado como ocupado, a linha nem tenta entrar: vai direto para a memória.
+_V159_LOGREQ_PREV = LedgerV10.log_request
+
+
+def _v159_log_request(self, *a, **kw):
+    if self is not LEDGER or not _v152_skip_now():
+        return _V159_LOGREQ_PREV(self, *a, **kw)
+    _V152_DB["telemetry_skipped"] += 1
+    _REQ_TL.so_fila = True
+    try:
+        return _V152_LOGREQ_PREV(self, *a, **kw)
+    finally:
+        _REQ_TL.so_fila = False
+
+
+LedgerV10.log_request = _v159_log_request
+_V159_DBSEC_PREV = _v152_db_section
+
+
+def _v152_db_section() -> dict:  # noqa: F811
+    return dict(_V159_DBSEC_PREV(), telemetry_waiting=len(LEDGER.__dict__.get("_req_fila") or ()), telemetry_written_late=_REQ_ATRASO["n"])
+
+
+# ─── pagamento que não confere com a oferta: o registro diz em qual campo ─────────────────────
+_V159_REJ_PREV = _v4118_note_rejected
+_V159_RECUSAS = {}
+
+
+def _v4118_note_rejected(endpoint, header, reason):  # noqa: F811
+    if "requirement-mismatch" in str(reason or ""):
+        try:
+            dica = _v4133_requirement_hint(header)
+            campos = re.split(r"\. (?:Take|Sign)\b", dica.split(": ", 1)[-1])[0] if dica else ""
+            campos = re.sub(r"\(this endpoint costs[^)]*\)", "", re.sub(r"(0x[0-9a-fA-F]{4})[0-9a-fA-F]{32}([0-9a-fA-F]{4})", r"\1…\2", campos))
+            if campos:
+                reason = f"requirement-mismatch: {re.sub(r'[ ]+', ' ', campos).strip()[:110]}"
+            for campo in re.findall(r"(?:^|; )([a-zA-Z.]+) ", campos)[:4]:
+                _V159_RECUSAS[campo] = _V159_RECUSAS.get(campo, 0) + 1
+        except Exception as e:
+            log.debug(f"campo divergente: {e}")
+    return _V159_REJ_PREV(endpoint, header, reason)
+
+
+# ─── resumo dos produtos para o agente: a conta roda fora do pedido ───────────────────────────
+_V159_PRODUTOS_PREV = _V156_PRODUCTS_PREV
+
+
+def _V156_PRODUCTS_PREV():  # noqa: F811
+    rec = _v158_fundo("produtos", 300, _V159_PRODUTOS_PREV, espera=True)
+    return dict(rec) if isinstance(rec, dict) else {"items": [], "ts": 0, "v": VERSION, "error": "the product summary is being rebuilt"}
+
+
+# ─── quem compra: freguês que volta, explorador de catálogo ou compra solta ───────────────────
+def _v159_tipo_comprador(l30):
+    """l30 = [(dia, produto)]: volta = o mesmo produto em dois dias; explorador = cinco ou mais compras, quase todas de produtos
+    diferentes; rajada = cinco ou mais compras repetidas num dia só; o resto é compra solta."""
+    dias = {}
+    for dia, ep in l30:
+        dias.setdefault(ep, set()).add(dia)
+    if any(len(d) >= 2 for d in dias.values()):
+        return "recurring"
+    if len(l30) < 5:
+        return "one_off"
+    return "catalog_explorer" if len(dias) >= 0.7 * len(l30) else "single_day_burst"
+
+
+def _v159_compradores_calcular():
+    agora, por = int(time.time()), {}
+    with LEDGER._conn() as c:
+        linhas = c.execute("SELECT ts, endpoint, amount, payer, source, tx_sig FROM revenue WHERE ts>?", (agora - 30 * 86400,)).fetchall()
+        estreia = dict(c.execute("SELECT payer, MIN(ts) FROM revenue WHERE payer<>'' GROUP BY payer").fetchall())
+    for ts, ep, amt, payer, src, tx in linhas:
+        if payer and classify_payer(payer, src or "", tx or "") == "organic":
+            por.setdefault(payer, []).append((int(ts or 0), ep, float(amt or 0)))
+    tipos = {p: _v159_tipo_comprador([(t // 86400, ep) for t, ep, _a in l]) for p, l in por.items()}
+
+    def janela(s):
+        m = {p: [x for x in l if agora - x[0] <= s] for p, l in por.items()}
+        m = sorted(((p, l) for p, l in m.items() if l), key=lambda x: (-len(x[1]), x[0]))
+        n = sum(len(l) for _p, l in m)
+        return {"organic_tx": n, "organic_usdc": round(sum(x[2] for _p, l in m for x in l), 6), "buyers": len(m),
+                "recurring_buyers": sum(1 for p, _l in m if tipos[p] == "recurring"),
+                "catalog_explorers": sum(1 for p, _l in m if tipos[p] == "catalog_explorer"),
+                "tx_by_explorers": sum(len(l) for p, l in m if tipos[p] == "catalog_explorer"),
+                "top": [{"wallet": f"{p[:6]}…{p[-4:]}", "tx": len(l), "usdc": round(sum(x[2] for x in l), 6), "products": len({x[1] for x in l}),
+                         "kind": tipos[p], "first_seen_days": round((agora - int(estreia.get(p) or agora)) / 86400, 1)} for p, l in m[:8]]}
+    return {"ts": agora, "24h": janela(86400), "7d": janela(7 * 86400), "30d": janela(30 * 86400)}
+
+
+_V159_FOTO_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V159_FOTO_PREV()
+    try:
+        env = (lambda n, k=80: re.sub(r"\s+", " ", str(os.environ.get(n) or "")).strip()[:k])
+        snap["build"] = {"version": VERSION, "commit": env("RAILWAY_GIT_COMMIT_SHA", 40), "message": env("RAILWAY_GIT_COMMIT_MESSAGE", 160),
+                         "branch": env("RAILWAY_GIT_BRANCH"), "deployment": env("RAILWAY_DEPLOYMENT_ID"), "file_complete": _NEXUS_TAIL_OK}
+        snap["buyers"] = _v158_fundo("compradores", 600, _v159_compradores_calcular)
+        snap["payment_mismatch_fields"] = dict(_V159_RECUSAS)
+        snap["agent_api"] = dict(snap.get("agent_api") or {}, buyers=True, build=True)
     except Exception as e:
-        log.debug(f"sqlite journal_mode=WAL: {type(e).__name__}: {str(e)[:60]}")
-    return conn
+        log.debug(f"foto do agente: {e}")
+    return snap
 
 
-sqlite3.connect = _v162_connect
-log.info("🗄️  sqlite: busy_timeout 15s + journal_mode=WAL em toda conexão nova (4 workers, LEDGER)")
+# ─── entrega para o agente: cada parâmetro vai com um exemplo que funciona ────────────────────
+_V159_ACEITA_PREV = _v158_aceita
 
-_v162_nova_view = globals().get("_v159_nova_view")
-_v162_regras = list(app.url_map.iter_rules())
-_v162_nova_ep = None
-for _r in _v162_regras:
+
+def _v158_aceita(ep) -> dict:  # noqa: F811
+    r = _V159_ACEITA_PREV(ep)
+    exemplos = {**{p[0]: p[1] for p in _V157_PARAMS.get(ep) or ()}, **(ENDPOINT_PARAM_HINTS.get(ep) or {})}
+    for nome, v in r.items():
+        if v.get("example") in (None, "") and exemplos.get(nome) not in (None, ""):
+            v["example"] = exemplos[nome]
+    return r
+
+
+# ─── planos: o texto cabe na leitura curta de quem confere o catálogo (até 390 caracteres) ────
+_V159_PLANOS = {
+    "/buy-credits-micro": "Use when an agent makes its first purchase under a 0.10 USDC spend cap. CREDITS MICRO-BUNDLE: pay $0.10 once and receive "
+                          "$0.11 of call balance (+10%), valid 14 days, spent via X-API-Key on every endpoint. The paying wallet is bound to the "
+                          "plan: its later x402 payments are covered automatically (verified, not settled), with no code change.",
+    "/buy-credits-25": "Use when an agent runs in production and wants the lowest cost per call without a pass. CREDITS: pay $24.99 once and receive "
+                       "$33.00 of call balance (+32% bonus), valid 90 days, spent via X-API-Key. The paying wallet is bound to the plan: its later "
+                       "x402 payments are covered automatically (verified, not settled), with no code change.",
+}
+for _v159_p, _v159_t in _V159_PLANOS.items():
+    if _v159_p in ENDPOINT_DESC:
+        ENDPOINT_DESC[_v159_p] = _v159_t
+
+
+# ─── exemplo da vitrine com o formato que o produto entrega ───────────────────────────────────
+# O exemplo do desafio de pagamento vem da última amostra guardada. Quando o formato de um produto é outro, a amostra guardada
+# sai uma vez, e um dos processos monta a primeira do formato em uso (só fontes gratuitas, sem IA).
+_V159_FORMATO = ("/price", "/pulse", "/telescope", "/nova", "/holidays", "/mempool", "/dex-screen")
+_V159_FORMATO_IA = ("/token-intel", "/job/token-research")
+
+
+def _v159_limpar_amostras():
     try:
-        if _v150_norm_path(_r.rule) == "/nova":
-            _v162_nova_ep = _r.endpoint
-            break
-    except Exception:
-        continue
-_v162_nova_cands = sorted({str(r.rule) for r in _v162_regras if "nova" in str(r.rule).lower()})
-if _v162_nova_ep and _v162_nova_view is not None:
-    if app.view_functions.get(_v162_nova_ep) is _v162_nova_view:
-        log.info(f"/nova: route present (endpoint {_v162_nova_ep}) and already serving the enrichment; "
-                 f"{len(_v162_regras)} rules in the url_map")
-    else:
-        app.view_functions[_v162_nova_ep] = _v162_nova_view
-        log.info(f"/nova: route present (endpoint {_v162_nova_ep}) bound to the enrichment at the end of the "
-                 f"import; {len(_v162_regras)} rules, candidates {_v162_nova_cands or '-'}")
-else:
-    log.info(f"/nova: no route in the url_map at the end of the import ({len(_v162_regras)} rules, "
-             f"candidates {_v162_nova_cands or '-'}, view {'present' if _v162_nova_view else 'missing'})")
+        if LEDGER.cache_get("v159:amostras", 10 * 365 * 86400):
+            return
+        c = _preview_db()
+        try:
+            for p in _V159_FORMATO + _V159_FORMATO_IA:
+                c.execute("DELETE FROM preview_cache WHERE path=? OR path LIKE ?", (p, p + "?%"))
+            c.commit()
+        finally:
+            c.close()
+        with LEDGER.lock, LEDGER._conn() as cn:
+            cn.executemany("DELETE FROM cache WHERE key=?", [("exemplo:" + p,) for p in _V159_FORMATO + _V159_FORMATO_IA])
+        LEDGER.cache_set("v159:amostras", {"ts": int(time.time())})
+    except Exception as e:
+        log.debug(f"amostras guardadas: {type(e).__name__}: {str(e)[:100]}")
+
+
+def _v159_primeiros_exemplos(espera=75, pausa=3):
+    time.sleep(espera)
+    for p in _V159_FORMATO:
+        try:
+            if p not in BASE_PRICES or LEDGER.cache_get("exemplo:" + p, 90 * 86400) or not LEDGER.cache_claim("exemplo:inicial:" + p, 3600):
+                continue
+            bruto = _batch_exec(ENDPOINT_HANDLERS[p], dict(ENDPOINT_PARAM_HINTS.get(p) or {}))
+            cod, dado = _batch_unpack(bruto)
+            if isinstance(dado, dict) and (cod or 200) < 400 and not _is_error_result(bruto):
+                _v158_guardar_exemplo(p, dado)
+        except Exception as e:
+            log.debug(f"exemplo de {p}: {type(e).__name__}: {str(e)[:100]}")
+        time.sleep(pausa)
+
+
+_v159_limpar_amostras()
+_V159_POSTFORK_PREV = post_fork_boot
+
+
+def post_fork_boot():  # noqa: F811
+    primeira = not _POSTFORK_DONE
+    _V159_POSTFORK_PREV()
+    if primeira and os.environ.get("AUTOPILOT", "1") != "0":
+        try:
+            threading.Thread(target=_v159_primeiros_exemplos, daemon=True, name="v159-exemplos").start()
+        except Exception as e:
+            log.debug(f"primeiros exemplos: {e}")
 
 
 def _v4885_tail_check(path=None):
@@ -66132,4 +66483,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.158.6-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.159.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
