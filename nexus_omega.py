@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.159.1-RELAY.
+Current release: 48.159.2-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41637,7 +41637,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.159.1-RELAY"
+VERSION = "48.159.2-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -61377,8 +61377,27 @@ def _v157_thesis():
     c = max(0, min(100, c))
     lado = "long" if c >= 60 else "defensive" if c <= 40 else "neutral"
     if lado == "defensive":
-        plano = {"entry": f"no new long; reconsider on a daily close above {n['sma50']} (50-day average)", "entry_zone": None,
-                 "invalidation": n["sma50"], "targets": [n["low20"]], "reward_to_risk": None}
+        # Defensive still gets numbers. No new long at market, but the plan says where and how much:
+        # price below the 50-day average -> reclaim band from the trigger up half an ATR;
+        # price above it but scored down by another factor -> rebuy band inside the 20-day range.
+        az = n["atr14"] if n["atr14"] else 0.02 * p
+        gatilho = n["sma50"] >= p
+        ini = n["sma50"] if gatilho else n["low20"]
+        fim = ini + 0.5 * az if gatilho else min(n["sma20"], p - 0.3 * az)
+        if fim <= ini:
+            fim = ini + 0.5 * az
+        inval = (ini - az) if gatilho else n["low20"] - 0.1 * az
+        meio = (ini + fim) / 2
+        alvo = (meio + 2 * az, meio + 4 * az)
+        plano = {"entry": ("no new long at market; scale in on a daily close back above the 50-day average reclaim band"
+                           if gatilho else
+                           "no new long at market; scale in on a pullback into the 20-day range"),
+                 "entry_zone": [_v157_arred(ini), _v157_arred(fim)], "invalidation": _v157_arred(inval),
+                 "targets": [_v157_arred(x) for x in alvo],
+                 "reward_to_risk": round((alvo[1] - meio) / max(1e-12, meio - inval), 2),
+                 "stop_rule": ("invalidation = 1 ATR14 under the reclaim band" if gatilho
+                               else "invalidation = 0.1 ATR14 under the 20-day low")}
+        plano["size_for_1pct_risk_pct_of_capital"] = round(min(100.0, 100 * 0.01 / max(1e-9, (meio - inval) / meio)), 1)
     else:
         ini, fim = sorted((max(n["sma20"], p - atr) if n["sma20"] < p else p - 0.5 * atr, p))
         fundo = n["low20"] - 0.1 * atr           # o fundo de 20 dias só serve de limite quando está perto da entrada
@@ -66549,4 +66568,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.159.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.159.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
