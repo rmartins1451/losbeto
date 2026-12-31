@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.160.1-RELAY.
+Current release: 48.160.2-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.160.1-RELAY"
+VERSION = "48.160.2-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -67244,6 +67244,108 @@ _FAB_OK_VIN_DECODE = _v157_produto_novo('/vin-decode', _fab_vin_decode, 0.005, '
 _V158_ETIQUETAS.update({'/vin-decode': 'vin-decoder vehicle-lookup car-specs nhtsa'})
 
 
+# ─── camada da Sentinela ───
+# ---------------------------------------------------------------------------
+# v4161 — /event-playbook: ai_playbook was written by the model and could invert
+# its own grid ("Short the dollar" under a Hawkish scenario that says USD stronger).
+# The note is now regenerated from scenarios.* — deterministic, no AI, no network.
+# ---------------------------------------------------------------------------
+
+_V4161_DICA = {
+    ("usd", "stronger"): "go long the dollar and short gold into the move",
+    ("usd", "weaker"): "go short the dollar and buy gold as liquidity expands",
+    ("usd", "muted"): "no dollar edge — keep the FX book flat",
+    ("gold", "pressure"): "underweight gold until the dollar stops climbing",
+    ("gold", "bid"): "add gold while the dollar and real yields give way",
+    ("gold", "range"): "sell the range or stand aside on gold",
+    ("equities", "risk-off"): "defensives over cyclicals",
+    ("equities", "risk-on"): "cyclicals and growth back in favour",
+    ("equities", "relief drift"): "hold the core equity position and add nothing",
+    ("crypto", "downside"): "cut crypto beta until the dollar stalls",
+    ("crypto", "upside beta"): "add crypto for its upside beta",
+    ("crypto", "follows equities"): "trade crypto with equities, not on its own",
+}
+
+_V4161_TITULO = (("hawkish", "Hawkish outcome"), ("in_line", "In-line outcome"),
+                 ("dovish", "Dovish outcome"))
+
+_V4161_TRAP = {
+    "hawkish": "**Trap:** do not chase the dollar — a softer-than-expected print reverses the squeeze "
+               "fast and takes the short-gold leg with it.",
+    "in_line": "**Trap:** a muted tape pays for timing, not size; over-weighting any single line here "
+               "erodes the edge.",
+    "dovish": "**Trap:** the same weakness that bids gold and lifts equities squeezes the dollar back — "
+              "size the crypto leg last, not first.",
+}
+
+
+def _v4161_bloco(chave, s):
+    titulo = dict(_V4161_TITULO).get(chave) or (str(chave).replace("_", " ").strip().title() + " outcome")
+    nota = s.get("probability_note")
+    cab = f"**{titulo} ({nota})**" if nota else f"**{titulo}**"
+    partes = []
+    for campo in ("usd", "gold", "equities", "crypto"):
+        valor = s.get(campo)
+        if not valor:
+            continue
+        nome = "USD" if campo == "usd" else campo
+        dica = _V4161_DICA.get((campo, str(valor).strip().lower())) or "no clear edge — wait for the tape to confirm"
+        partes.append(f"{nome} {valor} — {dica}")
+    corpo = "; ".join(partes) if partes else "no directional read in this grid"
+    trap = _V4161_TRAP.get(chave, "**Trap:** size to the grid above, not to the headline.")
+    return "\n".join([cab, corpo, trap])
+
+
+def _v4161_narrativa(scen):
+    ordem = [k for k in ("hawkish", "in_line", "dovish") if k in scen]
+    ordem += [k for k in scen if k not in ordem]
+    blocos = [_v4161_bloco(k, scen[k]) for k in ordem if isinstance(scen.get(k), dict)]
+    return "\n\n".join(blocos)
+
+
+_v4161_EP = None
+try:
+    for _v4161_r in app.url_map.iter_rules():
+        if _v4161_r.rule == "/event-playbook" and _v4161_r.endpoint:
+            _v4161_EP = _v4161_r.endpoint
+            break
+except Exception as _v4161_e:
+    log.debug(f"v4161: /event-playbook endpoint lookup failed ({_v4161_e})")
+
+_v4161_ANTIGA = app.view_functions.get(_v4161_EP) if _v4161_EP else None
+if _v4161_ANTIGA is None:
+    log.warning("v4161: /event-playbook view not found — note left as delivered")
+
+
+def _v4161_playbook_view(*args, **kwargs):  # noqa: F811
+    antiga = _v4161_ANTIGA
+    if antiga is None:
+        return {"error": "/event-playbook view not registered", "version": VERSION}
+    resp = antiga(*args, **kwargs)
+    if isinstance(resp, tuple):
+        corpo = resp[0]
+        status = resp[1] if len(resp) > 1 else 200
+    else:
+        corpo, status = resp, 200
+    dados = corpo.get_json(silent=True) if hasattr(corpo, "get_json") else (corpo if isinstance(corpo, dict) else None)
+    if not isinstance(dados, dict) or not isinstance(dados.get("scenarios"), dict):
+        return resp
+    try:
+        texto = _v4161_narrativa(dados["scenarios"])
+    except Exception as e:
+        log.warning(f"/event-playbook: note not regenerated ({type(e).__name__}: {e})")
+        return resp
+    if texto:
+        dados["ai_playbook"] = texto
+    novo = jsonify(dados)
+    if isinstance(status, int):
+        novo.status_code = status
+    return novo
+
+
+_v4104_rebind("/event-playbook", _v4161_playbook_view)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -67269,4 +67371,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.160.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.160.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
