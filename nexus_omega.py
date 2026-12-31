@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.160.2-RELAY.
+Current release: 48.161.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.160.2-RELAY"
+VERSION = "48.161.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -67244,106 +67244,654 @@ _FAB_OK_VIN_DECODE = _v157_produto_novo('/vin-decode', _fab_vin_decode, 0.005, '
 _V158_ETIQUETAS.update({'/vin-decode': 'vin-decoder vehicle-lookup car-specs nhtsa'})
 
 
-# ─── camada da Sentinela ───
-# ---------------------------------------------------------------------------
-# v4161 — /event-playbook: ai_playbook was written by the model and could invert
-# its own grid ("Short the dollar" under a Hawkish scenario that says USD stronger).
-# The note is now regenerated from scenarios.* — deterministic, no AI, no network.
-# ---------------------------------------------------------------------------
-
-_V4161_DICA = {
-    ("usd", "stronger"): "go long the dollar and short gold into the move",
-    ("usd", "weaker"): "go short the dollar and buy gold as liquidity expands",
-    ("usd", "muted"): "no dollar edge — keep the FX book flat",
-    ("gold", "pressure"): "underweight gold until the dollar stops climbing",
-    ("gold", "bid"): "add gold while the dollar and real yields give way",
-    ("gold", "range"): "sell the range or stand aside on gold",
-    ("equities", "risk-off"): "defensives over cyclicals",
-    ("equities", "risk-on"): "cyclicals and growth back in favour",
-    ("equities", "relief drift"): "hold the core equity position and add nothing",
-    ("crypto", "downside"): "cut crypto beta until the dollar stalls",
-    ("crypto", "upside beta"): "add crypto for its upside beta",
-    ("crypto", "follows equities"): "trade crypto with equities, not on its own",
-}
-
-_V4161_TITULO = (("hawkish", "Hawkish outcome"), ("in_line", "In-line outcome"),
-                 ("dovish", "Dovish outcome"))
-
-_V4161_TRAP = {
-    "hawkish": "**Trap:** do not chase the dollar — a softer-than-expected print reverses the squeeze "
-               "fast and takes the short-gold leg with it.",
-    "in_line": "**Trap:** a muted tape pays for timing, not size; over-weighting any single line here "
-               "erodes the edge.",
-    "dovish": "**Trap:** the same weakness that bids gold and lifts equities squeezes the dollar back — "
-              "size the crypto leg last, not first.",
-}
+# ─── uma cobrança por pedido ─────────────────────────────────────────────────────────────────
+# Um produto montado por cima da própria rota paga chama o caixa outra vez com o mesmo pagamento: duas liquidações e nenhuma
+# entrega. Dentro da entrega de um pedido, a rota paga devolve o produto puro; quem cobra é só o caixa de fora.
+_V161_CALL_PREV, _V161_PAGO_PREV = _v4104_call, paid_endpoint
+_V161_STATS = {"rota_paga_por_dentro": 0}
 
 
-def _v4161_bloco(chave, s):
-    titulo = dict(_V4161_TITULO).get(chave) or (str(chave).replace("_", " ").strip().title() + " outcome")
-    nota = s.get("probability_note")
-    cab = f"**{titulo} ({nota})**" if nota else f"**{titulo}**"
-    partes = []
-    for campo in ("usd", "gold", "equities", "crypto"):
-        valor = s.get(campo)
-        if not valor:
-            continue
-        nome = "USD" if campo == "usd" else campo
-        dica = _V4161_DICA.get((campo, str(valor).strip().lower())) or "no clear edge — wait for the tape to confirm"
-        partes.append(f"{nome} {valor} — {dica}")
-    corpo = "; ".join(partes) if partes else "no directional read in this grid"
-    trap = _V4161_TRAP.get(chave, "**Trap:** size to the grid above, not to the headline.")
-    return "\n".join([cab, corpo, trap])
-
-
-def _v4161_narrativa(scen):
-    ordem = [k for k in ("hawkish", "in_line", "dovish") if k in scen]
-    ordem += [k for k in scen if k not in ordem]
-    blocos = [_v4161_bloco(k, scen[k]) for k in ordem if isinstance(scen.get(k), dict)]
-    return "\n\n".join(blocos)
-
-
-_v4161_EP = None
-try:
-    for _v4161_r in app.url_map.iter_rules():
-        if _v4161_r.rule == "/event-playbook" and _v4161_r.endpoint:
-            _v4161_EP = _v4161_r.endpoint
-            break
-except Exception as _v4161_e:
-    log.debug(f"v4161: /event-playbook endpoint lookup failed ({_v4161_e})")
-
-_v4161_ANTIGA = app.view_functions.get(_v4161_EP) if _v4161_EP else None
-if _v4161_ANTIGA is None:
-    log.warning("v4161: /event-playbook view not found — note left as delivered")
-
-
-def _v4161_playbook_view(*args, **kwargs):  # noqa: F811
-    antiga = _v4161_ANTIGA
-    if antiga is None:
-        return {"error": "/event-playbook view not registered", "version": VERSION}
-    resp = antiga(*args, **kwargs)
-    if isinstance(resp, tuple):
-        corpo = resp[0]
-        status = resp[1] if len(resp) > 1 else 200
-    else:
-        corpo, status = resp, 200
-    dados = corpo.get_json(silent=True) if hasattr(corpo, "get_json") else (corpo if isinstance(corpo, dict) else None)
-    if not isinstance(dados, dict) or not isinstance(dados.get("scenarios"), dict):
-        return resp
+def _v4104_call(fn, path: str = "", quiet: bool = False):  # noqa: F811
+    from flask import g as _g, has_request_context as _hrc
+    if not _hrc():
+        return _V161_CALL_PREV(fn, path, quiet)
+    fora = getattr(_g, "_v161_entregando", None)
+    _g._v161_entregando = request._get_current_object()
     try:
-        texto = _v4161_narrativa(dados["scenarios"])
+        return _V161_CALL_PREV(fn, path, quiet)
+    finally:
+        _g._v161_entregando = fora
+
+
+def _v161_caixa(path, rota, interno):
+    """A rota paga que reconhece quando já está dentro da entrega deste mesmo pedido."""
+    import functools
+
+    @functools.wraps(rota)
+    def _v(*a, **k):
+        from flask import g as _g
+        if getattr(_g, "_v161_entregando", None) is not request._get_current_object():
+            return rota(*a, **k)
+        _V161_STATS["rota_paga_por_dentro"] += 1
+        if _v4126_quiet_ok("caixa-dentro:" + path, 3600):
+            log.warning(f"🧾 {path}: este produto chama a própria rota paga por dentro; entreguei sem cobrar de novo")
+        return interno(*a, **k)
+    _v._v161_interno = interno
+    return _v
+
+
+def paid_endpoint(path):  # noqa: F811
+    cobrar = _V161_PAGO_PREV(path)
+    return lambda handler: _v161_caixa(path, cobrar(handler), handler)
+
+
+for _r161 in list(app.url_map.iter_rules()):
+    _f161 = app.view_functions.get(_r161.endpoint)
+    if _r161.rule in BASE_PRICES and callable(ENDPOINT_HANDLERS.get(_r161.rule)) and callable(_f161) and not hasattr(_f161, "_v161_interno"):
+        app.view_functions[_r161.endpoint] = _v161_caixa(_r161.rule, _f161, ENDPOINT_HANDLERS[_r161.rule])
+
+
+# ─── /event-playbook: a nota segue a grade, a grade segue o país, e a reação do Fed é medida ─────
+_V161_CENARIOS = (("hawkish", "Hawkish outcome"), ("in_line", "In-line outcome"), ("dovish", "Dovish outcome"))
+_V161_GRADE = {
+    "US": {"hawkish": {"usd": "stronger", "gold": "pressure", "equities": "risk-off", "crypto": "downside"},
+           "in_line": {"usd": "muted", "gold": "range", "equities": "relief drift", "crypto": "follows equities"},
+           "dovish": {"usd": "weaker", "gold": "bid", "equities": "risk-on", "crypto": "upside beta"}},
+    # Copom: o juro move o real e a bolsa brasileira; ouro e cripto quase não reagem a ele.
+    "BR": {"hawkish": {"usd": "weaker against the real", "gold": "little direct effect", "equities": "Brazilian equities under pressure",
+                       "crypto": "little direct effect"},
+           "in_line": {"usd": "range against the real", "gold": "little direct effect", "equities": "relief drift in Brazilian equities",
+                       "crypto": "little direct effect"},
+           "dovish": {"usd": "stronger against the real", "gold": "little direct effect", "equities": "Brazilian equities bid",
+                      "crypto": "little direct effect"}}}
+_V161_QUANDO = {"FOMC": ("if the rate path comes out higher than priced", "base case: the path already priced", "if the rate path comes out lower than priced"),
+                "COPOM": ("if the Selic path comes out higher than priced", "base case: the path already priced", "if the Selic path comes out lower than priced"),
+                "": ("if hotter than forecast", "base case", "if softer than forecast")}
+_V161_REGRA = {
+    "US": {"hawkish": ("Long the dollar, short or underweight gold, defensives over cyclicals and less crypto beta until the dollar stalls.",
+                       "Chasing the dollar after the first spike: a softer detail in the release reverses the squeeze fast."),
+           "in_line": ("Keep the currency book flat, trade gold inside its range, hold core equity and let crypto follow it.",
+                       "Oversizing: a muted tape pays for timing, not for size."),
+           "dovish": ("Short the dollar, add gold, prefer cyclicals and growth, and use crypto for its upside beta.",
+                      "Sizing the crypto leg first: it is the first to give back when the dollar bounces.")},
+    "BR": {"hawkish": ("Prefer the real over the dollar for the carry, and cut rate-sensitive Brazilian equities; gold and crypto need another reason.",
+                       "Reading the headline alone: the vote split and the guidance move the real more than the rate itself."),
+           "in_line": ("Keep the dollar against the real in its range and hold core Brazilian equity; no trade in gold or crypto from this event.",
+                       "Paying for options after the event: volatility leaves the real quickly when nothing changed."),
+           "dovish": ("Favor the dollar over the real, and add domestic and rate-sensitive Brazilian equities; gold and crypto need another reason.",
+                      "Holding the real only for the carry when the carry is what is being cut.")}}
+_V161_COMPRA = r"(?:long|buy(?:ing)?|add(?:ing)?|overweight|accumulat\w+|increas\w+|favou?r|prefer)"
+_V161_VENDE = r"(?:short(?:ing)?|sell(?:ing)?|fad(?:e|ing)|underweight|reduc\w+|trim\w*|cut(?:ting)?|avoid\w*|dump\w*)"
+_V161_ATIVOS = {"usd": r"(?:usd|dollars?|dxy|greenback)", "gold": r"(?:gold|bullion|xau)", "equities": r"(?:equit(?:y|ies)|stocks?|s&p|spy|nasdaq|cyclicals)",
+                "crypto": r"(?:crypto\w*|btc|bitcoin|eth|ether\w*|altcoins?)"}
+_V161_SOBE = {"stronger", "bid", "risk-on", "upside beta", "stronger against the real", "Brazilian equities bid"}
+_V161_DESCE = {"weaker", "pressure", "risk-off", "downside", "weaker against the real", "Brazilian equities under pressure"}
+# Decisões do Fed já tomadas (segundo dia de cada reunião); as próximas entram sozinhas pela agenda quando a data passa.
+_V161_FED_FEITAS = ("2025-01-29 2025-03-19 2025-05-07 2025-06-18 2025-07-30 2025-09-17 2025-10-29 2025-12-10 "
+                    "2026-01-28 2026-03-18 2026-04-29 2026-06-17 2026-07-29 2026-09-16 2026-10-28 2026-12-09").split()
+
+
+def _v161_mediana(v):
+    v = sorted(v)
+    n = len(v)
+    return None if not n else v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def _v161_reacao_fed():
+    """Quanto BTC e ETH andaram no dia (UTC) das decisões do Fed e no dia seguinte, contra um dia comum."""
+    hoje = time.strftime("%Y-%m-%d", time.gmtime())
+    datas = sorted(set(_V161_FED_FEITAS) | {d for nome, _p, _h, _f, dias in _V157_AGENDA if nome.startswith("FOMC") for d in dias.split() if d < hoje})
+    out = {}
+    for s in ("BTC", "ETH"):
+        fech = [(time.strftime("%Y-%m-%d", time.gmtime(v[0] / 1000)), v[4]) for v in _v157_velas(s, "1d", 800)][:-1]     # o dia de hoje ainda não fechou
+        var = {d: 100.0 * (c / antes - 1.0) for (_d0, antes), (d, c) in zip(fech, fech[1:])}
+        seguinte = {a: b for (a, _x), (b, _y) in zip(fech, fech[1:])}
+        ev = [d for d in datas if d in var]
+        if len(ev) < 6:
+            continue
+        depois = [var[seguinte[d]] for d in ev if seguinte.get(d) in var]
+        fora = set(ev) | {seguinte.get(d) for d in ev}
+        out[s.lower()] = {"decisions": len(ev), "median_move_pct": round(_v161_mediana([abs(var[d]) for d in ev]), 2),
+                          "ordinary_day_move_pct": round(_v161_mediana([abs(x) for d, x in var.items() if d not in fora]), 2),
+                          "closed_up": sum(1 for d in ev if var[d] > 0), "next_day_closed_up": sum(1 for x in depois if x > 0),
+                          "latest": [{"date": d, "move_pct": round(var[d], 2)} for d in ev[-3:]]}
+    return out
+
+
+def _v161_contradiz(texto, grade):
+    """A frase manda fazer o contrário da grade? Devolve o ativo, ou None. Verbo e ativo precisam estar na mesma ideia."""
+    t, solto = str(texto).lower(), r"(?:\W+(?!(?:" + _V161_COMPRA + "|" + _V161_VENDE + "|" + "|".join(_V161_ATIVOS.values()) + r")\b)[\w'-]+){0,3}\W+"
+    for ativo, rx in _V161_ATIVOS.items():
+        v = str(grade.get(ativo) or "")
+        errado = _V161_VENDE if v in _V161_SOBE else _V161_COMPRA if v in _V161_DESCE else None
+        if errado and re.search(r"\b" + errado + r"\b" + solto + rx + r"\b", t):
+            return ativo
+    return None
+
+
+def _v161_frase_ok(f, grade, fatos, posicao):
+    """Frase escrita pela IA que pode ir na nota: tamanho de frase, nenhum número que não esteja nos fatos, e a favor da grade."""
+    f = re.sub(r"\s+", " ", str(f or "")).strip()
+    if not 25 <= len(f) <= 420:
+        return ""
+    limpo = re.sub(r"(?i)\b(?:s&p 500|nasdaq[- ]100|russell 2000|\d{1,2}[- ]?(?:y|yr|year)s?)\b", " ", f)
+    if any(n not in fatos for n in re.findall(r"\d+(?:\.\d+)?", limpo)):
+        return ""
+    return "" if posicao and _v161_contradiz(f, grade) else f
+
+
+def _v161_nota(evento, grade, quando, reacao):
+    """{cenário: {positioning, trap, source}}: escrita pela IA com a grade na mão e conferida; o que não passa sai pela regra."""
+    pais = "BR" if evento["country"] == "BR" else "US"
+    out = {k: dict(zip(("positioning", "trap"), _V161_REGRA[pais][k]), source="rules") for k, _t in _V161_CENARIOS}
+    b = (reacao or {}).get("btc")
+    fatos = (f"On the last {b['decisions']} Fed decision days BTC moved {b['median_move_pct']}% (median) against {b['ordinary_day_move_pct']}% on an ordinary day, "
+             f"and closed up on {b['closed_up']} of them." if b else "")
+    falta, extra = [k for k, _t in _V161_CENARIOS], ""
+    for _vez in range(2):
+        linhas = "\n".join(f"- {k} ({q}): " + ", ".join(f"{a} = {v}" for a, v in grade[k].items() if a in _V161_ATIVOS)
+                           for (k, _t), q in zip(_V161_CENARIOS, quando) if k in falta)
+        bruto = _ai(f"You are a macro strategist writing for a trading agent. Event: {evento['event']} on {evento['date']}.\nExpected reaction, already decided:\n{linhas}\n"
+                    + (f"Measured fact you may use: {fatos}\n" if fatos else "")
+                    + "For each scenario write `positioning` (one or two sentences, consistent with every line of the expected reaction: buy or prefer what rises, sell or cut "
+                    "what falls) and `trap` (one sentence: the mistake to avoid). No number that is not in the measured fact, no price level, no disclaimer. "
+                    f"Answer only with JSON: {{\"{falta[0]}\": {{\"positioning\": \"...\", \"trap\": \"...\"}}, ...}}{extra}", max_tokens=700)
+        m = re.search(r"\{.*\}", str(bruto or ""), re.S)
+        try:
+            d = json.loads(m.group(0)) if m else {}
+        except ValueError:
+            d = {}
+        for k in list(falta):
+            x = d.get(k) if isinstance(d, dict) and isinstance(d.get(k), dict) else {}
+            p, t = _v161_frase_ok(x.get("positioning"), grade[k], fatos, True), _v161_frase_ok(x.get("trap"), grade[k], fatos, False)
+            if p and t:
+                out[k] = {"positioning": p, "trap": t, "source": "ai"}
+                falta.remove(k)
+        if not falta or not bruto:
+            break
+        extra = "\nThe previous answer for " + ", ".join(falta) + " went against the expected reaction or used other numbers. Follow the lines above."
+    return out
+
+
+def _v161_event_playbook():
+    path = "/event-playbook"
+    pedido = _v157_arg("event", padrao="FOMC").upper()
+    alvo = next((v for k, v in _V157_EVENTOS.items() if k in pedido), None)
+    if not alvo:
+        return _v157_parametro(path, "event", pedido, "No official schedule for this event here.", supported=["FOMC", "NFP", "CPI", "COPOM"])
+    evento = next((e for e in _v157_agenda() if alvo in e["event"].upper()), None)
+    if not evento:
+        return _v157_sem_fonte(path, "no official date ahead for this event", 3600)
+    pais = "BR" if evento["country"] == "BR" else "US"
+    base = {"gold": _v157_preco_ativo("GOLD", "commodity"), "eur_usd": _v157_preco_ativo("EUR", "fx"), "btc": _v157_preco_ativo("BTC", "crypto"),
+            "spy": _v157_preco_ativo("SPY", "equity")}
+    if pais == "BR":
+        dolar, selic = _bcb_last(1) or {}, _bcb_last(432) or {}
+        base = {"usd_brl": dolar.get("value"), "selic_target_pct": selic.get("value"), **base}
+    falta = [k for k, v in base.items() if v is None]
+    if len(falta) > 2 or (pais == "BR" and "usd_brl" in falta):
+        return _v157_sem_fonte(path, "live baseline missing: " + ", ".join(falta))
+    reacao = None
+    if alvo == "FOMC":
+        try:
+            reacao = _v157_cache("reacao:fed", 6 * 3600, _v161_reacao_fed) or None
+        except (_V157Fora, ValueError, KeyError, TypeError, ZeroDivisionError) as e:
+            log.debug(f"reação às decisões do Fed: {type(e).__name__}: {str(e)[:80]}")
+    quando = _V161_QUANDO.get(alvo, _V161_QUANDO[""])
+    grade = {k: dict(_V161_GRADE[pais][k], probability_note=q) for (k, _t), q in zip(_V161_CENARIOS, quando)}
+    nota = _v161_nota(evento, grade, quando, reacao)
+    fontes = {x["source"] for x in nota.values()}
+    out = {"product": "Event Playbook", "event": evento, "ts": int(time.time()), "baseline": base, "scenarios": grade, "playbook": nota,
+           "ai_playbook": "\n\n".join(f"**{t} ({grade[k]['probability_note']})**\n{nota[k]['positioning']} Trap: {nota[k]['trap']}" for k, t in _V161_CENARIOS),
+           "note_source": fontes.pop() if len(fontes) == 1 else "ai and rules", "provider": "Losbeto/Premium", "version": VERSION,
+           "disclaimer": "Research, not financial advice."}
+    if reacao:
+        out["measured_reaction"] = dict(reacao, method="Daily UTC closes on Binance: close of the decision day against the day before; an ordinary day is every "
+                                                       "other day of the same window.")
+    if falta:
+        out["baseline_missing"] = falta
+    return out
+
+
+_v4104_rebind("/event-playbook", _v161_event_playbook)
+_V157_CAMPOS["/event-playbook"] = "i=ts o=event,measured_reaction,playbook,scenarios s=ai_playbook,disclaimer,note_source,product,provider,version x=baseline,baseline_missing"
+ENDPOINT_DESC["/event-playbook"] = ("Use when an agent must prepare for a macro event: FOMC, payrolls, CPI or Copom. Official date, live baseline, a hawkish, in-line and dovish "
+                                    "grid for the dollar, gold, equities and crypto, one position and one trap for each, and how far BTC and ETH really moved on past Fed "
+                                    "decision days.")
+
+
+# ─── carteira do operador contada como da casa ───────────────────────────────────────────────
+# A página /erc8004 publica a carteira que registrou o agente, e ela é do operador. Entra uma vez na lista da casa, a mesma do
+# comando /casa: as compras dela contam como do operador, e /casa rm <endereço> desfaz.
+def _v161_dono_da_casa():
+    try:
+        m = re.search(r"carteira do operador\s*<code>(0x[0-9a-fA-F]{40})</code>", _ERC8004_PAGE)
+        if not m or LEDGER.cache_get("casa:dono", 3650 * 86400) or not LEDGER.cache_claim("casa:dono", 3650 * 86400):
+            return False
+        if m.group(1).lower() in _self_pay_wallets():
+            return False
+        ok = _house_file_set(m.group(1), True)
+        log.info(f"🏠 carteira do operador {m.group(1)[:6]}…{m.group(1)[-4:]} contada como da casa ({'ok' if ok else 'não gravou'})")
+        return ok
     except Exception as e:
-        log.warning(f"/event-playbook: note not regenerated ({type(e).__name__}: {e})")
-        return resp
-    if texto:
-        dados["ai_playbook"] = texto
-    novo = jsonify(dados)
-    if isinstance(status, int):
-        novo.status_code = status
-    return novo
+        log.warning(f"carteira do operador: {type(e).__name__}: {str(e)[:120]}")
+        return False
 
 
-_v4104_rebind("/event-playbook", _v4161_playbook_view)
+_v161_dono_da_casa()
+
+
+# ─── /global-rates: cada país guarda a própria última leitura oficial ────────────────────────
+# A série do BIS cobre os seis bancos; quando ela não responde, o Fed, o BCE e o Banco Central do Brasil são lidos direto e os
+# outros saem da última leitura guardada, com a idade escrita. Taxa básica só muda em reunião, por isso a guarda vale semanas.
+_V161_TAXAS_PREV = _h_global_rates
+_V161_TAXAS_DIAS = max(7, min(60, _v4133_env_int("RATES_LAST_GOOD_DAYS", 35)))
+_V161_TAXAS_NOMES = {"US": "Federal Reserve", "XM": "European Central Bank", "CN": "People's Bank of China (LPR 1y)", "JP": "Bank of Japan",
+                     "RU": "Central Bank of Russia", "BR": "Banco Central do Brasil (Selic)"}
+
+
+def _v161_global_rates():
+    agora, chave = int(time.time()), "global-rates:areas"
+    res = _V161_TAXAS_PREV()
+    d = res if isinstance(res, dict) else {}
+    vivas = {a: dict(r) for a, r in (d.get("rates") or {}).items() if isinstance(r, dict) and _v157_num(r.get("policy_rate_pct")) is not None}
+    try:
+        guarda = LEDGER.cache_get(chave, _V161_TAXAS_DIAS * 86400) or {}
+        antiga = LEDGER.cache_get("global-rates:last-good:v2", _V161_TAXAS_DIAS * 86400) or {}
+    except Exception:
+        guarda, antiga = {}, {}
+    for a, r in (antiga.get("rows") or {}).items():
+        if a not in guarda and isinstance(r, dict) and r.get("rate_pct") is not None:
+            guarda[a] = {"rate": r["rate_pct"], "as_of": r.get("as_of"), "source": (antiga.get("primary") or {}).get(a) or "BIS WS_CBPOL daily (official)",
+                         "read_at": int(antiga.get("stored_at") or 0)}
+    if "BR" not in vivas or vivas["BR"].get("cache"):
+        selic = _bcb_last(432) or {}
+        if _v157_num(selic.get("value")) is not None and not selic.get("stale"):
+            vivas["BR"] = {"bank": _V161_TAXAS_NOMES["BR"], "policy_rate_pct": float(selic["value"]), "as_of": selic.get("date"),
+                           "source": "BCB SGS 432, Selic target (official direct fallback)"}
+    for a, r in vivas.items():
+        if not r.get("cache"):
+            guarda[a] = {"rate": r["policy_rate_pct"], "as_of": r.get("as_of"), "source": r.get("source"), "read_at": agora}
+    for a, g in guarda.items():
+        if a in _V161_TAXAS_NOMES and a not in vivas and agora - int(g.get("read_at") or 0) <= _V161_TAXAS_DIAS * 86400:
+            vivas[a] = {"bank": _V161_TAXAS_NOMES[a], "policy_rate_pct": g["rate"], "as_of": g.get("as_of"), "cache": "last_good", "cached_at": g.get("read_at"),
+                        "source": str(g.get("source") or "").split(" — ")[0] + " — last-good cache"}
+    if not vivas:
+        return res
+    try:
+        LEDGER.cache_set(chave, guarda)
+    except Exception as e:
+        log.debug(f"taxas guardadas: {e}")
+    eua = _v157_num((vivas.get("US") or {}).get("policy_rate_pct"))
+    velhas = {}
+    for a, r in vivas.items():
+        r["differential_vs_us_pp"] = round(float(r["policy_rate_pct"]) - eua, 3) if eua is not None else None
+        if r.get("cache"):
+            r["read_age_days"] = velhas[a] = round(max(0, agora - int(r.get("cached_at") or agora)) / 86400, 1)
+    falta = [a for a in _V161_TAXAS_NOMES if a not in vivas]
+    estado = "live" if not velhas else "last_good" if len(velhas) == len(vivas) else "partial_last_good"
+    erros = d.get("source_errors") or ((res[0].get("detail") if isinstance(res, tuple) and isinstance(res[0], dict) else None) or None)
+    return {"product": "Global central bank policy rates — Fed, ECB, PBoC, BOJ, CBR, BCB", "rates": {a: vivas[a] for a in _V161_TAXAS_NOMES if a in vivas},
+            "missing": falta or None, "source_errors": erros, "cache_status": estado, "cache_age_seconds": int(max(velhas.values()) * 86400) if velhas else 0,
+            "degraded": bool(erros or velhas), "note": (
+                "Rates come from the BIS daily policy-rate series, with FRED, the ECB and the Central Bank of Brazil read directly when it does not answer. A row marked "
+                f"last_good is the last official value read here, with its age in days ({_V161_TAXAS_DIAS} at most); check the bank's latest meeting before relying on it."),
+            "ts": agora, "version": VERSION}
+
+
+_v4104_rebind("/global-rates", _v161_global_rates)
+
+
+# ─── /tg-premium: o robô que lê o feed vê o que está calado, desde quando e o próximo evento ──
+_V161_FAMILIAS = (("momentum", "a coin whose trend and volume agree right now"), ("anomaly", "a pair 4 or more deviations away from the market"),
+                  ("whale", "a USDC transfer of 1,000,000 or more on Base"), ("macro", "an official release within 48 hours"))
+_V161_ALERTAS_PREV = _v157_tg_premium
+
+
+def _v161_tg_premium():
+    res = _V161_ALERTAS_PREV()
+    if not isinstance(res, dict) or not isinstance(res.get("alerts"), list):
+        return res
+    agora, vistos = int(time.time()), {}
+    try:
+        vistos = {k: int(v) for k, v in (LEDGER.cache_get("tgpremium:vistos", 3 * 86400) or {}).items() if agora - int(v) < 3 * 86400}
+    except Exception as e:
+        log.debug(f"alertas vistos: {e}")
+    for a in res["alerts"]:
+        a["first_seen_ts"] = vistos.setdefault(a["id"], agora)
+        a["age_minutes"] = max(0, (agora - a["first_seen_ts"]) // 60)
+    try:
+        LEDGER.cache_set("tgpremium:vistos", vistos)
+    except Exception as e:
+        log.debug(f"alertas vistos: {e}")
+    conta = Counter(a["type"] for a in res["alerts"])
+    prox = (_v157_agenda() or [None])[0]
+    res.update(families={f: {"alerts": conta.get(f, 0), "fires_on": quando} for f, quando in _V161_FAMILIAS},
+               quiet=[f for f, _q in _V161_FAMILIAS if not conta.get(f)],
+               next_macro_event={k: prox[k] for k in ("event", "country", "date", "time", "hours_until")} if prox else None,
+               schema=["id", "ts", "type", "symbol", "side", "confidence", "price", "detail", "first_seen_ts", "age_minutes"])
+    return res
+
+
+_v4104_rebind("/tg-premium", _v161_tg_premium)
+_V157_CAMPOS["/tg-premium"] = "a=alerts,quiet,schema i=count,ts o=families s=note,version x=next_macro_event"
+
+
+# ─── robô de indexação não é cliente quente ──────────────────────────────────────────────────
+# Buscador e leitor de IA (ClaudeBot, GPTBot, Googlebot) leem a loja inteira em minutos: é visita boa para a busca, contada
+# em "quem indexa", e não um comprador provando o catálogo. Assistente que abre a página a pedido de alguém continua contando.
+_V161_LEITOR = re.compile(r"googlebot|google-inspectiontool|googleother|bingbot|bingpreview|duckduckbot|applebot|yandex|baiduspider|slurp|qwant|seznambot|naverbot|"
+                          r"yeti/|petalbot|bravebot|mojeekbot|kagibot|oai-searchbot|gptbot|perplexitybot|claudebot|claude-searchbot|anthropic-ai|ccbot|amazonbot|"
+                          r"meta-externalagent|facebookexternalhit|cohere-ai|youbot|diffbot|bytespider|[a-z][a-z0-9-]*bot/\d", re.I)
+_V161_UA_PREV = _demand_ua_ok
+
+
+def _demand_ua_ok(ua: str) -> bool:  # noqa: F811
+    return False if _V161_LEITOR.search(str(ua or "")) else _V161_UA_PREV(ua)
+
+
+# ─── Telegram: entre crases o texto sai como é ───────────────────────────────────────────────
+# Ali o Telegram não desfaz a barra de escape, e o nome de um programa ou de um caminho chegava com "\\_" no meio.
+_V161_TG_PREV, _V161_CRASE = TelegramBot.send, re.compile(r"`([^`\n]+)`")
+
+
+def _v161_tg_send(self, chat_id, text, parse_mode="Markdown", buttons=None):
+    if parse_mode == "Markdown":
+        text = _V161_CRASE.sub(lambda m: "`" + re.sub(r"\\([_*\[])", r"\1", m.group(1)) + "`", str(text))
+    return _V161_TG_PREV(self, chat_id, text, parse_mode=parse_mode, buttons=buttons)
+
+
+TelegramBot.send = _v161_tg_send
+
+
+# ─── /ecosystem-pulse: o que os agentes pediram e ninguém vende, e o que eles de fato compram ──
+def _v161_pedidos_sem_dono(dias=7, limite=15):
+    """Caminhos pedidos por três ou mais visitantes e que este nó não atende, com o que já existe de parecido."""
+    out = []
+    for b in _cortex_backlog(dias, 3, limite):
+        if b.get("requested_path"):
+            perto = b.get("closest_existing") or (b.get("similar_existing") or [None])[0]
+            out.append({"path": b["requested_path"], "requests": int(b.get("hits_7d") or 0), "distinct_addresses": int(b.get("distinct_ips") or 0),
+                        "closest_here": perto, "gap": not perto})
+    return out
+
+
+def _v161_compras_por_tema(dias=30):
+    """O que clientes pagaram aqui, por tema e sem identificar ninguém: tema com um comprador só fica fora."""
+    m = {}
+    with LEDGER._conn() as c:
+        linhas = c.execute("SELECT endpoint, amount, payer, source, tx_sig FROM revenue WHERE ts>?", (int(time.time()) - dias * 86400,)).fetchall()
+    for ep, valor, quem, origem, tx in linhas:
+        if ep not in BASE_PRICES or classify_payer(quem or "", origem or "", tx or "") != "organic":
+            continue
+        tema = "Prepaid plans" if ep in CREDIT_PLANS else _V160_GRUPOS.get((ENDPOINT_TAGS.get(ep) or ["Utility"])[0], "Utilities")
+        r = m.setdefault(tema, [0, set(), [], Counter()])
+        r[0] += 1
+        r[1].add(str(quem).lower())
+        r[2].append(float(valor or 0))
+        r[3][ep] += 1
+    return sorted(({"theme": t, "paid_calls": n, "distinct_buyers": len(q), "median_price_usd": round(_v161_mediana(v), 4), "top_products": [e for e, _n in cont.most_common(3)]}
+                   for t, (n, q, v, cont) in m.items() if len(q) >= 2), key=lambda x: (-x["distinct_buyers"], -x["paid_calls"]))
+
+
+def _v161_pulso():
+    d = dict(_V158_PULSE_PREV())
+    tot, rs = dict(d.get("totals") or {}), revenue_split(86400)
+    casa = int(rs.get("operator_tx") or 0) + int(rs.get("self_sweep_tx") or 0)
+    tot.update(paid_settlements_24h=int(rs.get("organic_tx") or 0), revenue_24h_usd=round(float(rs.get("organic_usdc") or 0), 4), operator_settlements_24h=casa)
+    d.update(totals=tot, unmet_demand_7d=_v161_pedidos_sem_dono(), bought_30d=_v161_compras_por_tema())
+    d["methodology"] = dict(d.get("methodology") or {}, paid_settlements="customers only; the operator's own purchases are counted apart",
+                            unmet_demand="paths this node does not serve, asked for by 3 or more distinct addresses in 7 days, scanners removed; gap = nothing similar here",
+                            bought="on-chain purchases by customers in 30 days, grouped by theme; a theme with a single buyer is left out")
+    return d
+
+
+def _v161_ecosystem_pulse():
+    d = _v158_fundo("pulso", 1800, _v161_pulso, espera=True)
+    return dict(d) if isinstance(d, dict) else _v157_sem_fonte("/ecosystem-pulse", "the traffic report is being rebuilt", 120)
+
+
+_h_ecosystem_pulse = _v161_ecosystem_pulse
+_v4104_rebind("/ecosystem-pulse", _v161_ecosystem_pulse)
+ENDPOINT_DESC["/ecosystem-pulse"] = ("Use when a builder decides which API to sell to AI agents next. Paths agents asked this node for and nobody serves here, what customers paid for in "
+                                     "30 days by theme and median price, most requested endpoints with a heat score, 7-day trends, distinct addresses and the share of monitoring "
+                                     "bots.")
+
+
+# ─── quantos produtos: uma conta só, a do que está à venda ───────────────────────────────────
+_V161_LIVE_PREV = _live_api_build
+
+
+def _live_api_build():  # noqa: F811
+    resp = _V161_LIVE_PREV()
+    try:
+        j = resp.get_json(silent=True)
+        if isinstance(j, dict) and "endpoints" in j:
+            j["endpoints"] = sum(1 for p in list(BASE_PRICES) if _sellable_now(p))
+            out = jsonify(j)
+            out.status_code = resp.status_code
+            return out
+    except Exception as e:
+        log.debug(f"/live contagem: {e}")
+    return resp
+
+
+# ─── vitrine da Coinbase: a resposta do facilitador guardada por produto ──────────────────────
+# Cada liquidação na Base volta com o que o Bazaar achou dos metadados. Guardada por produto, ela diz por que um item pago não
+# aparece na busca: recusado (e o motivo), aceito, ou resposta sem o bloco do Bazaar.
+_V161_EXT_PREV = _v4125_ext_log
+
+
+def _v4125_ext_log(value):  # noqa: F811
+    _V161_EXT_PREV(value)
+    try:
+        op = getattr(_V4842_FAC_CTX, "op", None) or {}
+        url = str(((op.get("payload") or {}).get("resource") or {}).get("url") or "")
+        ep = _v150_norm_path(urllib.parse.urlparse(url).path) if url else ""
+        if ep in BASE_PRICES:
+            estado, motivo = _v4125_ext_status(value)
+            marca = _v158_marca_borda({"paymentPayload": op.get("payload") or {}})
+            LEDGER.cache_set("bazaar:ep:" + ep, {"ts": int(time.time()), "status": estado, "reason": motivo[:200] or None,
+                                                 "short_metadata": bool(marca and LEDGER.cache_get(marca, 86400))})
+    except Exception as e:
+        log.debug(f"resposta do Bazaar por produto: {e}")
+
+
+_V161_PRODUTOS_PREV = _v150_products
+
+
+def _v150_products() -> dict:  # noqa: F811
+    rec = dict(_V161_PRODUTOS_PREV())
+    try:
+        with LEDGER._conn() as c:
+            est = {k[len("bazaar:ep:"):]: json.loads(v) for k, v in c.execute("SELECT key, value FROM cache WHERE key LIKE 'bazaar:ep:%'").fetchall()}
+        rec["items"] = [dict(i, bazaar=est[i["path"]]) if isinstance(i, dict) and i.get("path") in est else i for i in rec.get("items") or []]
+    except Exception as e:
+        log.debug(f"vitrine por produto: {e}")
+    return rec
+
+
+# ─── fatos que o agente não pode errar ───────────────────────────────────────────────────────
+def _v161_fatos() -> dict:
+    """Endereço oficial, quem é da casa e quanto custa manter a vitrine: o que não se deduz dos números do dia."""
+    rodada = [float(get_dynamic_price(p)) for p in BASE_PRICES if p not in CREDIT_PLANS and _sellable_now(p) and float(get_dynamic_price(p)) <= 0.5]
+    return {"public_url": _public_base(), "circle_form": _public_base() + "/circle-listing", "house_wallets": len(_self_pay_wallets()),
+            "indexing": {"every_days": 30, "products": len(rodada), "round_usdc": round(sum(rodada), 2), "paid_to": "the operator's own receiving wallet",
+                         "real_cost": "facilitator fee only: 1,000 settlements a month free, then $0.001 each"},
+            "charge_guard": dict(_V161_STATS)}
+
+
+_V161_FOTO_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    snap = _V161_FOTO_PREV()
+    try:
+        snap["facts"] = _v161_fatos()
+    except Exception as e:
+        log.debug(f"fatos da foto: {e}")
+    return snap
+
+
+# ─── amostras guardadas no formato anterior ──────────────────────────────────────────────────
+_V161_FORMATO = ("/event-playbook", "/tg-premium", "/ecosystem-pulse", "/global-rates")
+for _x161 in _V161_FORMATO:
+    if _x161 in _V157_CAMPOS:
+        ENDPOINT_RESPONSE_SCHEMAS[_x161] = {"type": "object", "additionalProperties": True, "properties": {
+            n: ({"type": _V157_TIPO[b[0]]} if b[0] in _V157_TIPO else {}) for b in _V157_CAMPOS[_x161].split() for n in b[2:].split(",")}}
+
+
+def _v161_limpar_amostras():
+    try:
+        if LEDGER.cache_get("v161:amostras", 3650 * 86400):
+            return
+        c = _preview_db()
+        try:
+            for p in _V161_FORMATO:
+                c.execute("DELETE FROM preview_cache WHERE path=? OR path LIKE ?", (p, p + "?%"))
+            c.commit()
+        finally:
+            c.close()
+        with LEDGER.lock, LEDGER._conn() as cn:
+            cn.executemany("DELETE FROM cache WHERE key=?", [("exemplo:" + p,) for p in _V161_FORMATO])
+        LEDGER.cache_set("v161:amostras", {"ts": int(time.time())})
+    except Exception as e:
+        log.debug(f"amostras guardadas: {type(e).__name__}: {str(e)[:100]}")
+
+
+_v161_limpar_amostras()
+
+
+# ─── /x402-watch: endereço que não dá para vigiar é recusado sem cobrar ──────────────────────
+_V161_PPC_PREV = _preflight_param_check
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    ruim = _V161_PPC_PREV(path, check_required)
+    if ruim is not None or path != "/x402-watch":
+        return ruim
+    url, aviso = _v157_arg("url", limite=600), _v157_arg("webhook", limite=600)
+    if url:
+        h = (urllib.parse.urlparse(url).hostname or "").lower()
+        if h in _WATCH_DOC_HOSTS or any(h.endswith("." + d) for d in _WATCH_DOC_HOSTS):
+            return _v157_parametro(path, "url", url, "That is a documentation domain. Pass the real x402 endpoint you want watched.")
+        if not _watch_url_ok(url):
+            return _v157_parametro(path, "url", url, "This address does not resolve to a public http or https host, so it cannot be watched.")
+    if aviso and not _watch_url_ok(aviso):
+        return _v157_parametro(path, "webhook", aviso, "The webhook must be a public http or https URL.")
+    return None
+
+
+# ─── produtos de análise escritos pelo modelo mais capaz da mesma chave ──────────────────────
+# Quem paga cinco centavos ou mais por uma análise recebe o texto do modelo forte da Groq, com raciocínio (perto de um centavo por
+# resposta). Chamada barata, amostra grátis e conversa do painel seguem no modelo rápido; a entrega ao agente do operador tem um teto por dia. O forte só entra quando a chave o lista; qualquer recusa dele volta
+# para o caminho comum na mesma chamada, e ele descansa um tempo até a próxima tentativa.
+_V161_FORTE = os.environ.get("GROQ_MODEL_PREMIUM", "qwen/qwen3.8-27b").strip()
+_V161_FORTE_MIN = _v157_num(os.environ.get("PREMIUM_AI_MIN_USD")) or 0.05
+_V161_FORTE_FOLGA = max(0, _v4133_env_int("PREMIUM_AI_THINK_TOKENS", 2600))
+_V161_FORTE_CASA = max(0, _v4133_env_int("PREMIUM_AI_HOUSE_PER_DAY", 24)) / 4.0         # por worker
+_V161_FORTE_EST = {"casa_dia": 0, "casa_n": 0, "ok": 0, "failed": 0, "resting_until": 0.0, "last_error": "", "last_s": 0.0}
+_V161_TL = threading.local()
+_V161_ENTREGA2_PREV = _v4104_call
+
+
+def _v4104_call(fn, path: str = "", quiet: bool = False):  # noqa: F811
+    fora = getattr(_V161_TL, "produto", "")
+    if path in BASE_PRICES and not fora:
+        _V161_TL.produto = path                      # vale o produto que foi comprado, não a peça que ele usa por dentro
+    try:
+        return _V161_ENTREGA2_PREV(fn, path, quiet)
+    finally:
+        _V161_TL.produto = fora
+
+
+_V161_ENTREGAR_PREV = _v157_entregar
+
+
+def _v157_entregar(ep, args, com_ia=False):  # noqa: F811
+    _V161_TL.casa = bool(com_ia)
+    try:
+        return _V161_ENTREGAR_PREV(ep, args, com_ia)
+    finally:
+        _V161_TL.casa = False
+
+
+def _v161_quer_forte() -> bool:
+    """Esta chamada de IA é de um produto de análise que alguém está pagando (ou de uma entrega ao agente do operador)?"""
+    p = getattr(_V161_TL, "produto", "")
+    if not p or not GROQ_KEY or _V161_FORTE in ("", "0") or time.time() < _V161_FORTE_EST["resting_until"] or float(get_dynamic_price(p)) < _V161_FORTE_MIN:
+        return False
+    from flask import g as _g, has_request_context as _hrc
+    if not _hrc() or not (getattr(_g, "losbeto_payer", "") or getattr(_V161_TL, "casa", False)):
+        return False
+    if not _V142_GROQ["ids"]:
+        groq_model()
+    if _V161_FORTE not in _V142_GROQ["ids"]:
+        return False
+    if not getattr(_g, "losbeto_payer", ""):
+        hoje = int(time.time() // 86400)
+        if _V161_FORTE_EST["casa_dia"] != hoje:
+            _V161_FORTE_EST.update(casa_dia=hoje, casa_n=0)
+        if _V161_FORTE_EST["casa_n"] >= _V161_FORTE_CASA:
+            return False
+        _V161_FORTE_EST["casa_n"] += 1
+    return True
+
+
+def _v161_descansar(segundos, motivo):
+    _V161_FORTE_EST.update(failed=_V161_FORTE_EST["failed"] + 1, resting_until=time.time() + segundos, last_error=str(motivo)[:160])
+    log.info(f"🧠 {_V161_FORTE}: {str(motivo)[:120]} — a resposta sai pelo modelo comum; tento de novo em {segundos / 60:.0f} min")
+
+
+def _v161_pensar(prompt, max_tokens, temperature) -> str:
+    """Resposta do modelo forte, ou '' (e quem chamou segue pelo caminho comum)."""
+    t0 = time.time()
+    corpo = {"model": _V161_FORTE, "messages": [{"role": "user", "content": prompt}], "max_tokens": max(int(max_tokens), 512) + _V161_FORTE_FOLGA,
+             "temperature": temperature, "reasoning_format": "hidden"}
+    try:
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}, json=corpo, timeout=(5, 14))
+        if r.status_code == 400 and "reasoning_format" in r.text:
+            corpo.pop("reasoning_format")
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}, json=corpo, timeout=(5, 14))
+        if not r.ok:
+            espera = _v157_num((r.headers or {}).get("retry-after")) or 60.0
+            _v161_descansar(min(espera, 3600.0) if r.status_code == 429 else 120.0 if r.status_code >= 500 else 6 * 3600.0, f"HTTP {r.status_code}: {r.text[:120]}")
+            return ""
+        escolha = (r.json().get("choices") or [{}])[0]
+        texto = re.sub(r"(?s)^.*?</think>", "", str((escolha.get("message") or {}).get("content") or "")).strip()
+        if len(texto) < 40 or "<think>" in texto or escolha.get("finish_reason") == "length":
+            _v161_descansar(300.0, "resposta incompleta")
+            return ""
+    except (requests.exceptions.RequestException, ValueError, KeyError, IndexError, AttributeError) as e:
+        _v161_descansar(120.0, f"{type(e).__name__}: {str(e)[:100]}")
+        return ""
+    _V161_FORTE_EST.update(ok=_V161_FORTE_EST["ok"] + 1, last_s=round(time.time() - t0, 2))
+    return texto
+
+
+_V161_ASK_PREV = LLM.ask
+
+
+def _v161_ask(prompt: str, max_tokens=512, temperature=0.4, cache=True, order=None) -> str:
+    if order is None and _v161_quer_forte():
+        inteiro = prompt + (LLM_ENGLISH_SUFFIX if LLM_FORCE_ENGLISH and "Respond ONLY in" not in prompt else "")
+        chave = hashlib.sha256(f"forte|{inteiro}|{max_tokens}|{temperature}".encode()).hexdigest()
+        texto = (LLM._cache_get(chave) if cache else None) or _v161_pensar(inteiro, max_tokens, temperature)
+        if texto:
+            if cache:
+                LLM._cache_put(chave, texto)
+            return texto
+    return _V161_ASK_PREV(prompt, max_tokens=max_tokens, temperature=temperature, cache=cache, order=order)
+
+
+LLM.ask = staticmethod(_v161_ask)
+_V161_FATOS_PREV = _v161_fatos
+
+
+def _v161_fatos() -> dict:  # noqa: F811
+    e = _V161_FORTE_EST
+    return dict(_V161_FATOS_PREV(), premium_ai={"model": _V161_FORTE or None, "listed_by_key": _V161_FORTE in _V142_GROQ["ids"], "from_price_usd": _V161_FORTE_MIN, "ok": e["ok"],
+                                                "failed": e["failed"], "last_error": e["last_error"] or None, "last_s": e["last_s"], "default_model": groq_model() if GROQ_KEY else None})
 
 
 def _v4885_tail_check(path=None):
@@ -67371,4 +67919,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.160.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.161.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
