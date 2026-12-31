@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.162.0-RELAY.
+Current release: 48.163.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.162.0-RELAY"
+VERSION = "48.163.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -68737,6 +68737,86 @@ if "v162_agent_checkout" not in app.view_functions:
     app.add_url_rule("/ops/agent/checkout", "v162_agent_checkout", _v162_ensaio_view, methods=["GET", "POST"])
 
 
+# ─── OpenAPI no tamanho que os leitores aceitam ───────────────────────────────────────────────
+# Verificadores e catálogos leem até 256 KB por documento: acima disso o JSON chega cortado e conta como ausente. O documento sai
+# sem espaços e, se passar do teto, encolhe por etapas até caber: o aviso repetido em cada operação (o texto inteiro está em
+# info.x-guidance), o resumo que repete a descrição, o detalhe do formato de saída e, por fim, o tamanho da descrição. Caminho,
+# preço, parâmetros, segurança e forma de pagamento ficam sempre.
+_V163_TETO = 240_000
+
+
+def _v163_json(doc) -> bytes:
+    return json.dumps(doc, sort_keys=True, default=str, separators=(",", ":")).encode()
+
+
+def _v163_sem_aviso(op):
+    if isinstance(op.get("x-x402-details"), dict):
+        op["x-x402-details"].pop("credits", None)
+
+
+def _v163_resumo_curto(op):
+    texto = str(op.get("summary") or "")
+    if len(texto) > 90:
+        op["summary"] = _cap500(texto, 90)
+
+
+def _v163_saidas(op):
+    for resposta in (op.get("responses") or {}).values():
+        for tipo in ((resposta or {}).get("content") or {}).values():
+            esquema = (tipo or {}).get("schema")
+            if isinstance(esquema, dict) and isinstance(esquema.get("properties"), dict):
+                yield esquema
+
+
+def _v163_saida_rasa(op):
+    for esquema in _v163_saidas(op):
+        esquema["properties"] = {nome: {"type": v["type"]} if isinstance(v, dict) and v.get("type") else {}
+                                 for nome, v in esquema["properties"].items()}
+
+
+def _v163_saida_minima(op):
+    for esquema in _v163_saidas(op):
+        esquema.pop("properties")
+
+
+def _v163_descricao_curta(op):
+    if len(str(op.get("description") or "")) > 200:
+        op["description"] = _v157_frases(str(op["description"]), 200)
+
+
+def _v163_openapi(pronto) -> bytes:
+    """O documento pronto para envio, dentro do teto."""
+    corpo = _v163_json(pronto.get_json() if isinstance(pronto, Response) else pronto)
+    for etapa in (_v163_sem_aviso, _v163_resumo_curto, _v163_saida_rasa, _v163_saida_minima, _v163_descricao_curta):
+        if len(corpo) <= _V163_TETO:
+            break
+        doc = json.loads(corpo)
+        for operacoes in (doc.get("paths") or {}).values():
+            for op in (operacoes or {}).values():
+                if isinstance(op, dict):
+                    etapa(op)
+        corpo = _v163_json(doc)
+    if len(corpo) > _V163_TETO:
+        log.warning(f"openapi: {len(corpo)} bytes, acima do teto de {_V163_TETO}")
+    return corpo
+
+
+_V163_SPEC_PREV = _spec_with_etag
+
+
+def _spec_with_etag(key: str, builder):  # noqa: F811
+    try:
+        corpo = _cached_spec(key + ":envio", lambda: _v163_openapi(builder()))
+    except Exception as e:
+        log.warning(f"openapi: envio no formato original ({type(e).__name__}: {str(e)[:80]})")
+        return _V163_SPEC_PREV(key, builder)
+    etag = '"%s"' % hashlib.sha256(corpo).hexdigest()[:16]
+    cabecalhos = {"ETag": etag, "Cache-Control": "public, max-age=300"}
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304, headers=cabecalhos)
+    return Response(corpo, mimetype="application/json", headers=cabecalhos)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -68762,4 +68842,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.162.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.163.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
