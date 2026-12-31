@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.161.0-RELAY.
+Current release: 48.162.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.161.0-RELAY"
+VERSION = "48.162.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -67894,6 +67894,849 @@ def _v161_fatos() -> dict:  # noqa: F811
                                                 "failed": e["failed"], "last_error": e["last_error"] or None, "last_s": e["last_s"], "default_model": groq_model() if GROQ_KEY else None})
 
 
+# ─── parâmetro obrigatório declarado é conferido de graça, sem pagamento ─────────────────────
+# Um produto novo declara os parâmetros numa tabela só; a conferência grátis e o exemplo da carteira da casa leem a mesma tabela.
+_V162_NOVO_PREV, _V162_PPC_PREV = _v157_produto_novo, _preflight_param_check
+
+
+def _v162_obrigatorios(path) -> bool:
+    """Registra os parâmetros obrigatórios do produto na conferência grátis, feita sem cobrar nada."""
+    nomes = [(n, None, str(e)) for n, e, k, _t, _o in _V157_PARAMS.get(path) or () if k == "*" and str(e)]
+    if not nomes or path in _PARAM_REQUIRED:
+        return False
+    _PARAM_REQUIRED[path] = [[x] for x in nomes]
+    return True
+
+
+def _v157_produto_novo(path, fn, preco, texto, params=(), campos="", tags=("Data",)):  # noqa: F811
+    global _V159_FORMATO
+    entrou = _V162_NOVO_PREV(path, fn, preco, texto, params, campos, tags)
+    if entrou:
+        _v162_obrigatorios(_v150_norm_path(path))
+        _V159_FORMATO = _V159_FORMATO + (_v150_norm_path(path),)       # e a vitrine ganha um exemplo da entrega logo depois da partida
+    return entrou
+
+
+# Produtos da fábrica já no catálogo. Os outros que declaram obrigatório têm conferência própria ou um valor padrão que funciona.
+for _x162 in [p for p in _V157_PARAMS if "_fab_" + p.strip("/").replace("-", "_") in globals()]:
+    _v162_obrigatorios(_x162)
+    _V159_FORMATO = _V159_FORMATO + ((_x162,) if _x162 not in _V159_FORMATO else ())
+
+
+def _preflight_param_check(path: str, check_required: bool = False):  # noqa: F811
+    """Com mais de um parâmetro obrigatório, a carteira da casa recebe o exemplo de cada um."""
+    ruim = _V162_PPC_PREV(path, check_required)
+    for _ in range(4):
+        exemplos = ruim[0].get("valid_examples") if ruim and check_required and isinstance(ruim[0], dict) and ruim[0].get("error") == "missing_param" else None
+        if not isinstance(exemplos, dict) or not exemplos or not _is_house_payer(_v158_pagador(_pay_sig())):
+            break
+        from flask import g as _g
+        from werkzeug.datastructures import ImmutableMultiDict, MultiDict
+        args = MultiDict(request.args)
+        nome, valor = next(iter(exemplos.items()))
+        args[nome] = str(valor)
+        request.__dict__["args"] = ImmutableMultiDict(args)
+        _g._v158_exemplo = True
+        ruim = _V162_PPC_PREV(path, check_required)
+    if ruim and check_required and _pay_sig():
+        _v162_recusa_anotar(path, ruim)
+    return ruim
+
+
+# ─── compra que chegou com pagamento anexado e foi recusada ──────────────────────────────────
+# Nada foi cobrado, mas alguém quis pagar e saiu sem o produto. O agente do operador vê o produto, o motivo, quantas vezes e os nomes
+# dos parâmetros enviados; carteira e valores não são guardados, só se era da casa ou de cliente.
+_V162_RECUSA_PREV, _V162_PFU_PREV = _v158_recusa, _preflight_unavailable
+
+
+def _v162_recusa_anotar(path, recusa):
+    from flask import g as _g
+    try:
+        corpo, cod = recusa[0], int(recusa[1])
+        if getattr(_g, "_v162_recusada", False) or path not in BASE_PRICES or not isinstance(corpo, dict) or _v4132_pay_header_garbage():
+            return
+        _g._v162_recusada = True
+        motivo = re.sub(r"[^a-z0-9_\-]", "", str(corpo.get("error") or "refused").lower())[:40] or "refused"
+        quem = "house" if _is_house_payer(_v158_pagador(_pay_sig())) else "clients"
+        fontes = "; ".join(str(x) for x in (corpo.get("upstreams_failed") or [])[:3]) if isinstance(corpo.get("upstreams_failed"), list) else ""
+        detalhe = fontes or str(corpo.get("detail") or corpo.get("params") or corpo.get("param") or "")
+        chave, agora = f"recusa:{path}:{motivo}", int(time.time())
+        r = LEDGER.cache_get(chave, 86400) or {}
+        nomes = sorted(set(r.get("sent") or []) | {re.sub(r"[^A-Za-z0-9_\-]", "", str(k))[:30] for k in request.args})[:8]
+        LEDGER.cache_set(chave, {"path": path, "error": motivo, "status": cod, "detail": detalhe[:200], "sent": nomes, "first_ts": r.get("first_ts") or agora, "last_ts": agora,
+                                 "house": int(r.get("house") or 0) + (quem == "house"), "clients": int(r.get("clients") or 0) + (quem == "clients")})
+    except Exception as e:
+        log.debug(f"recusa de {path}: {e}")
+
+
+def _v158_recusa(path, recusa, t0, ip):  # noqa: F811
+    _v162_recusa_anotar(path, recusa)
+    return _V162_RECUSA_PREV(path, recusa, t0, ip)
+
+
+def _preflight_unavailable(path: str):  # noqa: F811
+    fora = _V162_PFU_PREV(path)
+    if fora is not None and _pay_sig():
+        _v162_recusa_anotar(path, fora)
+    return fora
+
+
+def _v162_recusas() -> list:
+    """Compras recusadas nas últimas 24 h, por produto e motivo; as de cliente primeiro."""
+    corte, out = int(time.time()) - 86400, []
+    with LEDGER._conn() as c:
+        for (v,) in c.execute("SELECT value FROM cache WHERE key>='recusa:' AND key<'recusa;'").fetchall():
+            try:
+                r = json.loads(v)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(r, dict) and int(r.get("last_ts") or 0) >= corte:
+                out.append(r)
+    return sorted(out, key=lambda r: (-int(r.get("clients") or 0), -int(r.get("house") or 0), str(r.get("path"))))[:15]
+
+
+# ─── versões dos pacotes Python no ar ────────────────────────────────────────────────────────
+# O agente do operador confere esta lista contra as falhas conhecidas (OSV e CISA KEV) e troca só o que tem correção publicada.
+def _v162_pacotes() -> dict:
+    try:
+        from importlib import metadata as _md
+        return {str(d.metadata["Name"]).lower().replace("_", "-"): str(d.version) for d in _md.distributions() if d.metadata and d.metadata["Name"] and d.version}
+    except Exception as e:
+        log.debug(f"pacotes: {e}")
+        return {}
+
+
+_V162_PACOTES = _v162_pacotes()
+
+
+# ─── /global-rates: segunda fonte para os seis bancos ────────────────────────────────────────
+# Quando a consulta do BIS não responde, o Japão, a China e a Rússia não têm leitura direta aqui. A mesma série do BIS é republicada
+# toda semana num arquivo pequeno e público; ela cobre o que faltar, com a data da observação e a origem escritas.
+_V162_TAXAS_BASE = _V161_TAXAS_PREV
+_V162_TAXAS_COPIA = "https://raw.githubusercontent.com/datasets/central-bank-policy-rates/main/data/latest.csv"
+_V162_TAXAS_FONTE = "BIS WS_CBPOL daily, weekly public copy (github.com/datasets/central-bank-policy-rates)"
+
+
+def _v162_taxas_copia() -> dict:
+    """{país: {"rate", "as_of"}} da cópia semanal; só entra observação recente."""
+    def ler():
+        import csv as _csv
+        import io as _io
+        try:
+            r = requests.get(_V162_TAXAS_COPIA, timeout=6, headers=_V157_UA)
+        except requests.exceptions.RequestException as e:
+            raise _V157Fora(f"BIS weekly copy: {type(e).__name__}") from None
+        if r.status_code != 200:
+            raise _V157Fora(f"BIS weekly copy: HTTP {r.status_code}")
+        out, limite = {}, time.strftime("%Y-%m-%d", time.gmtime(time.time() - (_V161_TAXAS_DIAS + 10) * 86400))
+        for linha in _csv.DictReader(_io.StringIO(r.text)):
+            taxa, dia = _v157_num(linha.get("rate")), str(linha.get("date") or "")
+            if linha.get("country_code") in _V161_TAXAS_NOMES and taxa is not None and -5 <= taxa <= 500 and re.fullmatch(r"\d{4}-\d\d-\d\d", dia) and dia >= limite:
+                out[linha["country_code"]] = {"rate": taxa, "as_of": dia}
+        if not out:
+            raise _V157Fora("BIS weekly copy: no recent observation")
+        return out
+    return _v157_cache("taxas:copia", 12 * 3600, ler)
+
+
+def _V161_TAXAS_PREV():  # noqa: F811
+    res = _V162_TAXAS_BASE()
+    d = dict(res) if isinstance(res, dict) else {}
+    taxas = {a: r for a, r in (d.get("rates") or {}).items() if isinstance(r, dict)}
+    faltam = [a for a in _V161_TAXAS_NOMES if a not in taxas or taxas[a].get("cache")]
+    if not set(faltam) - {"BR"}:
+        return res                                       # a Selic que falta é lida direto no Banco Central, na camada de cima
+    erros = dict(d.get("source_errors") or (res[0].get("detail") if isinstance(res, tuple) and isinstance(res[0], dict) and isinstance(res[0].get("detail"), dict) else None) or {})
+    try:
+        copia = _v162_taxas_copia()
+    except _V157Fora as e:
+        copia, erros["bis_copy"] = {}, str(e)[:120]
+    selic = (_bcb_last(432) or {}) if "BR" in faltam else {}
+    if _v157_num(selic.get("value")) is not None and not selic.get("stale"):
+        faltam.remove("BR")
+        taxas["BR"] = {"bank": _V161_TAXAS_NOMES["BR"], "policy_rate_pct": float(selic["value"]), "as_of": "-".join(reversed(str(selic.get("date") or "").split("/"))) or None,
+                       "source": "BCB SGS 432, Selic target (official direct fallback)"}
+    usados = []
+    for a in faltam:
+        c = copia.get(a)
+        if c and str(c["as_of"]) >= str((taxas.get(a) or {}).get("as_of") or ""):
+            taxas[a] = {"bank": _V161_TAXAS_NOMES[a], "policy_rate_pct": c["rate"], "as_of": c["as_of"], "source": _V162_TAXAS_FONTE}
+            usados.append(a)
+    if erros and _v4126_quiet_ok("taxas:fontes", 6 * 3600):
+        log.info(f"/global-rates: {'; '.join(f'{k}: {v}' for k, v in list(erros.items())[:4])} — da cópia semanal: {', '.join(usados) or 'nada'}")
+    if not taxas:
+        return res
+    return dict(d, rates=taxas, source_errors=erros or None)
+
+
+# ─── modelo forte dentro do limite da chave ──────────────────────────────────────────────────
+# A Groq soma a pergunta e o teto da resposta contra um limite de tokens por minuto. A recusa diz o limite e quanto foi pedido:
+# com isso a mesma chamada sai de novo no tamanho que cabe, e as seguintes já nascem do tamanho certo.
+_V162_IA = {"limite": 0, "chars_por_token": 3.4, "ajustadas": 0, "grandes": 0, "dia": 0, "interno": 0}
+_V162_IA_INTERNO = max(0, _v4133_env_int("GROQ_INTERNAL_TOKENS_DAY", 80000)) / 4.0           # por worker
+_V162_IA_PENSA = 1200                                                                        # menos que isso, ele não termina o raciocínio
+_V162_LIMITE_RE = re.compile(r"Limit (\d+)(?:, Used (\d+))?, Requested (\d+)")
+_V162_ESPERA_RE = re.compile(r"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)(m?)s)?", re.I)
+
+
+def _v162_espera(r) -> float:
+    """Segundos até a cota voltar: do cabeçalho, ou do texto da recusa."""
+    v = _v157_num((r.headers or {}).get("retry-after"))
+    if v:
+        return max(1.0, v)
+    m = _V162_ESPERA_RE.search(r.text or "")
+    if not m or not any(m.group(i) for i in (1, 2, 3)):
+        return 60.0
+    return max(1.0, int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0) / (1000.0 if m.group(4) else 1.0))
+
+
+def _v161_pensar(prompt, max_tokens, temperature) -> str:  # noqa: F811
+    """Resposta do modelo forte, ou '' (e quem chamou segue pelo caminho comum)."""
+    t0, resposta = time.time(), max(int(max_tokens), 512)
+    entrada = int(len(prompt) / _V162_IA["chars_por_token"]) + 40
+    teto = resposta + _V161_FORTE_FOLGA
+    if _V162_IA["limite"]:
+        teto = min(teto, int(_V162_IA["limite"] - entrada - 80))
+        if teto < resposta + _V162_IA_PENSA:
+            _V162_IA["grandes"] += 1
+            return ""                                    # pergunta grande para esta chave: o modelo comum responde, sem descanso
+    corpo = {"model": _V161_FORTE, "messages": [{"role": "user", "content": prompt}], "max_tokens": teto, "temperature": temperature, "reasoning_format": "hidden"}
+    cab = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
+    try:
+        for _tentativa in range(3):
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=cab, json=corpo, timeout=(5, 14))
+            if r.ok:
+                break
+            texto = re.sub(r"org_\w+", "org", r.text or "")
+            if r.status_code == 400 and "reasoning_format" in texto and "reasoning_format" in corpo:
+                corpo.pop("reasoning_format")
+                continue
+            m = _V162_LIMITE_RE.search(texto)
+            if r.status_code in (413, 429) and m and "too large" in texto.lower():
+                limite, real = int(m.group(1)), int(m.group(3)) - corpo["max_tokens"]
+                if real > 0:
+                    _V162_IA["chars_por_token"] = max(1.5, min(6.0, len(prompt) / real))
+                    entrada = real
+                _V162_IA["limite"], cabe = limite, limite - entrada - 80
+                if resposta + _V162_IA_PENSA <= cabe < corpo["max_tokens"]:
+                    corpo["max_tokens"] = cabe
+                    _V162_IA["ajustadas"] += 1
+                    continue
+                _V162_IA["grandes"] += 1
+                return ""
+            _v161_descansar(min(_v162_espera(r), 3600.0) if r.status_code == 429 else 120.0 if r.status_code >= 500 else 6 * 3600.0, f"HTTP {r.status_code}: {texto[:260]}")
+            return ""
+        else:
+            return ""
+        escolha = (r.json().get("choices") or [{}])[0]
+        texto = re.sub(r"(?s)^.*?</think>", "", str((escolha.get("message") or {}).get("content") or "")).strip()
+        if len(texto) < 40 or "<think>" in texto or escolha.get("finish_reason") == "length":
+            _v161_descansar(120.0, "resposta incompleta")
+            return ""
+    except (requests.exceptions.RequestException, ValueError, KeyError, IndexError, AttributeError) as e:
+        _v161_descansar(120.0, f"{type(e).__name__}: {str(e)[:100]}")
+        return ""
+    _V161_FORTE_EST.update(ok=_V161_FORTE_EST["ok"] + 1, last_s=round(time.time() - t0, 2))
+    return texto
+
+
+# ─── a cota da chave é primeiro de quem paga ─────────────────────────────────────────────────
+_V162_QUER_PREV, _V162_GROQ_PREV, _V162_CORPO_PREV = _v161_quer_forte, groq_model, _groq_payload
+
+
+def _v162_cliente_pagando() -> bool:
+    from flask import g as _g, has_request_context as _hrc
+    quem = str(getattr(_g, "losbeto_payer", "") or "") if _hrc() else ""
+    return bool(quem) and not _is_house_payer(quem)
+
+
+def _v161_quer_forte() -> bool:  # noqa: F811
+    """Compra da própria casa divide o teto diário das entregas ao agente; não gasta a cota dos clientes."""
+    from flask import g as _g, has_request_context as _hrc
+    quem = str(getattr(_g, "losbeto_payer", "") or "") if _hrc() else ""
+    if not quem or not _is_house_payer(quem):
+        return _V162_QUER_PREV()
+    casa = getattr(_V161_TL, "casa", False)
+    _g.losbeto_payer, _V161_TL.casa = "", True
+    try:
+        return _V162_QUER_PREV()
+    finally:
+        _g.losbeto_payer, _V161_TL.casa = quem, casa
+
+
+def groq_model() -> str:  # noqa: F811
+    """Trabalho interno (amostras, planejador, conversa) usa o modelo grande até a parte dele do dia; depois, o menor da mesma família."""
+    m, hoje = _V162_GROQ_PREV(), int(time.time() // 86400)
+    if _V162_IA["dia"] != hoje:
+        _V162_IA.update(dia=hoje, interno=0)
+    if os.environ.get("GROQ_MODEL", "").strip() or "gpt-oss-120b" not in m or _V162_IA["interno"] < _V162_IA_INTERNO or _v162_cliente_pagando():
+        return m
+    return next((i for i in _V142_GROQ["ids"] if "gpt-oss-20b" in i and float(_V142_GROQ["cool"].get(i, 0)) <= time.time()), m)
+
+
+def _groq_payload(modelo: str, prompt: str, max_tokens: int, temperature: float) -> dict:  # noqa: F811
+    if "gpt-oss-120b" in str(modelo) and not _v162_cliente_pagando():
+        _V162_IA["interno"] += int(len(prompt) / 3.4) + 400
+    return _V162_CORPO_PREV(modelo, prompt, max_tokens, temperature)
+
+
+# ─── resumo por produto: hora fechada é contada uma vez ──────────────────────────────────────
+# A janela de 24 h anda, mas 22 horas dela já não mudam. Elas ficam guardadas por hora; cada renovação lê do disco só a hora da
+# ponta antiga, a que acabou de fechar e a atual.
+_V162_TIPOS = {"preview": "previews_24h", "probe": "probes_24h", "paid": "paid_24h"}
+_V162_CONTAGEM_CHAVE = "contagem:horas"
+
+
+def _v162_contar(c, ini, fim) -> dict:
+    """{produto: {campo: n}} dos pedidos e desafios entre dois instantes."""
+    out = {}
+    for ep, kind, n in c.execute("SELECT endpoint, kind, COUNT(*) FROM requests WHERE kind IN ('preview','probe','paid') AND ts>? AND ts<=? GROUP BY endpoint, kind",
+                                 (ini, fim)).fetchall():
+        out.setdefault(ep, {})[_V162_TIPOS[kind]] = int(n)
+    for ep, n in c.execute("SELECT endpoint, COUNT(*) FROM payment_challenges WHERE ts>? AND ts<=? GROUP BY endpoint", (ini, fim)).fetchall():
+        out.setdefault(ep, {})["challenges_24h"] = int(n)
+    return out
+
+
+def _v162_contagem_24h(agora=None) -> dict:
+    """O mesmo que contar as últimas 24 horas de uma vez, lendo só o que ainda não estava contado."""
+    agora = int(agora or time.time())
+    ini, hora = agora - 86400, 3600
+    try:
+        g = LEDGER.cache_get(_V162_CONTAGEM_CHAVE, 2 * 86400) or {}
+        guardadas = dict(g.get("h") or {}) if g.get("v") == 1 else {}
+    except Exception:
+        guardadas = {}
+    primeira, ultima = ini // hora + 1, (agora - 120) // hora          # horas inteiras já fechadas há 2 min, para o pedido que ainda está sendo gravado
+    novas, partes = {}, []
+    with LEDGER._conn() as c:
+        for h in range(primeira, ultima):
+            k = str(h)
+            novas[k] = guardadas.get(k)
+            if novas[k] is None:
+                novas[k] = _v162_contar(c, h * hora - 1, (h + 1) * hora - 1)
+            partes.append(novas[k])
+        partes.append(_v162_contar(c, ini, min(primeira * hora - 1, agora)))
+        partes.append(_v162_contar(c, max(ultima, primeira) * hora - 1, agora))
+    if set(novas) != set(guardadas):
+        try:
+            LEDGER.cache_set(_V162_CONTAGEM_CHAVE, {"v": 1, "h": novas})
+        except Exception as e:
+            log.debug(f"contagem por hora: {e}")
+    total = {}
+    for p in partes:
+        for ep, campos in p.items():
+            d = total.setdefault(ep, {})
+            for k, n in campos.items():
+                d[k] = d.get(k, 0) + n
+    return total
+
+
+def _V155_PRODUCTS_PREV() -> dict:  # noqa: F811
+    """Vendas de 30 dias e procura de 24 h de cada produto à venda."""
+    agora = int(time.time())
+    try:
+        rec = LEDGER.cache_get("agent:products:v150", 300)
+        if isinstance(rec, dict) and rec.get("v") == VERSION and isinstance(rec.get("items"), list):
+            return rec
+    except Exception:
+        pass
+    vazio = {"organic_tx_7d": 0, "organic_usdc_7d": 0.0, "operator_tx_7d": 0, "organic_tx_30d": 0, "challenges_24h": 0, "previews_24h": 0, "probes_24h": 0, "paid_24h": 0}
+    porp = {}
+    try:
+        with LEDGER._conn() as c:
+            vendas = c.execute("SELECT endpoint, ts, amount, payer, source, tx_sig FROM revenue WHERE ts>?", (agora - 30 * 86400,)).fetchall()
+        for ep, ts, valor, pagador, origem, tx in vendas:
+            tipo, d = classify_payer(pagador or "", origem or "", tx or ""), porp.setdefault(ep, dict(vazio))
+            semana = agora - int(ts or 0) <= 7 * 86400
+            if tipo == "organic":
+                d["organic_tx_30d"] += 1
+                if semana:
+                    d["organic_tx_7d"] += 1
+                    d["organic_usdc_7d"] += float(valor or 0)
+            elif tipo not in ("self-sweep", "unattributed") and semana:
+                d["operator_tx_7d"] += 1
+        for ep, campos in _v162_contagem_24h(agora).items():
+            porp.setdefault(ep, dict(vazio)).update(campos)
+    except Exception as e:
+        return {"error": str(e)[:120], "items": [], "ts": agora, "v": VERSION}
+    itens = []
+    for p in BASE_PRICES:
+        d = dict(porp.get(p) or vazio, path=p)
+        d["organic_usdc_7d"] = round(d["organic_usdc_7d"], 6)
+        try:
+            d["price_usdc"], d["sellable"] = round(float(get_dynamic_price(p)), 6), bool(_sellable_now(p))
+        except Exception:
+            d["price_usdc"], d["sellable"] = None, None
+        itens.append(d)
+    itens.sort(key=lambda d: (-d["organic_usdc_7d"], -d["organic_tx_30d"], -d["challenges_24h"], d["path"]))
+    rec = {"ts": agora, "v": VERSION, "items": itens, "n": len(itens)}
+    try:
+        LEDGER.cache_set("agent:products:v150", rec)
+    except Exception:
+        pass
+    return rec
+
+
+# ─── o que o agente do operador precisa para consertar sozinho ───────────────────────────────
+_V162_FATOS_PREV = _v161_fatos
+
+
+def _v161_fatos() -> dict:  # noqa: F811
+    d = _V162_FATOS_PREV()
+    try:
+        d["refused_purchases"] = _v162_recusas()
+    except Exception as e:
+        log.debug(f"compras recusadas: {e}")
+    d["python_packages"] = _V162_PACOTES
+    if isinstance(d.get("premium_ai"), dict):
+        d["premium_ai"].update(tokens_per_minute=_V162_IA["limite"] or None, resized=_V162_IA["ajustadas"], too_large=_V162_IA["grandes"])
+    return d
+
+
+# ─── /package-check: dá para instalar este pacote? ───────────────────────────────────────────
+# Falhas conhecidas e pacotes maliciosos: OSV.dev (GitHub Advisory Database, PyPA e Go, CC BY 4.0; RustSec, CC0; OpenSSF, Apache 2.0).
+# Falha explorada agora: catálogo KEV da CISA (domínio público). Última versão: o próprio registro de cada linguagem.
+_V162_ECO = {"npm": "npm", "node": "npm", "javascript": "npm", "pypi": "PyPI", "pip": "PyPI", "python": "PyPI", "crates.io": "crates.io", "cargo": "crates.io", "crates": "crates.io",
+             "rust": "crates.io", "rubygems": "RubyGems", "gem": "RubyGems", "ruby": "RubyGems", "go": "Go", "golang": "Go", "maven": "Maven", "java": "Maven", "nuget": "NuGet",
+             "dotnet": "NuGet", "packagist": "Packagist", "composer": "Packagist", "php": "Packagist"}
+_V162_KEV_URL = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
+_V162_GRAU = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "MODERATE": 2, "LOW": 1}
+
+
+def _v162_versao(v):
+    """Chave de ordenação de uma versão (semver, PEP 440 e parecidas): a prévia é menor que a final."""
+    txt = re.sub(r"^[vV=\s]+", "", str(v or "")).split("+", 1)[0].lower()
+    m = re.match(r"\d+(?:\.\d+)*", txt)
+    nums = [int(x) for x in m.group(0).split(".")] if m else []
+    while nums and nums[-1] == 0:
+        nums.pop()
+    resto = txt[m.end():] if m else txt
+    if re.match(r"[.\-_]?(?:post|r|p|patch|sp|final|ga|release|jre|android)\d*(?![a-z])", resto):
+        fase = (2, [])
+    elif resto.strip(".-_"):
+        ordem = {"dev": 0, "alpha": 1, "a": 1, "beta": 2, "b": 2, "rc": 3, "c": 3, "pre": 1, "preview": 1, "canary": 0, "next": 1}
+        fase = (0, [(0, int(x), "") if x.isdigit() else (1, ordem.get(x, 2), x) for x in re.findall(r"\d+|[a-z]+", resto)])
+    else:
+        fase = (1, [])
+    return nums, fase
+
+
+def _v162_cvss(vetor):
+    """Nota base do CVSS 3.x a partir do vetor; None para outro formato."""
+    d = dict(x.split(":", 1) for x in str(vetor or "").split("/") if ":" in x)
+    if not str(d.pop("CVSS", "")).startswith("3"):
+        return None
+    try:
+        muda = d["S"] == "C"
+        imp = {"H": 0.56, "L": 0.22, "N": 0.0}
+        base = 1 - (1 - imp[d["C"]]) * (1 - imp[d["I"]]) * (1 - imp[d["A"]])
+        impacto = 7.52 * (base - 0.029) - 3.25 * (base - 0.02) ** 15 if muda else 6.42 * base
+        pr = {"N": 0.85, "L": 0.68 if muda else 0.62, "H": 0.5 if muda else 0.27}[d["PR"]]
+        expl = 8.22 * {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[d["AV"]] * {"L": 0.77, "H": 0.44}[d["AC"]] * pr * {"N": 0.85, "R": 0.62}[d["UI"]]
+    except KeyError:
+        return None
+    if impacto <= 0:
+        return 0.0
+    n = int(round(min(10.0, (1.08 if muda else 1.0) * (impacto + expl)) * 100000))
+    return n / 100000.0 if n % 10000 == 0 else (n // 10000 + 1) / 10.0
+
+
+def _v162_osv(eco, nome, versao="") -> list:
+    """Avisos que atingem esta versão (ou qualquer versão, sem ela)."""
+    out, pagina = [], ""
+    for _ in range(4):
+        corpo = {"package": {"ecosystem": eco, "name": nome}}
+        if versao:
+            corpo["version"] = versao
+        if pagina:
+            corpo["page_token"] = pagina
+        try:
+            r = requests.post("https://api.osv.dev/v1/query", json=corpo, timeout=9, headers=_V157_UA)
+        except requests.exceptions.RequestException as e:
+            raise _V157Fora(f"api.osv.dev: {type(e).__name__}") from None
+        if r.status_code != 200:
+            raise _V157Fora(f"api.osv.dev: HTTP {r.status_code}")
+        try:
+            d = r.json()
+        except ValueError:
+            raise _V157Fora("api.osv.dev: not JSON") from None
+        if not isinstance(d, dict) or not isinstance(d.get("vulns") or [], list):
+            raise _V157Fora("api.osv.dev: unexpected body")
+        out += [v for v in d.get("vulns") or [] if isinstance(v, dict) and v.get("id") and not v.get("withdrawn")]
+        pagina = str(d.get("next_page_token") or "")
+        if not pagina:
+            break
+    return out
+
+
+def _v162_kev():
+    """CVEs do catálogo de falhas exploradas da CISA; None quando não deu para ler."""
+    try:
+        def ler():
+            d = _v157_json(_V162_KEV_URL, timeout=9, tipo=dict)
+            ids = sorted({str(v.get("cveID") or "") for v in d.get("vulnerabilities") or [] if isinstance(v, dict)} - {""})
+            if len(ids) < 500:
+                raise _V157Fora("CISA KEV: short list")
+            return ids
+        return set(_v157_cache("kev:cves", 12 * 3600, ler))
+    except _V157Fora as e:
+        log.debug(f"KEV: {e}")
+        return None
+
+
+_V162_MEMORIA = {}
+
+
+def _v162_ler(url, tipo=dict):
+    """(200, corpo) ou (404, None) de um registro de pacotes; rede fora ou corpo estranho vira _V157Fora. tipo=str devolve o texto."""
+    host = _v157_host(url)
+    try:
+        r = requests.get(url, timeout=7, headers=dict(_V157_UA, Accept="*/*") if tipo is str else _V157_UA)
+    except requests.exceptions.RequestException as e:
+        raise _V157Fora(f"{host}: {type(e).__name__}") from None
+    if r.status_code in (404, 410):
+        return 404, None
+    if r.status_code != 200:
+        raise _V157Fora(f"{host}: HTTP {r.status_code}")
+    if tipo is str:
+        return 200, r.text
+    try:
+        d = r.json()
+    except ValueError:
+        raise _V157Fora(f"{host}: not JSON") from None
+    if not isinstance(d, tipo) or not d:
+        raise _V157Fora(f"{host}: unexpected body")
+    return 200, d
+
+
+def _v162_estavel(versoes):
+    """A maior versão que não é prévia (ou a maior de todas, quando só há prévia)."""
+    vs = [str(v) for v in versoes if v]
+    return max([v for v in vs if _v162_versao(v)[1][0] > 0] or vs, key=_v162_versao, default=None)
+
+
+def _v162_reg_npm(nome, versao, q):
+    base = "https://registry.npmjs.org/" + q(nome, safe="@")
+    st, d = _v162_ler(base + "/latest")
+    if st == 404:
+        return {"existe": False}
+    ultima = str(d.get("version") or "")
+    st, dv = (200, d) if not versao or versao == ultima else _v162_ler(f"{base}/{q(versao, safe='')}")
+    dv, out = dv or {}, {"existe": bool(ultima), "ultima": ultima, "tem_versao": st == 200, "retido": ultima.endswith("-security")}
+    if isinstance(dv.get("deprecated"), str) and dv["deprecated"]:
+        out["descontinuado"] = "deprecated: " + dv["deprecated"][:160]
+    out["scripts"] = sorted(k for k in ("preinstall", "install", "postinstall") if (dv.get("scripts") or {}).get(k)) if isinstance(dv.get("scripts") or {}, dict) else []
+    try:
+        _st, n = _v162_ler(f"https://api.npmjs.org/downloads/point/last-week/{q(nome, safe='@/')}")
+        out["downloads_semana"] = int((n or {}).get("downloads") or 0)
+    except (_V157Fora, TypeError, ValueError):
+        pass
+    return out
+
+
+def _v162_reg_pypi(nome, versao, q):
+    st, d = _v162_ler(f"https://pypi.org/pypi/{q(nome, safe='')}/json")
+    if st == 404:
+        return {"existe": False}
+    info, rel = d.get("info") if isinstance(d.get("info"), dict) else {}, d.get("releases") if isinstance(d.get("releases"), dict) else {}
+    alvo = next((fs for v, fs in rel.items() if _v162_versao(v) == _v162_versao(versao or info.get("version"))), None)
+    datas = [str(a.get("upload_time_iso_8601") or "")[:10] for fs in rel.values() if isinstance(fs, list) for a in fs if isinstance(a, dict)]
+    out = {"existe": bool(info.get("version")), "ultima": info.get("version"), "tem_versao": bool(alvo) if rel else None, "primeira": min([x for x in datas if x], default=None)}
+    if isinstance(alvo, list) and alvo and all(isinstance(a, dict) and a.get("yanked") for a in alvo):
+        out["descontinuado"] = "this release was yanked" + (f": {str(alvo[0].get('yanked_reason'))[:140]}" if alvo[0].get("yanked_reason") else "")
+    return out
+
+
+def _v162_reg_crates(nome, versao, q):
+    st, d = _v162_ler(f"https://crates.io/api/v1/crates/{q(nome, safe='')}")
+    if st == 404:
+        return {"existe": False}
+    c, vs = d.get("crate") if isinstance(d.get("crate"), dict) else {}, [v for v in d.get("versions") or [] if isinstance(v, dict)]
+    ultima, rec = c.get("max_stable_version") or c.get("max_version"), _v157_num(c.get("recent_downloads"))
+    esta = next((v for v in vs if v.get("num") == (versao or ultima)), None)
+    out = {"existe": bool(ultima), "ultima": ultima, "tem_versao": bool(esta) if vs else None, "primeira": str(c.get("created_at") or "")[:10] or None}
+    if rec is not None:
+        out["downloads_semana"] = int(rec / 13)
+    if esta and esta.get("yanked"):
+        out["descontinuado"] = "this release was yanked"
+    return out
+
+
+def _v162_reg_gems(nome, versao, q):
+    st, d = _v162_ler(f"https://rubygems.org/api/v1/versions/{q(nome, safe='')}.json", list)
+    if st == 404:
+        return {"existe": False}
+    vs = [v for v in d if isinstance(v, dict) and v.get("number")]
+    return {"existe": bool(vs), "ultima": _v162_estavel(v["number"] for v in vs), "tem_versao": any(v["number"] == versao for v in vs) if versao else True,
+            "primeira": min((str(v.get("created_at") or "")[:10] for v in vs if v.get("created_at")), default=None)}
+
+
+def _v162_reg_go(nome, versao, q):
+    base = "https://proxy.golang.org/" + q(re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), nome), safe="/!")
+    st, d = _v162_ler(base + "/@latest")
+    if st == 404:
+        return {"existe": False}
+    ultima = str(d.get("Version") or "").lstrip("v")
+    return {"existe": bool(ultima), "ultima": ultima, "tem_versao": True if not versao or versao == ultima else _v162_ler(f"{base}/@v/v{q(versao, safe='')}.info")[0] == 200}
+
+
+def _v162_reg_maven(nome, versao, q):
+    grupo, _s, artefato = nome.partition(":")
+    if not artefato:
+        return {}
+    st, x = _v162_ler(f"https://repo1.maven.org/maven2/{q(grupo.replace('.', '/'), safe='/')}/{q(artefato, safe='')}/maven-metadata.xml", str)
+    if st == 404:
+        return {"existe": False}
+    vs, r = re.findall(r"<version>([^<]{1,60})</version>", x), re.search(r"<release>([^<]{1,60})</release>", x)
+    return {"existe": bool(vs), "ultima": r.group(1) if r else _v162_estavel(vs), "tem_versao": versao in vs if versao else True}
+
+
+def _v162_reg_nuget(nome, versao, q):
+    st, d = _v162_ler(f"https://api.nuget.org/v3-flatcontainer/{q(nome.lower(), safe='')}/index.json")
+    if st == 404:
+        return {"existe": False}
+    vs = [str(v) for v in d.get("versions") or []]
+    return {"existe": bool(vs), "ultima": _v162_estavel(vs), "tem_versao": versao.lower() in {v.lower() for v in vs} if versao else True}
+
+
+def _v162_reg_packagist(nome, versao, q):
+    st, d = _v162_ler(f"https://repo.packagist.org/p2/{q(nome.lower(), safe='/')}.json")
+    if st == 404:
+        return {"existe": False}
+    vs = [v for v in (d.get("packages") or {}).get(nome.lower()) or [] if isinstance(v, dict) and v.get("version")]
+    nomes = [str(v["version"]).lstrip("v") for v in vs]
+    out = {"existe": bool(vs), "ultima": _v162_estavel(nomes), "tem_versao": versao in nomes if versao else True}
+    if vs and vs[0].get("abandoned"):
+        out["descontinuado"] = "abandoned by its author" + (f", replaced by {str(vs[0]['abandoned'])[:80]}" if isinstance(vs[0]["abandoned"], str) else "")
+    return out
+
+
+_V162_REGISTROS = {"npm": _v162_reg_npm, "PyPI": _v162_reg_pypi, "crates.io": _v162_reg_crates, "RubyGems": _v162_reg_gems, "Go": _v162_reg_go, "Maven": _v162_reg_maven,
+                   "NuGet": _v162_reg_nuget, "Packagist": _v162_reg_packagist}
+
+
+def _v162_registro(eco, nome, versao) -> dict:
+    """O que o registro da linguagem diz: existe, ultima, tem_versao, descontinuado, downloads_semana, primeira, scripts, retido. {"erro"} quando não respondeu."""
+    from urllib.parse import quote as _q
+    chave, agora = (eco, nome, versao), time.time()
+    g = _V162_MEMORIA.get(chave)
+    if g and agora - g[0] < 1800:
+        return dict(g[1])
+    try:
+        r = {k: v for k, v in _V162_REGISTROS[eco](nome, versao, _q).items() if v is not None}
+    except _V157Fora as e:
+        return {"erro": str(e)[:120]}
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        log.warning(f"/package-check: o registro {eco} mudou de formato ({type(e).__name__}: {str(e)[:100]})")
+        return {"erro": f"{eco} registry: unexpected format"}
+    if len(_V162_MEMORIA) > 300:
+        for k in sorted(_V162_MEMORIA, key=lambda k: _V162_MEMORIA[k][0])[:100]:
+            _V162_MEMORIA.pop(k, None)
+    _V162_MEMORIA[chave] = (agora, r)
+    return dict(r)
+
+
+def _v162_correcao(aviso, eco, nome, versao):
+    """A menor versão corrigida no ramo em que esta versão está; '' quando o aviso não traz correção."""
+    chave, achadas = _v162_versao(versao), []
+    for a in aviso.get("affected") or []:
+        p = (a or {}).get("package") or {}
+        if str(p.get("ecosystem") or "").split(":")[0] != eco or re.sub(r"[-_.]+", "-", str(p.get("name") or "").lower()) != re.sub(r"[-_.]+", "-", nome.lower()):
+            continue
+        for faixa in a.get("ranges") or []:
+            if faixa.get("type") not in ("SEMVER", "ECOSYSTEM"):
+                continue
+            desde = None
+            for e in faixa.get("events") or []:
+                if "introduced" in e:
+                    desde = [] if str(e["introduced"]) == "0" else _v162_versao(e["introduced"])
+                elif "fixed" in e and desde is not None:
+                    if (desde == [] or desde <= chave) and chave < _v162_versao(e["fixed"]):
+                        achadas.append(str(e["fixed"]))
+                    desde = None
+                elif "last_affected" in e:
+                    desde = None
+    return min(achadas, key=_v162_versao) if achadas else ""
+
+
+def _v162_avisos(avisos, eco, nome, versao, kev) -> list:
+    """Avisos agrupados pela mesma falha (CVE, GHSA e PYSEC são nomes dela), do mais grave para o menos."""
+    grupos = []
+    for a in avisos:
+        ids = {str(a["id"])} | {str(x) for x in a.get("aliases") or []}
+        juntos = [g for g in grupos if g["ids"] & ids]
+        novo = {"ids": set(ids), "avisos": [a]}
+        for g in juntos:
+            novo["ids"] |= g["ids"]
+            novo["avisos"] = g["avisos"] + novo["avisos"]
+            grupos.remove(g)
+        grupos.append(novo)
+    out = []
+    for g in grupos:
+        notas = [n for a in g["avisos"] for s in a.get("severity") or [] if (n := _v162_cvss((s or {}).get("score"))) is not None]
+        nivel = next((str(x).upper() for a in g["avisos"] for x in ((a.get("database_specific") or {}).get("severity"),) if x and str(x).upper() in _V162_GRAU), "")
+        nota = max(notas) if notas else None
+        nivel = "MEDIUM" if nivel == "MODERATE" else nivel or ("" if nota is None else "CRITICAL" if nota >= 9 else "HIGH" if nota >= 7 else "MEDIUM" if nota >= 4 else "LOW")
+        cves = sorted(x for x in g["ids"] if x.startswith("CVE-"))
+        ruim = sorted(x for x in g["ids"] if x.startswith("MAL-"))
+        corr = [c for c in (_v162_correcao(a, eco, nome, versao) for a in g["avisos"]) if c]
+        ids = ruim + cves + sorted(x for x in g["ids"] if x.startswith("GHSA-")) + sorted(x for x in g["ids"] if not x.startswith(("CVE-", "MAL-", "GHSA-")))
+        txt = next((str(a.get("summary") or "") for a in g["avisos"] if a.get("summary")), "") or str(g["avisos"][0].get("details") or "").strip().split("\n")[0]
+        out.append({"id": ids[0], "aliases": ids[1:5], "severity": nivel or None, "cvss": nota, "summary": re.sub(r"\s+", " ", txt)[:220], "fixed_in": min(corr, key=_v162_versao) if corr else None,
+                    "published": min((str(a.get("published") or "")[:10] for a in g["avisos"] if a.get("published")), default=None),
+                    "exploited_in_the_wild": None if kev is None else any(c in kev for c in cves), "malicious": bool(ruim)})
+    return sorted(out, key=lambda x: (not x["malicious"], not x["exploited_in_the_wild"], -_V162_GRAU.get(x["severity"] or "", 0), -(x["cvss"] or 0), x["id"]))
+
+
+def _v162_package_check():
+    path = "/package-check"
+    pedido = _v157_arg("package", "name", "pkg", limite=214).strip()
+    eco = _V162_ECO.get((_v157_arg("ecosystem", "registry", "language", padrao="npm") or "npm").strip().lower())
+    versao = _v157_arg("version", limite=64).strip()
+    m = re.match(r"(?i)^(?:pkg:)?(npm|pypi|cargo|gem|golang|maven|nuget|composer)[:/](.+)$", pedido)
+    if m:                                                # purl ou "npm:lodash@4.17.20"
+        eco, pedido = _V162_ECO.get(m.group(1).lower(), eco), m.group(2)
+        pedido = pedido.replace("%40", "@")
+        if eco == "Maven" and "/" in pedido and ":" not in pedido:
+            pedido = pedido.replace("/", ":", 1)
+    if not versao and "@" in pedido[1:]:
+        pedido, _s, versao = pedido.rpartition("@")
+    if not versao and eco == "PyPI" and "==" in pedido:
+        pedido, _s, versao = pedido.partition("==")
+    versao = re.sub(r"^[=vV^~\s]+(?=\d)", "", versao)
+    if eco is None:
+        return _v157_parametro(path, "ecosystem", _v157_arg("ecosystem", "registry", "language"), "ecosystem is one of npm, pypi, crates.io, rubygems, go, maven, nuget or packagist.")
+    if not re.fullmatch(r"(?:@[\w.\-~]+/)?[\w.\-~]+(?:[/:][\w.\-~]+)*", pedido):
+        return _v157_parametro(path, "package", pedido, "package is the exact name in its registry, e.g. lodash, @babel/core, requests or serde.")
+    if versao and not re.fullmatch(r"[\w.\-+~!]{1,64}", versao):
+        return _v157_parametro(path, "version", versao, "version is one exact version such as 4.17.20, not a range.")
+    nome = re.sub(r"[-_.]+", "-", pedido.lower()) if eco == "PyPI" else pedido
+    t0 = time.time()
+    try:
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=3) as ex:
+            f_reg, f_kev = ex.submit(_v162_registro, eco, nome, versao), ex.submit(_v162_kev)
+            f_osv = ex.submit(_v162_osv, eco, nome, versao) if versao else None
+            reg, kev = f_reg.result(), f_kev.result()
+            usada = versao or str(reg.get("ultima") or "")
+            if not usada and reg.get("existe") is not False:
+                return _v157_sem_fonte(path, reg.get("erro") or f"{eco} registry: no latest version")
+            avisos = f_osv.result() if f_osv else _v162_osv(eco, nome, usada)
+            ruins = [a for a in avisos if str(a["id"]).startswith("MAL-")]
+            if not avisos:                               # sem aviso, quem garante que o pacote e a versão existem é o registro
+                if reg.get("existe") is False:
+                    return _v157_sem_resultado(path, f"{pedido} does not exist in the {eco} registry. A name that is missing there was probably invented or removed: do not install a look-alike.")
+                if not reg.get("existe"):
+                    return _v157_sem_fonte(path, reg.get("erro") or f"{eco} registry: no answer")
+                if reg.get("tem_versao") is False:
+                    return _v157_sem_resultado(path, f"{pedido} has no version {versao} in the {eco} registry; the latest is {reg.get('ultima')}.", latest_version=reg.get("ultima"))
+        falhas = _v162_avisos(avisos, eco, nome, usada, kev)
+        segura, conferida = (usada, True) if not falhas else (None, False)
+        if falhas:
+            corr = [f["fixed_in"] for f in falhas]
+            candidatas = ([max(corr, key=_v162_versao)] if all(corr) else []) + ([str(reg["ultima"])] if reg.get("ultima") else [])
+            for c in dict.fromkeys(x for x in candidatas if (x != usada if ruins else _v162_versao(x) > _v162_versao(usada))):
+                if time.time() - t0 > 14:
+                    break
+                if not _v162_osv(eco, nome, c):
+                    segura, conferida = c, True
+                    break
+    except _V157Fora as e:
+        return _v157_sem_fonte(path, e)
+    pior = max((_V162_GRAU.get(f["severity"] or "", 0) for f in falhas), default=0)
+    explorada = None if kev is None else any(f["exploited_in_the_wild"] for f in falhas)
+    primeira, baixados = reg.get("primeira"), reg.get("downloads_semana")
+    nova = bool(primeira) and primeira > time.strftime("%Y-%m-%d", time.gmtime(time.time() - 30 * 86400))
+    alertas = [t for t in (str(reg.get("descontinuado") or ""), f"first published on {primeira}, less than 30 days ago" if nova else "",
+                           f"only {baixados} downloads last week: check the spelling of the name" if baixados is not None and baixados < 100 else "",
+                           "the registry no longer lists this version" if reg.get("existe") and reg.get("tem_versao") is False else "") if t]
+    n = len(falhas)
+    if ruins or reg.get("existe") is False or reg.get("retido"):
+        veredito = "DO_NOT_INSTALL"
+        motivo = ((f"{usada} is reported as malicious" + (f"; {segura} has no known issue" if segura else "")) if ruins else "the registry replaced this package with a security placeholder"
+                  if reg.get("retido") else "removed from the registry")
+    elif falhas and segura:
+        veredito, motivo = "UPGRADE", f"{n} known issue(s) in {usada}; {segura} has none"
+    elif falhas:
+        veredito, motivo = ("DO_NOT_INSTALL" if explorada or pior >= 4 else "REVIEW"), f"{n} known issue(s) in {usada} and no clean version found"
+    else:
+        veredito, motivo = ("REVIEW", alertas[0]) if alertas else ("OK", f"no known issue in {usada}")
+    return {"package": pedido, "ecosystem": eco, "version": usada, "version_checked": "requested" if versao else "latest", "verdict": veredito, "reason": motivo, "malicious": bool(ruins),
+            "exploited_in_the_wild": explorada, "issues": falhas[:15], "issue_count": n, "highest_severity": {4: "CRITICAL", 3: "HIGH", 2: "MEDIUM", 1: "LOW"}.get(pior), "safe_version": segura,
+            "safe_version_verified": conferida, "latest_version": reg.get("ultima"), "warnings": alertas, "install_scripts": reg.get("scripts"), "weekly_downloads": baixados,
+            "first_published": primeira,
+            "sources": "OSV.dev (GitHub Advisory Database, PyPA and Go under CC BY 4.0; RustSec CC0; OpenSSF malicious packages Apache 2.0), CISA KEV, package registry",
+            "note": "No known issue means none was published, not that the code was audited.", "ts": int(time.time())}
+
+
+_v157_produto_novo("/package-check", _v162_package_check, 0.005,
+                   "Use when an agent is about to install or upgrade a package from npm, PyPI, crates.io, RubyGems, Go, Maven, NuGet or Packagist. One call checks the version against known "
+                   "vulnerabilities, malicious package reports and flaws exploited now (CISA), and returns a verdict and the nearest version with no known issue.",
+                   (("package", "lodash", "*", "Exact package name in its registry; a purl or name@version also works", None),
+                    ("ecosystem", "npm", "+", "Registry of the package", ("npm", "pypi", "crates.io", "rubygems", "go", "maven", "nuget", "packagist")),
+                    ("version", "4.17.20", "+", "Exact version to check; omit it for the latest one", None)),
+                   campos="s:package,ecosystem,version,version_checked,verdict,reason,highest_severity,safe_version,latest_version,first_published,sources,note "
+                          "b:malicious,exploited_in_the_wild,safe_version_verified a:issues,warnings,install_scripts n:issue_count,weekly_downloads",
+                   tags=("Security", "Developer"))
+_V158_ETIQUETAS.update({"/package-check": "npm pypi dependency-check vulnerability-scan cve malware supply-chain-security osv sca"})
+
+
+# ─── ensaio de compra: o que o caixa responderia agora, sem pagamento nenhum ─────────────────
+# A mesma conferência e o mesmo preparo de uma compra de verdade, com a carteira da casa ou a de um cliente, para o agente do operador
+# descobrir a recusa sozinho e provar que o conserto pegou. Nada é liquidado, nada conta como procura.
+def _v162_ensaiar(ep, args, quem) -> dict:
+    from urllib.parse import urlencode as _ue
+    casa = next((w for w in sorted(str(x) for x in _self_pay_wallets()) if _V158_EVM_RE.fullmatch(w)), "")
+    if quem == "house" and not casa:
+        return {"path": ep, "as": quem, "ok": None, "error": "no_house_wallet"}
+    cab = base64.b64encode(json.dumps({"x402Version": 2, "payload": {"authorization": {"from": casa if quem == "house" else "0x" + "1" * 40}}}).encode()).decode()
+    fora, usados, etapa, pre = None, dict(args), "check", getattr(_V157_TL, "pre", False)
+    _V157_TL.pre = True
+    try:
+        with app.test_request_context(ep + ("?" + _ue(args) if args else ""), headers={"User-Agent": "losbeto-selfcheck", "PAYMENT-SIGNATURE": cab}):
+            from flask import g as _g
+            _g._v162_recusada = True                                # ensaio não entra na lista de compras recusadas
+            fora = _preflight_param_check(ep, True) or _preflight_unavailable(ep)
+            usados = request.args.to_dict()
+            if fora is None and ep not in AI_REQUIRED_ENDPOINTS and ep not in _V158_FORA:      # vigia, plano e recibo registram algo para quem compra
+                etapa, res = "prepare", _v4104_call(ENDPOINT_HANDLERS.get(ep), ep, True)
+                if isinstance(res, Response) and res.status_code >= 400:
+                    res = (res.get_json(silent=True) or {"error": "endpoint_failure"}, res.status_code)
+                fora = (res if isinstance(res, tuple) and len(res) > 1 else (res, 502)) if _is_error_result(res) else None
+    except LLMUnavailable:
+        fora = ({"error": "ai_unavailable"}, 503)
+    except Exception as e:
+        log.warning(f"ensaio de {ep}: {type(e).__name__}: {str(e)[:160]}")
+        fora = ({"error": type(e).__name__}, 500)
+    finally:
+        _V157_TL.pre = pre
+    corpo = fora[0] if fora and isinstance(fora[0], dict) else {}
+    return {"path": ep, "as": quem, "ok": fora is None, "status": int(fora[1]) if fora else 200, "stage": "ready" if fora is None else etapa, "sent": args, "used": usados,
+            "error": corpo.get("error"), "param": corpo.get("param") or corpo.get("params"), "detail": str(corpo.get("detail") or corpo.get("upstreams_failed") or "")[:300] or None,
+            "charged": False, "version": VERSION}
+
+
+def _v162_ensaio_view():
+    if not _V145_AGENT_ON:
+        return jsonify({"error": "disabled"}), 404
+    if not _v145_agent_auth():
+        return _v145_unauthorized()
+    corpo = request.get_json(silent=True) if request.method == "POST" else None
+    corpo = corpo if isinstance(corpo, dict) else request.args.to_dict()
+    ep, quem = _v150_norm_path(corpo.get("path")), str(corpo.get("as") or "house")
+    if ep not in BASE_PRICES or ep in CREDIT_PLANS or ep not in ENDPOINT_HANDLERS or quem not in ("house", "client"):
+        return jsonify({"error": "unknown_product", "path": ep, "example": "/ops/agent/checkout?path=/weather&as=house"}), 400
+    dados = corpo.get("params") if isinstance(corpo.get("params"), dict) else {k: v for k, v in corpo.items() if k not in ("path", "as", "params")}
+    r = jsonify(_v162_ensaiar(ep, {str(k)[:40]: str(v)[:400] for k, v in dados.items()}, quem))
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+if "v162_agent_checkout" not in app.view_functions:
+    app.add_url_rule("/ops/agent/checkout", "v162_agent_checkout", _v162_ensaio_view, methods=["GET", "POST"])
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -67919,4 +68762,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.161.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.162.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
