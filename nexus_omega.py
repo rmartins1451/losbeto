@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.163.0-RELAY.
+Current release: 48.163.1-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.163.0-RELAY"
+VERSION = "48.163.1-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -68817,6 +68817,112 @@ def _spec_with_etag(key: str, builder):  # noqa: F811
     return Response(corpo, mimetype="application/json", headers=cabecalhos)
 
 
+# ─── camada da Sentinela ───
+# Produto da fábrica da Sentinela. Fonte: api.nhtsa.gov (NHTSA (governo dos EUA), domínio público).
+def _fab_recalls_vehicle():
+    caminho = '/recalls-vehicle'
+
+    def fonte(url, params=None):
+        if not str(url).startswith("https://api.nhtsa.gov/"):
+            raise _V157Fora("address outside the source of this product")
+        return _v157_json(url, params=params, timeout=8)
+
+    def arg(nome, padrao=""):
+        return _v157_arg(nome, padrao=padrao)
+
+    def inteiro(nome, padrao, menor, maior):
+        return _v157_int(nome, padrao, menor, maior)
+
+    def decimal(nome, padrao, menor, maior):
+        return _v157_float(nome, padrao, menor, maior)
+
+    def numero(v, casas=None):
+        f = _v157_num(v)
+        return None if f is None else round(f, casas) if casas else int(f) if f == int(f) and abs(f) < 1e15 else round(f, 6)
+
+    def inteiro_de(v, divisor=1):
+        f = _v157_num(v)
+        return None if f is None else int(f / divisor)
+
+    def agora():
+        return int(time.time())
+
+    def hoje():
+        return time.strftime("%Y-%m-%d", time.gmtime())
+
+    def sem_resultado(texto):
+        return _v157_sem_resultado(caminho, texto)
+
+    def parametro_ruim(nome, texto):
+        return _v157_parametro(caminho, nome, _v157_arg(nome), texto)
+    try:
+        def produto():
+            make = arg("make", "").strip().lower()
+            model = arg("model", "").strip().lower()
+            model_year = arg("model_year", "2018").strip()
+            if not make:
+                return parametro_ruim("make", "make is required; use an example such as honda")
+            if not model:
+                return parametro_ruim("model", "model is required; use an example such as accord")
+            if not re.fullmatch(r"[a-z0-9 .-]+", make):
+                return parametro_ruim("make", "make must contain only letters, digits, spaces, dots, or hyphens")
+            if not re.fullmatch(r"[a-z0-9 .-]+", model):
+                return parametro_ruim("model", "model must contain only letters, digits, spaces, dots, or hyphens")
+            if not re.fullmatch(r"[0-9]{4}", model_year):
+                return parametro_ruim("model_year", "model_year must be a four-digit year")
+            year_number = int(model_year)
+            if year_number < 1900 or year_number > 2100:
+                return parametro_ruim("model_year", "model_year must be between 1900 and 2100")
+            params = {"make": make, "model": model, "modelYear": model_year}
+            data = fonte("https://api.nhtsa.gov/recalls/recallsByVehicle", params)
+            rows = data.get("results") or []
+            if not rows:
+                return sem_resultado("No recalls found for this vehicle.")
+            recalls = []
+            for row in rows:
+                recalls.append({
+                    "campaign_number": row.get("NHTSACampaignNumber") or "",
+                    "manufacturer": row.get("Manufacturer") or "",
+                    "report_received_date": row.get("ReportReceivedDate") or "",
+                    "component": row.get("Component") or "",
+                    "summary": row.get("Summary") or "",
+                    "consequence": row.get("Consequence") or "",
+                    "remedy": row.get("Remedy") or "",
+                    "notes": row.get("Notes") or "",
+                    "model_year": numero(row.get("ModelYear")),
+                    "make": row.get("Make") or "",
+                    "model": row.get("Model") or "",
+                    "park_it": row.get("parkIt"),
+                    "park_outside": row.get("parkOutSide"),
+                    "over_the_air_update": row.get("overTheAirUpdate")
+                })
+            total = numero(data.get("Count"))
+            if total is None:
+                total = len(recalls)
+            return {
+                "count": total,
+                "make": make,
+                "model": model,
+                "model_year": year_number,
+                "recalls": recalls,
+                "source": "NHTSA recallsByVehicle"
+            }
+        saida = produto()
+        return dict(saida, ts=agora()) if isinstance(saida, dict) and "ts" not in saida else saida
+    except _V157Fora as e:
+        return _v157_sem_fonte(caminho, e)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        log.warning(f"{caminho}: a fonte mudou de formato ({type(e).__name__}: {e})")
+        return _v157_sem_fonte(caminho, 'api.nhtsa.gov: unexpected format')
+
+
+_FAB_OK_RECALLS_VEHICLE = _v157_produto_novo('/recalls-vehicle', _fab_recalls_vehicle, 0.005, 'Use when an agent needs safety recalls for a specific vehicle make, model, and model year. Returns the source count and every recall with campaign, component, consequence, remedy, dates, and vehicle details from NHTSA.', params=(
+    ('make', 'honda', '*', 'Vehicle make, such as Honda.', None),
+    ('model', 'accord', '*', 'Vehicle model, such as Accord.', None),
+    ('model_year', '2018', '+', 'Four-digit model year; defaults to 2018.', None),
+), campos='n:count,model_year s:make,model,source a:recalls', tags=('recalls-vehicle',))
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -68842,4 +68948,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.163.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.163.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
