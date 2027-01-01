@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.163.1-RELAY.
+Current release: 48.164.0-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.163.1-RELAY"
+VERSION = "48.164.0-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -68687,7 +68687,7 @@ _V158_ETIQUETAS.update({"/package-check": "npm pypi dependency-check vulnerabili
 # descobrir a recusa sozinho e provar que o conserto pegou. Nada é liquidado, nada conta como procura.
 def _v162_ensaiar(ep, args, quem) -> dict:
     from urllib.parse import urlencode as _ue
-    casa = next((w for w in sorted(str(x) for x in _self_pay_wallets()) if _V158_EVM_RE.fullmatch(w)), "")
+    casa = next((w for w in sorted(str(x) for x in _self_pay_wallets()) if _V158_EVM_RE.fullmatch(w) and _is_house_payer(w)), "")
     if quem == "house" and not casa:
         return {"path": ep, "as": quem, "ok": None, "error": "no_house_wallet"}
     cab = base64.b64encode(json.dumps({"x402Version": 2, "payload": {"authorization": {"from": casa if quem == "house" else "0x" + "1" * 40}}}).encode()).decode()
@@ -68923,6 +68923,115 @@ _FAB_OK_RECALLS_VEHICLE = _v157_produto_novo('/recalls-vehicle', _fab_recalls_ve
 ), campos='n:count,model_year s:make,model,source a:recalls', tags=('recalls-vehicle',))
 
 
+# ─── quem procura configuração vazada não pede produto ───────────────────────────────────────
+# /public-config, /runtime-config.js, /env.json, /app-settings: robôs varrem esses nomes atrás de chave esquecida numa página. O radar lia
+# como produto que falta, e o agente ia investigar. Fica fora da demanda enquanto o nó não tiver uma rota com esse nome.
+_V164_CONFIG = re.compile(r"(?:^|/)(?:[a-z0-9]+[-_.])*(?:config|configuration|settings|env|envvars|secrets|credentials)(?:\.[a-z0-9]{1,8})?/?$"
+                          r"|(?:^|/)environment\.[a-z0-9.]{1,12}$", re.I)
+
+
+def _v164_config_vazada(path) -> bool:
+    q = str(path or "").split("?", 1)[0].split("#", 1)[0]
+    if not q or not _V164_CONFIG.search(q):
+        return False
+    try:
+        return not _route_now_live(q)
+    except Exception:
+        return True
+
+
+_V164_SCAN_PREV = _is_scan_noise
+
+
+def _v164_is_scan_noise(path):
+    return bool(_V164_SCAN_PREV(path) or _v164_config_vazada(path))
+
+
+_is_scan_noise = _v164_is_scan_noise
+_V164_DEMAND_PREV = _demand_classify
+
+
+def _demand_classify(path: str) -> dict:  # noqa: F811
+    if _v164_config_vazada(path):
+        return {"kind": "scanner_noise", "rule": "config_leak", "closest": [],
+                "action": "Nome de arquivo de configuração pedido por robô atrás de chave vazada — não é pedido de produto"}
+    return _V164_DEMAND_PREV(path)
+
+
+# ─── uma voz só no Telegram ──────────────────────────────────────────────────────────────────
+# Com o agente do operador acordado, quem conta o dia, a procura, o avaliador e a versão nova é ele, no mesmo chat: o nó não repete o que só
+# informa e volta a falar sozinho assim que o agente some. Venda, estorno, pagamento com problema, IA fora e proposta continuam saindo
+# daqui. A primeira compra de uma carteira vira um aviso só: o de comprador novo já traz o produto, o valor e o botão "É minha".
+_V164_SO_INFORMA = ("🤖 Relatório diário", "🎯 *DEMANDA DETECTADA*", "🔥 *LEAD QUENTE")
+_V164_VOZ = Counter()
+_V164_NOVO = {}
+
+
+def _v164_agente_conta(texto) -> bool:
+    if not str(texto or "").startswith(_V164_SO_INFORMA) or not _v146_agent_online():
+        return False
+    _V164_VOZ["left_to_agent"] += 1
+    return True
+
+
+_V164_NOTIFY_PREV = _notify_telegram
+
+
+def _notify_telegram(text: str):  # noqa: F811
+    return True if _v164_agente_conta(text) else _V164_NOTIFY_PREV(text)        # conta como entregue: não volta a cada ciclo
+
+
+_V164_SEND_PREV = TelegramBot.send
+
+
+def _v164_send(self, chat_id, text, *a, **k):
+    return None if _v164_agente_conta(text) else _V164_SEND_PREV(self, chat_id, text, *a, **k)
+
+
+TelegramBot.send = _v164_send
+_V164_BOOT_PREV = _tg_boot_ping
+
+
+def _tg_boot_ping():  # noqa: F811
+    if _v146_agent_online():
+        _V164_VOZ["left_to_agent"] += 1
+        log.info("🏓 versão nova no ar: quem avisa no Telegram é o agente do operador")
+        return None
+    return _V164_BOOT_PREV()
+
+
+_V164_NOVO_PREV = _tg_new_buyer
+
+
+def _tg_new_buyer(payer: str, text: str) -> bool:  # noqa: F811
+    p, novo = str(payer or "").strip().lower(), "NOVO COMPRADOR" in str(text or "")
+    agora = time.time()
+    for w in [w for w, t in list(_V164_NOVO.items()) if agora - t > 120]:
+        _V164_NOVO.pop(w, None)
+    if not novo and p in _V164_NOVO:
+        _V164_NOVO.pop(p, None)
+        _V164_VOZ["merged_sales"] += 1
+        return True
+    ok = _V164_NOVO_PREV(payer, text)
+    if novo and ok and p:
+        _V164_NOVO[p] = agora
+    return ok
+
+
+_V164_SNAP_PREV = _v145_agent_snapshot
+
+
+def _v145_agent_snapshot() -> dict:  # noqa: F811
+    out = _V164_SNAP_PREV()
+    try:
+        out["voice"] = {"agent_online": _v146_agent_online(), "left_to_agent": _V164_VOZ["left_to_agent"], "merged_sales": _V164_VOZ["merged_sales"]}
+        if isinstance(out.get("facts"), dict):
+            out["facts"]["one_voice"] = "with the agent online the node keeps the daily report, demand, lead and version notices to itself; sales, refunds and failures still go out"
+    except Exception as e:
+        log.debug(f"uma voz: {e}")
+    return out
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -68948,4 +69057,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.163.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.164.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
