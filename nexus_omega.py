@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.164.2-RELAY.
+Current release: 48.164.1-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.164.2-RELAY"
+VERSION = "48.164.1-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -69135,4 +69135,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.164.2-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.164.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)

@@ -6,4 +6,3 @@ cryptography>=45.0.0
 gunicorn>=23.0.0
 scikit-learn==1.9.1
 fastembed==0.8.1
-pillow>=13.0.0
