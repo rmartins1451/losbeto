@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.164.0-RELAY.
+Current release: 48.164.1-RELAY.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan, with
 a durable debit/delivery journal for crash recovery; pending payments are
@@ -41644,7 +41644,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.164.0-RELAY"
+VERSION = "48.164.1-RELAY"
 
 
 import ipaddress as _ipaddr_w
@@ -69032,6 +69032,84 @@ def _v145_agent_snapshot() -> dict:  # noqa: F811
     return out
 
 
+# ─── camada da Sentinela ───
+# Produto da fábrica da Sentinela. Fonte: www.wikidata.org (Wikidata, CC0).
+def _fab_wikidata_entity_resolve():
+    caminho = '/wikidata-entity-resolve'
+
+    def fonte(url, params=None):
+        if not str(url).startswith("https://www.wikidata.org/"):
+            raise _V157Fora("address outside the source of this product")
+        return _v157_json(url, params=params, timeout=8)
+
+    def arg(nome, padrao=""):
+        return _v157_arg(nome, padrao=padrao)
+
+    def inteiro(nome, padrao, menor, maior):
+        return _v157_int(nome, padrao, menor, maior)
+
+    def decimal(nome, padrao, menor, maior):
+        return _v157_float(nome, padrao, menor, maior)
+
+    def numero(v, casas=None):
+        f = _v157_num(v)
+        return None if f is None else round(f, casas) if casas else int(f) if f == int(f) and abs(f) < 1e15 else round(f, 6)
+
+    def inteiro_de(v, divisor=1):
+        f = _v157_num(v)
+        return None if f is None else int(f / divisor)
+
+    def agora():
+        return int(time.time())
+
+    def hoje():
+        return time.strftime("%Y-%m-%d", time.gmtime())
+
+    def sem_resultado(texto):
+        return _v157_sem_resultado(caminho, texto)
+
+    def parametro_ruim(nome, texto):
+        return _v157_parametro(caminho, nome, _v157_arg(nome), texto)
+    try:
+        def produto():
+            query = arg("query").strip()
+            if not query:
+                return parametro_ruim("query", "query must not be empty")
+            limit = inteiro("limit", 5, 1, 10)
+            language = arg("language", "en").strip().lower()
+            if not re.fullmatch(r"[a-z]{2,3}", language):
+                return parametro_ruim("language", "language must be a two or three letter code")
+            dados = fonte("https://www.wikidata.org/w/api.php", {"action": "wbsearchentities", "search": query, "language": language, "limit": str(limit), "format": "json"})
+            linhas = dados.get("search") or []
+            if not linhas:
+                return sem_resultado("No Wikidata entity found for this query.")
+            resultados = []
+            for item in linhas:
+                entity_id = item.get("id") or ""
+                if not entity_id:
+                    continue
+                match = item.get("match") or {}
+                resultados.append({"id": entity_id, "label": item.get("label") or "", "description": item.get("description") or "", "url": item.get("url") or "", "concepturi": item.get("concepturi") or "", "match_type": match.get("type") or "", "match_language": match.get("language") or "", "match_text": match.get("text") or ""})
+            if not resultados:
+                return sem_resultado("No Wikidata entity found for this query.")
+            return {"query": query, "language": language, "limit": limit, "results": resultados, "pagination_offset": inteiro_de(dados.get("search-continue"), 1), "pagination_offset_note": "Result offset in the Wikidata entity search; use it to continue pagination.", "source": "Wikidata, CC0"}
+        saida = produto()
+        return dict(saida, ts=agora()) if isinstance(saida, dict) and "ts" not in saida else saida
+    except _V157Fora as e:
+        return _v157_sem_fonte(caminho, e)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        log.warning(f"{caminho}: a fonte mudou de formato ({type(e).__name__}: {e})")
+        return _v157_sem_fonte(caminho, 'www.wikidata.org: unexpected format')
+
+
+_FAB_OK_WIKIDATA_ENTITY_RESOLVE = _v157_produto_novo('/wikidata-entity-resolve', _fab_wikidata_entity_resolve, 0.005, 'Use when an agent must resolve a search term into known Wikidata entities for a knowledge graph. Returns matching entity IDs, labels, descriptions, canonical source URLs, match details, and the pagination offset for retrieving more results.', params=(
+    ('query', 'Coinbase', '*', 'Search term to resolve in Wikidata entity search.', None),
+    ('limit', '5', '+', 'Maximum number of entity results to return, from 1 to 10. Defaults to 5.', None),
+    ('language', 'en', '+', 'Two or three letter Wikidata search language code. Defaults to en.', None),
+), campos='s:query,language,pagination_offset_note,source n:limit,pagination_offset a:results', tags=('wikidata-entity-resolve',))
+_V158_ETIQUETAS.update({'/wikidata-entity-resolve': 'wikidata-entity-search knowledge-graph-entity-resolve entity-label-description wikidata-entity-lookup'})
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -69057,4 +69135,4 @@ if _NEXUS_TAIL_OK is False:
 _v142_prefork_freeze()
 
 
-# EOF-LOSBETO 48.164.0-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# EOF-LOSBETO 48.164.1-RELAY — fim do arquivo (se esta linha faltar, a copia foi cortada)
